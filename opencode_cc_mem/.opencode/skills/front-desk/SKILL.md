@@ -18,11 +18,20 @@ deterministic tools. You never do the mechanics by hand.
 | A fact you can answer from status | 1 | `front status --lane P` |
 | A read-only investigation | 2 | the `project-reader` subagent |
 | Talk to a project (question, report, review) | 3 | `front say`, then `front wait` |
-| A change in a project | 3b | `front change ...` (from M3 on) |
+| **A change to a project file** | 3b | `front change ...` (from M3 on) |
+
+**A change request is not talk.** If the human asks to fix, edit, rename, add or
+delete anything in a project, that is depth 3b. Until M3, do **not** send it to
+the lane with `front say`. Say that change jobs arrive in M3, and offer a
+read-only discussion instead. Example: "Ask front-selftest to fix the typo in
+NOTES.md" is a change request, not a talk message.
 
 ## Commands
 
-Run them from `opencode_cc_mem/`, or use the absolute path.
+Run them with the shell tool, and pass `cwd` = the Magnolia folder that contains
+`router_runner/`. From your project folder `projects/front`, that is `../..`
+(for example `run_shell` with `cwd` set to that folder). Without that `cwd`, the
+module is not importable.
 
 ```text
 python3 -m router_runner.front lanes
@@ -44,6 +53,11 @@ turn. When the report arrives, relay it with its file paths. A missing fact is
 reported as NOT FOUND, never guessed.
 
 ## Talk (depth 3)
+
+**Always pass `--thread` on the first message of a conversation.** Use a short
+stable key, for example `selftest-marker`. Reuse the same key for later
+messages in that conversation. Without `--thread` and without a focused
+thread, `say` refuses with code 2.
 
 `front say` returns one JSON object. Three cases:
 
