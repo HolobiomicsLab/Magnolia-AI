@@ -14,6 +14,7 @@ import importlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from contextlib import contextmanager
@@ -24,6 +25,22 @@ from campaign_runner.factory import BuiltRunner, build_runner
 from campaign_runner.security import redact_secrets
 from campaign_runner.state import CampaignState, CampaignStore, StateError
 
+from .apply_change import (
+    APPLY_PROTOCOL,
+    APPLY_RECEIPT,
+    APPLY_REQUEST,
+    APPLY_RUN_MARKER,
+    APPLY_STAGE,
+    CONFIRM_APPLY_STAGE,
+    ApplyError,
+    ApplyRequest,
+    apply_scope,
+    find_make_campaign,
+    load_apply_plan,
+    load_apply_request,
+    render_apply,
+    write_apply_context,
+)
 from .bounded_change import (
     CONFIRM_STAGE,
     MAKE_STAGE,
@@ -319,14 +336,16 @@ def project_of(out_root: str | Path | None, project_name: str) -> Path:
     return project.resolve()
 
 
-def campaign_directories(project: Path, work_item_id: str) -> list[Path]:
+def campaign_directories(
+    project: Path, work_item_id: str, marker: str = RUN_MARKER
+) -> list[Path]:
     """Every campaign directory of one Work Item. There is at most one."""
 
     if not _WORK_ITEM_ID.match(work_item_id):
         raise RouterError(f"invalid work item id: {work_item_id!r}")
     return sorted(
         path
-        for path in (project / "runs").glob(f"*{RUN_MARKER}{work_item_id}")
+        for path in (project / "runs").glob(f"*{marker}{work_item_id}")
         if path.is_dir()
     )
 
@@ -421,11 +440,13 @@ def drive(
     note: str,
     *,
     fresh: bool,
+    confirm_stage: str = CONFIRM_STAGE,
 ) -> CampaignState:
     """Advance the campaign to its end. Nothing waits for a human.
 
-    ``fresh`` is a new run: the human stage ``confirm_request`` is passed with
-    the Work Item approval. Any other wait for a human halts the campaign with
+    ``fresh`` is a new run: the human stage ``confirm_request`` (or
+    ``confirm_apply`` for the apply pack) is passed with the Work Item
+    approval. Any other wait for a human halts the campaign with
     ``needs human review``. Without ``fresh`` (after a crash) the supervisor
     gets one pass and the campaign must end there.
     """
@@ -448,7 +469,7 @@ def drive(
             time.sleep(0.5)
             continue
         if name == "waiting_human":
-            if fresh and state["stage"] == CONFIRM_STAGE and not confirmed:
+            if fresh and state["stage"] == confirm_stage and not confirmed:
                 store.approve(approver, f"covered by the Work Item approval: {note}")
                 confirmed = True
                 continue
@@ -464,21 +485,21 @@ def drive(
     return _halt(store, f"{REVIEW}: the campaign did not reach a terminal state")
 
 
-def _stage_report(run_dir: Path) -> dict[str, Any]:
-    """What the ``make_change`` stage did, from the receipt of its last attempt."""
+def _stage_report(run_dir: Path, stage: str = MAKE_STAGE) -> dict[str, Any]:
+    """What a stage did, from the receipt of its last attempt."""
 
-    folder = run_dir / "attempts" / MAKE_STAGE
+    folder = run_dir / "attempts" / stage
     receipts = sorted(folder.glob("*/receipt.json")) if folder.is_dir() else []
     if not receipts:
-        return {"id": MAKE_STAGE, "status": "not_run", "gate_exit": None, "errors": []}
+        return {"id": stage, "status": "not_run", "gate_exit": None, "errors": []}
     try:
         data = json.loads(receipts[-1].read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {"id": MAKE_STAGE, "status": "unknown", "gate_exit": None, "errors": []}
+        return {"id": stage, "status": "unknown", "gate_exit": None, "errors": []}
     gate = data.get("gate") if isinstance(data.get("gate"), dict) else {}
     errors = data.get("errors") if isinstance(data.get("errors"), list) else []
     return {
-        "id": MAKE_STAGE,
+        "id": stage,
         "status": "passed" if data.get("status") == "passed" else "failed",
         "gate_exit": gate.get("exit_code"),
         "errors": [str(item) for item in errors],
@@ -687,6 +708,252 @@ class BoundedChangeTaskPack:
                 fresh=False,
             )
         return result_for(store, run_dir, work_item, mandate, rendered, state)
+
+
+def _change_row(project: Path, work_item_id: str, project_name: str) -> dict:
+    """The change Work Item, read from the control database of this project."""
+
+    path = project / ".magnolia" / "agentd.db"
+    if not path.is_file():
+        raise RouterError(f"the project has no control database: {project}")
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT work_item_id, project, protocol, state FROM work_items"
+            " WHERE work_item_id = ?",
+            (work_item_id,),
+        ).fetchone()
+    if row is None:
+        raise RouterError(
+            f"change Work Item {work_item_id} is not in project {project_name}"
+        )
+    return dict(row)
+
+
+def _approval_hash(project: Path, work_item_id: str) -> str:
+    """The content hash of the used approval of this Work Item."""
+
+    path = project / ".magnolia" / "agentd.db"
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as connection:
+        row = connection.execute(
+            "SELECT content_hash FROM approvals WHERE work_item_id = ? AND state = 'used'"
+            " ORDER BY approved_at DESC LIMIT 1",
+            (work_item_id,),
+        ).fetchone()
+    if row is None or not row[0]:
+        raise RouterError(f"Work Item {work_item_id} has no used approval")
+    return str(row[0])
+
+
+class ApplyChangeTaskPack:
+    """The second Work Item of a change: apply the checked patch (plan M4).
+
+    The make campaign stays where it is. This pack reads its plan and its
+    patch, checks them again, and starts one fixed campaign: a human stage
+    and a script stage with the ``confirm`` gate. No worker runs.
+    """
+
+    def __init__(self, manifest: TaskPackManifest, *, worker_factory: Any = None) -> None:
+        self.manifest = manifest
+        self.worker_factory = worker_factory
+
+    def _no_worker(self, model: str, timeout: int) -> Any:
+        raise RouterError("the apply campaign has no worker stage")
+
+    def _build(self, store: CampaignStore, project: Path) -> BuiltRunner:
+        return build_runner(store, project, worker_factory=self._no_worker)
+
+    def validate(self, work_item: Mapping[str, Any]) -> None:
+        if work_item.get("protocol") != APPLY_PROTOCOL:
+            raise RouterError(
+                f"this Work Item is {work_item.get('protocol')!r}, not {APPLY_PROTOCOL}"
+            )
+
+    def run(
+        self,
+        work_item: Mapping[str, Any],
+        mandate: Mapping[str, Any],
+        out_root: Path | None = None,
+        attempt: int = 1,
+    ) -> dict[str, Any]:
+        if attempt != 1:
+            raise RouterError(
+                f"an apply runs once per Work Item, not attempt {attempt}; "
+                "a retry is a new request and a new approval"
+            )
+        self.validate(work_item)
+        project = project_of(out_root, work_item["project"])
+        trigger = work_item.get("trigger")
+        if not isinstance(trigger, Mapping):
+            raise RouterError("the Work Item carries no trigger; the request cannot be read")
+        try:
+            payload = json.loads(trigger["payload"])
+            request = ApplyRequest.from_dict(payload["request"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RouterError(f"the stored request is not valid: {exc}") from exc
+        if request.mode != "apply":
+            raise RouterError(f"the request is a {request.mode}, not an apply")
+
+        row = _change_row(project, request.change_work_item, work_item["project"])
+        if row.get("project") != work_item["project"]:
+            raise RouterError(
+                f"change Work Item {request.change_work_item} belongs to project "
+                f"{row.get('project')!r}, not {work_item['project']!r}"
+            )
+        if row.get("protocol") != "bounded-change-v0.1":
+            raise RouterError(
+                f"change Work Item {request.change_work_item} has protocol "
+                f"{row.get('protocol')!r}, not bounded-change-v0.1"
+            )
+        if row.get("state") != "completed":
+            raise RouterError(
+                f"change Work Item {request.change_work_item} is {row.get('state')!r}, "
+                "not completed; only a completed change can be applied"
+            )
+        try:
+            make_dir = find_make_campaign(project, request.change_work_item)
+            plan = load_apply_plan(make_dir)
+        except ApplyError as exc:
+            raise RouterError(str(exc)) from exc
+        scope = apply_scope(request.change_work_item, plan, request.verify)
+        if scope != str(mandate["scope"]):
+            raise RouterError(
+                "the approved scope does not match the apply rendered from the stored "
+                "request; submit again and approve again"
+            )
+
+        work_item_id = work_item["work_item_id"]
+        if campaign_directories(project, work_item_id, APPLY_RUN_MARKER):
+            raise RouterError(
+                f"the campaign directory of Work Item {work_item_id} already exists; "
+                "a retry is a new request and a new approval"
+            )
+        run_dir = project / "runs" / (
+            time.strftime("%Y-%m-%d", time.gmtime()) + APPLY_RUN_MARKER + work_item_id
+        )
+        try:
+            change_request = ChangeRequest.from_dict(
+                json.loads((make_dir / "request.json").read_text(encoding="utf-8")), project
+            )
+            rendered = render_apply(
+                project, work_item_id, request, plan, change_request=change_request
+            )
+        except (OSError, json.JSONDecodeError, ChangeRequestError, ApplyError) as exc:
+            raise RouterError(f"the apply campaign cannot be rendered: {exc}") from exc
+        store = CampaignStore(run_dir)
+        store.initialize(rendered.protocol_path, rendered.brief_path)
+        (run_dir / APPLY_REQUEST).write_text(
+            json.dumps(request.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        approval_hash = _approval_hash(project, work_item_id)
+        write_apply_context(
+            run_dir,
+            apply_work_item=work_item_id,
+            change_work_item=request.change_work_item,
+            approver=str(mandate["issuer"]),
+            approval_hash=approval_hash,
+            mode=request.mode,
+        )
+        approver = str(mandate["issuer"])
+        note = f"work item {work_item_id}, mandate {mandate['mandate_id']}, approval {approval_hash}"
+        store.approve_start(approver, note)
+        with _repo_on_pythonpath():
+            state = drive(
+                store,
+                self._build(store, project),
+                approver,
+                note,
+                fresh=True,
+                confirm_stage=CONFIRM_APPLY_STAGE,
+            )
+        return result_for_apply(store, run_dir, work_item, mandate, request, state)
+
+    def reconcile(
+        self,
+        work_item: Mapping[str, Any],
+        mandate: Mapping[str, Any],
+        attempt: int,
+        out_root: Path | None = None,
+    ) -> dict[str, Any] | None:
+        if attempt != 1:
+            raise RouterError(
+                f"an apply runs once per Work Item, not attempt {attempt}; "
+                "a retry is a new request and a new approval"
+            )
+        project = project_of(out_root, work_item["project"])
+        existing = campaign_directories(project, work_item["work_item_id"], APPLY_RUN_MARKER)
+        if not existing:
+            # Nothing was started. The control engine may start a fresh attempt.
+            return None
+        if len(existing) > 1:
+            raise RouterError(f"Work Item has {len(existing)} campaign directories")
+        run_dir = existing[0]
+        request = load_apply_request(run_dir)
+        store = CampaignStore(run_dir)
+        store.reconcile()
+        with _repo_on_pythonpath():
+            state = drive(
+                store,
+                self._build(store, project),
+                str(mandate["issuer"]),
+                approval_note(work_item, mandate),
+                fresh=False,
+                confirm_stage=CONFIRM_APPLY_STAGE,
+            )
+        return result_for_apply(store, run_dir, work_item, mandate, request, state)
+
+
+def result_for_apply(
+    store: CampaignStore,
+    run_dir: Path,
+    work_item: Mapping[str, Any],
+    mandate: Mapping[str, Any],
+    request: ApplyRequest,
+    state: CampaignState,
+) -> dict[str, Any]:
+    """The task pack result of an apply, from the files of the campaign."""
+
+    completed = state.state == "completed"
+    stage = _stage_report(run_dir, APPLY_STAGE)
+    receipt_path = run_dir / APPLY_RECEIPT
+    receipt: dict[str, Any] | None = None
+    if receipt_path.is_file():
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            receipt = None
+    errors = [] if completed else [str(item) for item in stage["errors"]]
+    if not completed and not errors:
+        errors = [f"the apply campaign is {state.state}"]
+    return {
+        "run_id": run_dir.name,
+        "protocol": APPLY_PROTOCOL,
+        "protocol_hash": task_pack_hash(APPLY_PROTOCOL),
+        "outcome": "completed" if completed else "failed",
+        "gate_report": {
+            "campaign_state": state.state,
+            "stages": [stage],
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        },
+        "receipt": {
+            "work_item_id": work_item["work_item_id"],
+            "mandate_id": mandate["mandate_id"],
+            "campaign_dir": str(run_dir),
+            "of_work_item": request.change_work_item,
+            "apply_work_item": work_item["work_item_id"],
+            "apply_receipt": str(receipt_path) if receipt else None,
+            "status": receipt.get("status") if receipt else None,
+            "approver": receipt.get("approver") if receipt else str(mandate["issuer"]),
+            "outcome": "completed" if completed else "failed",
+            "errors": errors,
+        },
+        "candidate_file": str(receipt_path) if receipt else None,
+    }
 
 
 def _check_staged(staged: list[Path], rendered: Rendered) -> None:

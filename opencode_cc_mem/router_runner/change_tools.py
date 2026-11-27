@@ -60,6 +60,19 @@ from campaign_runner.process import stop_process_group
 from campaign_runner.security import redact_paths, redact_secrets
 from campaign_runner.state import utc_now
 
+from .apply_change import (
+    APPLY_RECEIPT,
+    BACKUP_DIR,
+    ROLLBACK_RECEIPT,
+    ApplyError,
+    ApplyPlan,
+    find_apply_campaign,
+    find_make_campaign,
+    load_apply_context,
+    load_apply_pack,
+    load_apply_plan,
+    load_apply_request,
+)
 from .bounded_change import load_pack
 from .change_request import ChangeRequest, ChangeRequestError, check_path, has_symlink_component
 
@@ -70,6 +83,10 @@ EXIT_REFUSED = 3
 EXIT_INTERNAL = 4
 
 CHECK_COMMAND = "check"
+APPLY_COMMAND = "apply"
+ROLLBACK_COMMAND = "rollback"
+CONFIRM_COMMAND = "confirm"
+COMMANDS = (CHECK_COMMAND, APPLY_COMMAND, ROLLBACK_COMMAND, CONFIRM_COMMAND)
 PATCH = "work/change.patch"
 PLAN = "reports/apply-plan.json"
 VERIFY_STDOUT = "verify.stdout.log"
@@ -875,6 +892,419 @@ def _run_in_copy(
     return outcome
 
 
+# --------------------------------------------------------------------------
+# apply, rollback, confirm (plan M4)
+# --------------------------------------------------------------------------
+
+
+def _check_run_dir(run_dir: Path, project: Path) -> None:
+    if not run_dir.is_dir():
+        raise CheckError(EXIT_USAGE, [f"run directory does not exist: {run_dir}"])
+    if not project.is_dir():
+        raise CheckError(EXIT_USAGE, [f"project directory does not exist: {project}"])
+    if not run_dir.is_relative_to(project):
+        raise CheckError(EXIT_USAGE, ["the run directory is not inside the project directory"])
+
+
+def _sha_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _atomic_write(path: Path, body: bytes, mode: int) -> None:
+    """Write ``body`` to ``path`` through a temporary file in the same directory."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=".apply-", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode & 0o777)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _restore_file(backup: Path, target: Path) -> None:
+    mode = stat.S_IMODE(backup.stat().st_mode)
+    _remove_path(target)
+    _atomic_write(target, backup.read_bytes(), mode)
+
+
+def _copy_backup(source: Path, backup: Path) -> None:
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, backup)
+
+
+def _plan_bodies(
+    plan: ApplyPlan, make_dir: Path, project: Path
+) -> tuple[bytes, dict[str, bytes], dict[str, bytes]]:
+    """The patch and the before/after bytes of every target, checked again.
+
+    The apply plan is data. A hand edit (a target that the change did not
+    approve, another patch, another hash) is refused here, before a backup
+    directory or a project file is written.
+    """
+
+    try:
+        raw = json.loads((make_dir / "request.json").read_text(encoding="utf-8"))
+        approved_targets = raw["targets"]
+        if not isinstance(approved_targets, list) or not all(
+            isinstance(item, str) for item in approved_targets
+        ):
+            raise TypeError("the approved change holds no target list")
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise CheckError(EXIT_USAGE, [f"cannot read the approved change: {exc}"]) from exc
+    plan_paths = [target.path for target in plan.targets]
+    if set(plan_paths) != set(approved_targets):
+        raise CheckError(
+            EXIT_FAILED,
+            [
+                "the apply plan does not hold the approved targets: "
+                f"plan={sorted(plan_paths)} approved={sorted(approved_targets)}"
+            ],
+        )
+    bases: dict[str, bytes] = {}
+    for target in plan.targets:
+        try:
+            relative, resolved = check_path(project, target.path)
+        except ChangeRequestError as exc:
+            raise CheckError(EXIT_FAILED, [f"refused, target {target.path!r}: {exc}"]) from exc
+        if relative != target.path:
+            raise CheckError(EXIT_FAILED, [f"target {target.path!r} is not a clean path"])
+        if has_symlink_component(project, target.path) or not resolved.is_file():
+            raise CheckError(EXIT_FAILED, [f"target is not a real file: {target.path}"])
+        try:
+            info = resolved.stat()
+            body = resolved.read_bytes()
+        except OSError as exc:
+            raise CheckError(EXIT_FAILED, [f"cannot read target {target.path}: {exc}"]) from exc
+        if info.st_nlink > 1:
+            raise CheckError(
+                EXIT_FAILED, [f"target has {info.st_nlink} hard links: {target.path}"]
+            )
+        if hashlib.sha256(body).hexdigest() != target.base_sha256:
+            raise CheckError(EXIT_FAILED, [f"target changed after the patch: {target.path}"])
+        bases[target.path] = body
+    try:
+        patch_bytes = (make_dir / plan.patch).read_bytes()
+    except OSError as exc:
+        raise CheckError(EXIT_FAILED, [f"cannot read the patch: {exc}"]) from exc
+    if hashlib.sha256(patch_bytes).hexdigest() != plan.patch_sha256:
+        raise CheckError(EXIT_FAILED, ["the patch does not have the hash of the apply plan"])
+    try:
+        files = parse_patch(patch_bytes)
+    except PatchFormatError as exc:
+        raise CheckError(EXIT_FAILED, [f"the patch is not a unified diff: {exc}"]) from exc
+    if {patch.path for patch in files} != set(plan_paths):
+        raise CheckError(EXIT_FAILED, ["the patch does not touch exactly the plan targets"])
+    news = _apply_all(files, bases)
+    for target in plan.targets:
+        new = news[target.path]
+        if hashlib.sha256(new).hexdigest() != target.new_sha256 or len(new) != target.bytes:
+            raise CheckError(
+                EXIT_FAILED, [f"the patched target does not match the plan: {target.path}"]
+            )
+    return patch_bytes, bases, news
+
+
+def _apply_verify_timeout() -> int:
+    try:
+        pack = load_apply_pack()
+    except ApplyError:
+        return DEFAULT_VERIFY_TIMEOUT
+    value = pack.get("apply", {}).get("verify_timeout_seconds", DEFAULT_VERIFY_TIMEOUT)
+    return value if isinstance(value, int) and value > 0 else DEFAULT_VERIFY_TIMEOUT
+
+
+def _verify_block(request: Any, outcome: Any) -> dict[str, Any]:
+    if outcome is None:
+        return {"argv": list(request.verify), "exit": None, "stdout": None, "stderr": None}
+    return {
+        "argv": list(request.verify),
+        "exit": outcome.returncode,
+        "stdout": f"reports/{VERIFY_STDOUT}",
+        "stderr": f"reports/{VERIFY_STDERR}",
+    }
+
+
+def _apply_receipt(
+    status: str,
+    context: dict[str, str],
+    plan: ApplyPlan,
+    targets: list[dict[str, str]],
+    request: Any,
+    started: str,
+    verify: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "status": status,
+        "of_work_item": context["change_work_item"],
+        "apply_work_item": context["apply_work_item"],
+        "patch_sha256": plan.patch_sha256,
+        "approver": context["approver"],
+        "approval_hash": context["approval_hash"],
+        "started_at": started,
+        "ended_at": utc_now(),
+        "targets": targets,
+        "verify": verify,
+    }
+
+
+def _write_apply_receipt(path: Path, receipt: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_receipt(path, receipt)
+    except OSError as exc:
+        raise CheckError(EXIT_INTERNAL, [f"cannot write {path.name}: {exc}"]) from exc
+
+
+def _restore_all(backup_dir: Path, targets: Sequence[Any], project: Path) -> None:
+    for target in targets:
+        backup = backup_dir / target.path
+        if backup.is_file():
+            _restore_file(backup, project / target.path)
+
+
+def apply(
+    run_dir: str | Path,
+    project: str | Path,
+    *,
+    before_write: Any = None,
+    verify_timeout: int | None = None,
+) -> dict[str, Any]:
+    """Put the checked patch into the real project files (plan M4).
+
+    The plan and the patch come from the make campaign of the change Work Item.
+    Every target is checked again, then backed up, then written through a
+    temporary file and ``os.replace``. The ``verify`` command runs in the
+    project. When it fails, every target is restored from the backup.
+    """
+
+    run_dir = Path(run_dir).resolve()
+    project = Path(project).resolve()
+    _check_run_dir(run_dir, project)
+    started = utc_now()
+    try:
+        request = load_apply_request(run_dir)
+    except ApplyError as exc:
+        raise CheckError(EXIT_USAGE, [str(exc)]) from exc
+    if request.mode != "apply":
+        raise CheckError(EXIT_USAGE, [f"the request is a {request.mode}, not an apply"])
+    try:
+        context = load_apply_context(run_dir)
+    except ApplyError as exc:
+        raise CheckError(EXIT_USAGE, [str(exc)]) from exc
+    if context["mode"] != "apply":
+        raise CheckError(EXIT_USAGE, ["the context is not an apply"])
+    if context["change_work_item"] != request.change_work_item:
+        raise CheckError(EXIT_REFUSED, ["the context names another change Work Item"])
+    try:
+        make_dir = find_make_campaign(project, request.change_work_item)
+        plan = load_apply_plan(make_dir)
+    except ApplyError as exc:
+        raise CheckError(EXIT_USAGE, [str(exc)]) from exc
+
+    # Everything below is checked before a backup directory or a project file
+    # is written (plan M4-1, M4-2, M4-3, M4-4, M4-19).
+    _patch_bytes, _bases, news = _plan_bodies(plan, make_dir, project)
+    if (run_dir / APPLY_RECEIPT).exists():
+        raise CheckError(EXIT_FAILED, ["this run directory already holds an apply receipt"])
+    backup_dir = run_dir / BACKUP_DIR
+    if backup_dir.exists():
+        raise CheckError(EXIT_FAILED, ["this run directory already holds a backup"])
+    backup_dir.mkdir(parents=True)
+    targets: list[dict[str, str]] = []
+    for target in plan.targets:
+        source = project / target.path
+        backup = backup_dir / target.path
+        _copy_backup(source, backup)
+        if _sha_file(backup) != target.base_sha256:
+            _remove_path(backup_dir)
+            raise CheckError(
+                EXIT_FAILED, [f"the backup of {target.path} does not match its base hash"]
+            )
+        targets.append(
+            {
+                "path": target.path,
+                "before_sha256": target.base_sha256,
+                "after_sha256": target.new_sha256,
+                "backup": f"{BACKUP_DIR}/{target.path}",
+            }
+        )
+
+    try:
+        for index, target in enumerate(plan.targets):
+            if before_write is not None:
+                before_write(index, project / target.path)
+            path = project / target.path
+            _atomic_write(path, news[target.path], stat.S_IMODE(path.stat().st_mode))
+    except OSError as exc:
+        _restore_all(backup_dir, plan.targets, project)
+        receipt = _apply_receipt(
+            "failed", context, plan, targets, request, started, _verify_block(request, None)
+        )
+        _write_apply_receipt(run_dir / APPLY_RECEIPT, receipt)
+        raise CheckError(EXIT_FAILED, [f"could not write the targets: {exc}"]) from exc
+
+    timeout = verify_timeout if verify_timeout is not None else _apply_verify_timeout()
+    outcome = _run_verify(request.verify, project, timeout, run_dir / "reports")
+    verify = _verify_block(request, outcome)
+    if outcome.start_error:
+        _restore_all(backup_dir, plan.targets, project)
+        receipt = _apply_receipt("failed", context, plan, targets, request, started, verify)
+        _write_apply_receipt(run_dir / APPLY_RECEIPT, receipt)
+        raise CheckError(EXIT_FAILED, [outcome.start_error])
+    if outcome.timed_out:
+        _restore_all(backup_dir, plan.targets, project)
+        receipt = _apply_receipt("failed", context, plan, targets, request, started, verify)
+        _write_apply_receipt(run_dir / APPLY_RECEIPT, receipt)
+        raise CheckError(EXIT_FAILED, [f"verify timed out after {timeout} seconds"])
+    if outcome.returncode != 0:
+        _restore_all(backup_dir, plan.targets, project)
+        receipt = _apply_receipt("failed", context, plan, targets, request, started, verify)
+        _write_apply_receipt(run_dir / APPLY_RECEIPT, receipt)
+        reports = run_dir / "reports"
+        errors = _tail(reports / VERIFY_STDERR, "stderr")
+        errors += _tail(reports / VERIFY_STDOUT, "stdout")
+        errors.append(f"verify exited with code {outcome.returncode}")
+        raise CheckError(EXIT_FAILED, errors)
+    receipt = _apply_receipt("applied", context, plan, targets, request, started, verify)
+    _write_apply_receipt(run_dir / APPLY_RECEIPT, receipt)
+    return receipt
+
+
+def rollback(
+    run_dir: str | Path, project: str | Path, *, verify_timeout: int | None = None
+) -> dict[str, Any]:
+    """Restore every target from the backup of a completed apply."""
+
+    run_dir = Path(run_dir).resolve()
+    project = Path(project).resolve()
+    _check_run_dir(run_dir, project)
+    started = utc_now()
+    try:
+        request = load_apply_request(run_dir)
+    except ApplyError as exc:
+        raise CheckError(EXIT_USAGE, [str(exc)]) from exc
+    if request.mode != "rollback":
+        raise CheckError(EXIT_USAGE, [f"the request is a {request.mode}, not a rollback"])
+    try:
+        context = load_apply_context(run_dir)
+    except ApplyError as exc:
+        raise CheckError(EXIT_USAGE, [str(exc)]) from exc
+    if context["mode"] != "rollback":
+        raise CheckError(EXIT_USAGE, ["the context is not a rollback"])
+    try:
+        apply_dir = find_apply_campaign(project, request.change_work_item)
+    except ApplyError as exc:
+        raise CheckError(EXIT_FAILED, [str(exc)]) from exc
+    try:
+        receipt = json.loads((apply_dir / APPLY_RECEIPT).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckError(EXIT_FAILED, [f"cannot read the apply receipt: {exc}"]) from exc
+    if receipt.get("status") != "applied":
+        raise CheckError(
+            EXIT_FAILED,
+            [f"the apply is {receipt.get('status')!r}, not applied; nothing to roll back"],
+        )
+    for item in receipt.get("targets", []):
+        target = project / item["path"]
+        backup = apply_dir / item["backup"]
+        try:
+            if _sha_file(target) != item["after_sha256"]:
+                raise CheckError(EXIT_FAILED, [f"target changed after the apply: {item['path']}"])
+            if _sha_file(backup) != item["before_sha256"]:
+                raise CheckError(
+                    EXIT_FAILED,
+                    [f"the backup of {item['path']} does not match the base hash"],
+                )
+        except OSError as exc:
+            raise CheckError(EXIT_FAILED, [f"cannot read {item['path']}: {exc}"]) from exc
+
+    restored: list[dict[str, str]] = []
+    for item in receipt.get("targets", []):
+        backup = apply_dir / item["backup"]
+        _restore_file(backup, project / item["path"])
+        restored.append(
+            {
+                "path": item["path"],
+                "before_sha256": item["after_sha256"],
+                "after_sha256": item["before_sha256"],
+                "backup": item["backup"],
+            }
+        )
+
+    timeout = verify_timeout if verify_timeout is not None else _apply_verify_timeout()
+    outcome = _run_verify(request.verify, project, timeout, run_dir / "reports")
+    verify = _verify_block(request, outcome)
+    status = (
+        "rolled_back"
+        if outcome.returncode == 0 and not outcome.start_error and not outcome.timed_out
+        else "failed"
+    )
+    rollback_receipt = {
+        "schema": 1,
+        "status": status,
+        "of_work_item": receipt.get("of_work_item"),
+        "apply_work_item": receipt.get("apply_work_item"),
+        "patch_sha256": receipt.get("patch_sha256"),
+        "approver": context["approver"],
+        "approval_hash": context["approval_hash"],
+        "started_at": started,
+        "ended_at": utc_now(),
+        "restored": restored,
+        "verify": verify,
+    }
+    _write_apply_receipt(run_dir / ROLLBACK_RECEIPT, rollback_receipt)
+    if status != "rolled_back":
+        reports = run_dir / "reports"
+        errors = _tail(reports / VERIFY_STDERR, "stderr")
+        errors += _tail(reports / VERIFY_STDOUT, "stdout")
+        errors.append(f"verify exited with code {outcome.returncode}")
+        raise CheckError(EXIT_FAILED, errors)
+    return rollback_receipt
+
+
+def confirm(run_dir: str | Path, project: str | Path) -> dict[str, Any]:
+    """The gate of the apply stage: exit 0 only when every target is applied."""
+
+    run_dir = Path(run_dir).resolve()
+    project = Path(project).resolve()
+    _check_run_dir(run_dir, project)
+    path = run_dir / APPLY_RECEIPT
+    if not path.is_file():
+        raise CheckError(EXIT_FAILED, ["the apply receipt is missing"])
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckError(EXIT_FAILED, [f"cannot read the apply receipt: {exc}"]) from exc
+    if receipt.get("status") != "applied":
+        raise CheckError(
+            EXIT_FAILED, [f"the apply is {receipt.get('status')!r}, not applied"]
+        )
+    for item in receipt.get("targets", []):
+        target = project / item["path"]
+        if not target.is_file() or _sha_file(target) != item["after_sha256"]:
+            raise CheckError(
+                EXIT_FAILED, [f"target does not have its after hash: {item['path']}"]
+            )
+    return receipt
+
+
 def _on_signal(signum: int, _frame: Any) -> None:
     if not _STOP:
         _STOP.append(signal.Signals(signum).name)
@@ -887,9 +1317,13 @@ def _print_errors(errors: Sequence[str]) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments != [CHECK_COMMAND]:
-        print(f"usage: python -m router_runner.change_tools {CHECK_COMMAND}", file=sys.stderr)
+    if len(arguments) != 1 or arguments[0] not in COMMANDS:
+        print(
+            f"usage: python -m router_runner.change_tools {'|'.join(COMMANDS)}",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
+    command = arguments[0]
     for received in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(received, _on_signal)
     run_dir = os.environ.get("MAGNOLIA_RUN_DIR")
@@ -900,23 +1334,49 @@ def main(argv: Sequence[str] | None = None) -> int:
                 EXIT_USAGE,
                 ["MAGNOLIA_RUN_DIR and MAGNOLIA_PROJECT_DIR must be set; the supervisor sets them"],
             )
-        plan = check(run_dir, project)
+        if command == CHECK_COMMAND:
+            plan = check(run_dir, project)
+            payload = {
+                "ok": True,
+                "patch_sha256": plan["patch_sha256"],
+                "targets": [item["path"] for item in plan["targets"]],
+                "verify_exit": plan["verify_exit"],
+            }
+        elif command == APPLY_COMMAND:
+            receipt = apply(run_dir, project)
+            payload = {
+                "ok": True,
+                "command": APPLY_COMMAND,
+                "status": receipt["status"],
+                "of_work_item": receipt["of_work_item"],
+                "apply_work_item": receipt["apply_work_item"],
+                "targets": [item["path"] for item in receipt["targets"]],
+            }
+        elif command == ROLLBACK_COMMAND:
+            receipt = rollback(run_dir, project)
+            payload = {
+                "ok": True,
+                "command": ROLLBACK_COMMAND,
+                "status": receipt["status"],
+                "of_work_item": receipt["of_work_item"],
+                "apply_work_item": receipt["apply_work_item"],
+                "restored": [item["path"] for item in receipt["restored"]],
+            }
+        else:
+            receipt = confirm(run_dir, project)
+            payload = {
+                "ok": True,
+                "command": CONFIRM_COMMAND,
+                "status": receipt["status"],
+                "targets": [item["path"] for item in receipt["targets"]],
+            }
     except CheckError as exc:
         _print_errors(exc.errors)
         return exc.code
     except Exception as exc:  # a failure of the tool itself is exit 4
         _print_errors([f"internal error: {exc!r}"])
         return EXIT_INTERNAL
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "patch_sha256": plan["patch_sha256"],
-                "targets": [item["path"] for item in plan["targets"]],
-                "verify_exit": plan["verify_exit"],
-            }
-        )
-    )
+    print(json.dumps(payload))
     return EXIT_OK
 
 

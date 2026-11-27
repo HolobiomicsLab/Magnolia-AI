@@ -25,6 +25,7 @@ DEFAULT_ALLOWLIST = frozenset({
     "memory-dreaming-v0.1",
     "nk2r-challenge-v0.1",
     "bounded-change-v0.1",
+    "apply-change-v0.1",
 })
 _ALLOWED_FIELDS = frozenset({
     "schema", "id", "kind", "status", "protocol_file", "protocol_hash",

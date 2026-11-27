@@ -221,6 +221,12 @@ def _check_argv(value: Any) -> tuple[str, ...]:
     return tuple(argv)
 
 
+def check_verify_argv(value: Any) -> tuple[str, ...]:
+    """The verify rule of a request, for apply and rollback requests too."""
+
+    return _check_argv(value)
+
+
 def _int_cap(value: Any, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ChangeRequestError(f"{name} must be a positive integer")
