@@ -28,6 +28,19 @@ log = logging.getLogger(__name__)
 _STARTUP_ENV = os.environ.get("MAGNOLIA_PROJECT_DIR", ".")
 _ACTIVE_REL = ".magnolia/.active-project"
 _ACTIVE_DIR_REL = ".magnolia/.active-project-dir"
+_PIN_ENV = "MAGNOLIA_PROJECT_PIN"
+_PIN_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def hard_pinned() -> bool:
+    """True when this server must never follow a marker to another project.
+
+    The front session sets this switch. Without it, a newer
+    ``.active-project`` marker may move a running memory server to the project
+    that was launched last (the stale-server override). The front must keep its
+    own store, because its job is to talk about several projects.
+    """
+    return os.environ.get(_PIN_ENV, "").strip().lower() in _PIN_VALUES
 
 
 def _startup_project_dir() -> str:
@@ -116,6 +129,10 @@ def effective_project_dir(explicit: str | None = None) -> str:
     """Resolve the project directory for THIS call."""
     if explicit:
         return explicit
+    if hard_pinned():
+        # The front stays on its own store. No request header and no marker may
+        # move it, because the last launched project is not the front's project.
+        return _STARTUP_ENV
     hint = _request_hint()
     if hint:
         if hint != _STARTUP_ENV:

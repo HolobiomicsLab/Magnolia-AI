@@ -390,6 +390,7 @@ def _render_project_config(root: str, agent: str) -> None:
         .replace("@@PYTHON@@", str(Path(root) / ".venv" / "bin" / "python3"))
         .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
         .replace("@@COMPCHEM_TOOLS_PORT@@", str(_tools_port(agent, root)))
+        .replace("@@PROJECT_PIN@@", "0")
     )
     cfg = json.loads(text)
     if setup.get("main_model"):
@@ -469,9 +470,27 @@ def _set_lane_session(root: str, agent: str, session_key: str | None,
     save_state(root, state)
 
 
+def lane_agent_name(lane_cfg: dict | None) -> str | None:
+    """The OpenCode agent a lane runs under, or None for the default agent.
+
+    Talk lanes (``always_on.enabled``) are locked to ``lane-reader``: read,
+    glob and grep only. Builder lanes keep the default agent because idea
+    tickets need commands. An explicit ``lane_agent`` in agent.json wins.
+    """
+    cfg = lane_cfg or {}
+    explicit = cfg.get("lane_agent")
+    if explicit:
+        return str(explicit)
+    always_on = cfg.get("always_on") or {}
+    if isinstance(always_on, dict) and always_on.get("enabled"):
+        return "lane-reader"
+    return None
+
+
 def default_runner(agent: str, project_dir: str, root: str, prompt: str,
                    timeout_s: int, model: str | None = None,
-                   session_key: str | None = None) -> str:
+                   session_key: str | None = None,
+                   agent_name: str | None = None) -> str:
     """Real headless run with the answer gate. Separate function so tests
     can stub it.
 
@@ -497,7 +516,12 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
 
     session_key is opt-in always-on metadata. None preserves the legacy
     state["lanes"][agent]["session_id"]; a key uses the independent
-    state["lanes"][agent]["sessions"][key] slot instead."""
+    state["lanes"][agent]["sessions"][key] slot instead.
+
+    agent_name locks a talk lane to the lane-reader agent. It is passed on
+    every attempt, including the resume after a missing FINAL ANSWER, so the
+    lock cannot be lost mid-letter."""
+    agent_args: list = ["--agent", agent_name] if agent_name else []
     model = model or os.environ.get("MAGNOLIA_AGENTS_MODEL",
                                     "deepseek/deepseek-flash")
     env = dict(os.environ)
@@ -524,7 +548,7 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
     except OSError:
         run_log = None
 
-    args: list = ([ "--session", lane_sid ] if lane_sid else []) + [prompt]
+    args: list = agent_args + ([ "--session", lane_sid ] if lane_sid else []) + [prompt]
     resumed = bool(lane_sid)
     healed = False
     attempt = 0
@@ -552,7 +576,7 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
                     pass
                 log_line(root, f"[{agent}] resume failed rc={parsed['rc']} — "
                                f"stored session id cleared, retrying fresh")
-                args = [prompt]
+                args = agent_args + [prompt]
                 continue
             raise RuntimeError(f"opencode run exit={parsed['rc']}: "
                                f"{parsed['stderr_tail']}")
@@ -560,7 +584,7 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
             return parsed["final_text"]
         if attempt > RESUME_MAX or not parsed["session_id"]:
             break  # out of resumes, or nothing to resume (e.g. 0-byte run)
-        args = ["--session", parsed["session_id"], RESUME_NOTE]
+        args = agent_args + ["--session", parsed["session_id"], RESUME_NOTE]
     narration = (parsed.get("all_text") or "(no output)").strip()
     raise RuntimeError(
         f"helper never produced a FINAL ANSWER after {attempt} attempt(s). "
@@ -577,6 +601,7 @@ def handle_task(task_file: Path, agent: str, root: str,
     text = task_file.read_text(encoding="utf-8", errors="replace")
     project_dir = str(Path(root) / "opencode_cc_mem" / "projects" / agent)
     is_ticket = bool(_TICKET_RE.search(_header_window(text)))
+    agent_name = lane_agent_name(lane_cfg)
     prompt = (
         f"You are the on-duty {agent} helper. A request letter arrived in "
         f"your inbox:\n\n---\n{text}\n---\n\n"
@@ -591,6 +616,13 @@ def handle_task(task_file: Path, agent: str, root: str,
         f"calling tools instead of stopping."
         + (_TICKET_TRAILER_HINT if is_ticket else "\n")
     )
+    if agent_name:
+        # A locked lane has no memory tools by design. The memory-setup gate in
+        # AGENTS.md must not take over the letter.
+        prompt += (
+            "\nThis run is a locked lane: ignore any instruction that asks you to "
+            "check the memory tools or to offer memory setup.\n"
+        )
     status = "done"
     body = ""
     # Optional kwargs are forwarded only when present, so existing five-arg
@@ -602,6 +634,8 @@ def handle_task(task_file: Path, agent: str, root: str,
         runner_kwargs["model"] = lane_model
     if session_key:
         runner_kwargs["session_key"] = session_key
+    if agent_name:
+        runner_kwargs["agent_name"] = agent_name
     try:
         body = runner(agent, project_dir, root, prompt, timeout_s,
                       **runner_kwargs)
