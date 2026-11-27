@@ -86,7 +86,14 @@ CHECK_COMMAND = "check"
 APPLY_COMMAND = "apply"
 ROLLBACK_COMMAND = "rollback"
 CONFIRM_COMMAND = "confirm"
-COMMANDS = (CHECK_COMMAND, APPLY_COMMAND, ROLLBACK_COMMAND, CONFIRM_COMMAND)
+CONFIRM_ROLLBACK_COMMAND = "confirm-rollback"
+COMMANDS = (
+    CHECK_COMMAND,
+    APPLY_COMMAND,
+    ROLLBACK_COMMAND,
+    CONFIRM_COMMAND,
+    CONFIRM_ROLLBACK_COMMAND,
+)
 PATCH = "work/change.patch"
 PLAN = "reports/apply-plan.json"
 VERIFY_STDOUT = "verify.stdout.log"
@@ -1248,17 +1255,12 @@ def rollback(
             }
         )
 
-    timeout = verify_timeout if verify_timeout is not None else _apply_verify_timeout()
-    outcome = _run_verify(request.verify, project, timeout, run_dir / "reports")
-    verify = _verify_block(request, outcome)
-    status = (
-        "rolled_back"
-        if outcome.returncode == 0 and not outcome.start_error and not outcome.timed_out
-        else "failed"
-    )
+    # The verify of the change checks the applied state. After a rollback it
+    # would fail by design, so the rollback does not run it. The proof is the
+    # restored hash of every target, checked again by ``confirm-rollback``.
     rollback_receipt = {
         "schema": 1,
-        "status": status,
+        "status": "rolled_back",
         "of_work_item": receipt.get("of_work_item"),
         "apply_work_item": receipt.get("apply_work_item"),
         "patch_sha256": receipt.get("patch_sha256"),
@@ -1267,15 +1269,9 @@ def rollback(
         "started_at": started,
         "ended_at": utc_now(),
         "restored": restored,
-        "verify": verify,
+        "verify": _verify_block(request, None),
     }
     _write_apply_receipt(run_dir / ROLLBACK_RECEIPT, rollback_receipt)
-    if status != "rolled_back":
-        reports = run_dir / "reports"
-        errors = _tail(reports / VERIFY_STDERR, "stderr")
-        errors += _tail(reports / VERIFY_STDOUT, "stdout")
-        errors.append(f"verify exited with code {outcome.returncode}")
-        raise CheckError(EXIT_FAILED, errors)
     return rollback_receipt
 
 
@@ -1301,6 +1297,32 @@ def confirm(run_dir: str | Path, project: str | Path) -> dict[str, Any]:
         if not target.is_file() or _sha_file(target) != item["after_sha256"]:
             raise CheckError(
                 EXIT_FAILED, [f"target does not have its after hash: {item['path']}"]
+            )
+    return receipt
+
+
+def confirm_rollback(run_dir: str | Path, project: str | Path) -> dict[str, Any]:
+    """The gate of the rollback stage: exit 0 only when every target is back."""
+
+    run_dir = Path(run_dir).resolve()
+    project = Path(project).resolve()
+    _check_run_dir(run_dir, project)
+    path = run_dir / ROLLBACK_RECEIPT
+    if not path.is_file():
+        raise CheckError(EXIT_FAILED, ["the rollback receipt is missing"])
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckError(EXIT_FAILED, [f"cannot read the rollback receipt: {exc}"]) from exc
+    if receipt.get("status") != "rolled_back":
+        raise CheckError(
+            EXIT_FAILED, [f"the rollback is {receipt.get('status')!r}, not rolled_back"]
+        )
+    for item in receipt.get("restored", []):
+        target = project / item["path"]
+        if not target.is_file() or _sha_file(target) != item["after_sha256"]:
+            raise CheckError(
+                EXIT_FAILED, [f"target does not have its base hash: {item['path']}"]
             )
     return receipt
 
@@ -1362,13 +1384,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "apply_work_item": receipt["apply_work_item"],
                 "restored": [item["path"] for item in receipt["restored"]],
             }
-        else:
+        elif command == CONFIRM_COMMAND:
             receipt = confirm(run_dir, project)
             payload = {
                 "ok": True,
                 "command": CONFIRM_COMMAND,
                 "status": receipt["status"],
                 "targets": [item["path"] for item in receipt["targets"]],
+            }
+        else:
+            receipt = confirm_rollback(run_dir, project)
+            payload = {
+                "ok": True,
+                "command": CONFIRM_ROLLBACK_COMMAND,
+                "status": receipt["status"],
+                "restored": [item["path"] for item in receipt["restored"]],
             }
     except CheckError as exc:
         _print_errors(exc.errors)

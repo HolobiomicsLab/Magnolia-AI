@@ -1016,7 +1016,7 @@ def test_unknown_command_or_argument_exits_2(tmp_path, arguments):
         timeout=60,
     )
     assert result.returncode == 2
-    assert "usage: python -m router_runner.change_tools check|apply|rollback|confirm" in result.stderr
+    assert "usage: python -m router_runner.change_tools check|apply|rollback|confirm|confirm-rollback" in result.stderr
 
 
 @pytest.mark.parametrize("missing", ["MAGNOLIA_RUN_DIR", "MAGNOLIA_PROJECT_DIR"])

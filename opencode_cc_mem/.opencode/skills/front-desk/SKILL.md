@@ -51,6 +51,8 @@ python3 -m router_runner.front change run --lane P --work-item WI
 python3 -m router_runner.front change status --lane P --work-item WI
 python3 -m router_runner.front change stop --lane P --work-item WI
 python3 -m router_runner.front change report --lane P --work-item WI [--thread K]
+python3 -m router_runner.front change apply --lane P --change-work-item WI
+python3 -m router_runner.front change rollback --lane P --apply-work-item WI
 ```
 
 Write the message text, or a change request, into your own home before you use
@@ -154,6 +156,35 @@ proves the patch. Tell the human this: the patch is checked, not applied.
    ```text
    python3 -m router_runner.front change stop --lane P --work-item WI
    ```
+
+7. **Apply** a completed change. This is a second job and a second approval:
+
+   ```text
+   python3 -m router_runner.front change apply --lane P --change-work-item WI
+   ```
+
+   It submits the apply of the checked patch. Show the human the targets, the
+   patch hash and the check. The human runs the same `change approve` command
+   with the new Work Item and nonce, in their own terminal. Then:
+
+   ```text
+   python3 -m router_runner.front change run --lane P --work-item WI
+   ```
+
+   When `receipt.status` is `applied`, the real project files have the patch.
+   The gate `confirm` checked every target. The apply keeps a backup under the
+   run directory.
+
+8. **Roll back** a completed apply. This is a third job and a third approval:
+
+   ```text
+   python3 -m router_runner.front change rollback --lane P --apply-work-item WI
+   ```
+
+   The human approves it in their own terminal, then `change run`. When
+   `receipt.status` is `rolled_back`, the files are byte for byte what they
+   were before the apply. The gate `confirm-rollback` checked the restored
+   hashes. Do not roll back a failed apply; there is nothing to restore.
 
 ## Approval
 

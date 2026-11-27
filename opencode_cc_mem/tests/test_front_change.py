@@ -895,3 +895,70 @@ def test_report_without_a_thread_exits_2(tmp_path, monkeypatch):
         front.change_report(LANE, asked["work_item"], root=tmp_path)
 
     assert error.value.code == 2
+
+
+# ----------------------------------------------------------------------------
+# M4: change apply and change rollback
+# ----------------------------------------------------------------------------
+
+
+def _completed_change(tmp_path: Path, monkeypatch) -> dict:
+    """A make job that ended, with a plan under its run directory."""
+
+    _safe(monkeypatch, "patch")
+    _setup(tmp_path)
+    asked = _submit(tmp_path)
+    _approve(tmp_path, asked)
+    run = _run(tmp_path, asked)
+    assert _finished(tmp_path, asked, run["pid"])["work_item"]["state"] == "completed"
+    return asked
+
+
+def test_change_apply_runs_a_completed_change(tmp_path, monkeypatch):
+    asked = _completed_change(tmp_path, monkeypatch)
+    apply = front.change_apply(LANE, asked["work_item"], root=tmp_path)
+    assert apply["state"] == "candidate"
+    assert apply["of_work_item"] == asked["work_item"]
+    assert apply["patch_sha256"]
+    assert apply["summary"]["targets"] == [X]
+    _approve(tmp_path, apply)
+    run = _run(tmp_path, apply)
+    done = _finished(tmp_path, apply, run["pid"])
+    assert done["work_item"]["state"] == "completed"
+    assert done["receipt"]["status"] == "applied"
+    lane = tmp_path / "opencode_cc_mem" / "projects" / LANE
+    assert (lane / X).read_bytes() == b"def status():\n    return 'right'\n"
+
+
+def test_change_rollback_restores_the_files(tmp_path, monkeypatch):
+    change = _completed_change(tmp_path, monkeypatch)
+    apply = front.change_apply(LANE, change["work_item"], root=tmp_path)
+    _approve(tmp_path, apply)
+    run = _run(tmp_path, apply)
+    assert _finished(tmp_path, apply, run["pid"])["receipt"]["status"] == "applied"
+    rollback = front.change_rollback(LANE, apply["work_item"], root=tmp_path)
+    assert rollback["of_work_item"] == change["work_item"]
+    _approve(tmp_path, rollback)
+    run = _run(tmp_path, rollback)
+    done = _finished(tmp_path, rollback, run["pid"])
+    assert done["work_item"]["state"] == "completed"
+    assert done["receipt"]["status"] == "rolled_back"
+    lane = tmp_path / "opencode_cc_mem" / "projects" / LANE
+    assert (lane / X).read_bytes() == X_BASE
+
+
+def test_change_apply_refuses_a_change_that_is_not_completed(tmp_path, monkeypatch):
+    _safe(monkeypatch, "patch")
+    _setup(tmp_path)
+    asked = _submit(tmp_path)
+    with pytest.raises(front.FrontError) as error:
+        front.change_apply(LANE, asked["work_item"], root=tmp_path)
+    assert "not completed" in str(error.value)
+
+
+def test_change_rollback_refuses_an_apply_that_is_not_completed(tmp_path, monkeypatch):
+    change = _completed_change(tmp_path, monkeypatch)
+    apply = front.change_apply(LANE, change["work_item"], root=tmp_path)
+    with pytest.raises(front.FrontError) as error:
+        front.change_rollback(LANE, apply["work_item"], root=tmp_path)
+    assert "not completed" in str(error.value)

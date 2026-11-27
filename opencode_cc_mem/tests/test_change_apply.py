@@ -194,6 +194,7 @@ def test_apply_refuses_a_target_changed_after_the_patch(tmp_path):
     with pytest.raises(CheckError) as error:
         apply(run_dir, project)
     assert error.value.code == EXIT_FAILED
+    assert "target changed after the patch" in str(error.value)
     assert not (run_dir / BACKUP_DIR).exists()
     assert (project / X).read_bytes() == b"def status():\n    return 'edited'\n"
 
@@ -219,6 +220,7 @@ def test_apply_refuses_a_symlink_target_inside_the_project(tmp_path):
     with pytest.raises(CheckError) as error:
         apply(run_dir, project)
     assert error.value.code == EXIT_FAILED
+    assert "not a real file" in str(error.value)
     assert not (run_dir / BACKUP_DIR).exists()
     assert target.is_symlink()
     assert (project / "docs" / "readme.md").read_text(encoding="utf-8") == "read me\n"
@@ -377,6 +379,7 @@ def test_apply_refuses_a_plan_edited_by_hand(tmp_path):
     with pytest.raises(CheckError) as error:
         apply(run_dir, project)
     assert error.value.code == EXIT_FAILED
+    assert "does not hold the approved targets" in str(error.value)
     assert not (run_dir / BACKUP_DIR).exists()
     assert (project / "agent.json").read_bytes() == before
 

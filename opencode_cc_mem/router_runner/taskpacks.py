@@ -32,9 +32,13 @@ from .apply_change import (
     APPLY_RUN_MARKER,
     APPLY_STAGE,
     CONFIRM_APPLY_STAGE,
+    CONFIRM_ROLLBACK_STAGE,
+    ROLLBACK_RECEIPT,
+    ROLLBACK_STAGE,
     ApplyError,
     ApplyRequest,
     apply_scope,
+    find_apply_campaign,
     find_make_campaign,
     load_apply_plan,
     load_apply_request,
@@ -791,9 +795,8 @@ class ApplyChangeTaskPack:
             request = ApplyRequest.from_dict(payload["request"])
         except (KeyError, TypeError, ValueError) as exc:
             raise RouterError(f"the stored request is not valid: {exc}") from exc
-        if request.mode != "apply":
-            raise RouterError(f"the request is a {request.mode}, not an apply")
-
+        if request.mode not in ("apply", "rollback"):
+            raise RouterError(f"the request is a {request.mode}, not an apply or a rollback")
         row = _change_row(project, request.change_work_item, work_item["project"])
         if row.get("project") != work_item["project"]:
             raise RouterError(
@@ -815,6 +818,21 @@ class ApplyChangeTaskPack:
             plan = load_apply_plan(make_dir)
         except ApplyError as exc:
             raise RouterError(str(exc)) from exc
+        apply_work_item = work_item["work_item_id"]
+        if request.mode == "rollback":
+            try:
+                apply_dir = find_apply_campaign(project, request.change_work_item)
+                apply_receipt = json.loads(
+                    (apply_dir / APPLY_RECEIPT).read_text(encoding="utf-8")
+                )
+            except (ApplyError, OSError, json.JSONDecodeError) as exc:
+                raise RouterError(f"cannot read the apply of this change: {exc}") from exc
+            if apply_receipt.get("status") != "applied":
+                raise RouterError(
+                    f"the apply is {apply_receipt.get('status')!r}, not applied; "
+                    "nothing to roll back"
+                )
+            apply_work_item = str(apply_receipt.get("apply_work_item") or apply_work_item)
         scope = apply_scope(request.change_work_item, plan, request.verify)
         if scope != str(mandate["scope"]):
             raise RouterError(
@@ -848,7 +866,7 @@ class ApplyChangeTaskPack:
         approval_hash = _approval_hash(project, work_item_id)
         write_apply_context(
             run_dir,
-            apply_work_item=work_item_id,
+            apply_work_item=apply_work_item,
             change_work_item=request.change_work_item,
             approver=str(mandate["issuer"]),
             approval_hash=approval_hash,
@@ -857,6 +875,9 @@ class ApplyChangeTaskPack:
         approver = str(mandate["issuer"])
         note = f"work item {work_item_id}, mandate {mandate['mandate_id']}, approval {approval_hash}"
         store.approve_start(approver, note)
+        confirm_stage = (
+            CONFIRM_APPLY_STAGE if request.mode == "apply" else CONFIRM_ROLLBACK_STAGE
+        )
         with _repo_on_pythonpath():
             state = drive(
                 store,
@@ -864,7 +885,7 @@ class ApplyChangeTaskPack:
                 approver,
                 note,
                 fresh=True,
-                confirm_stage=CONFIRM_APPLY_STAGE,
+                confirm_stage=confirm_stage,
             )
         return result_for_apply(store, run_dir, work_item, mandate, request, state)
 
@@ -891,6 +912,9 @@ class ApplyChangeTaskPack:
         request = load_apply_request(run_dir)
         store = CampaignStore(run_dir)
         store.reconcile()
+        confirm_stage = (
+            CONFIRM_APPLY_STAGE if request.mode == "apply" else CONFIRM_ROLLBACK_STAGE
+        )
         with _repo_on_pythonpath():
             state = drive(
                 store,
@@ -898,7 +922,7 @@ class ApplyChangeTaskPack:
                 str(mandate["issuer"]),
                 approval_note(work_item, mandate),
                 fresh=False,
-                confirm_stage=CONFIRM_APPLY_STAGE,
+                confirm_stage=confirm_stage,
             )
         return result_for_apply(store, run_dir, work_item, mandate, request, state)
 
@@ -914,8 +938,9 @@ def result_for_apply(
     """The task pack result of an apply, from the files of the campaign."""
 
     completed = state.state == "completed"
-    stage = _stage_report(run_dir, APPLY_STAGE)
-    receipt_path = run_dir / APPLY_RECEIPT
+    is_apply = request.mode == "apply"
+    receipt_path = run_dir / (APPLY_RECEIPT if is_apply else ROLLBACK_RECEIPT)
+    stage = _stage_report(run_dir, APPLY_STAGE if is_apply else ROLLBACK_STAGE)
     receipt: dict[str, Any] | None = None
     if receipt_path.is_file():
         try:
@@ -925,6 +950,21 @@ def result_for_apply(
     errors = [] if completed else [str(item) for item in stage["errors"]]
     if not completed and not errors:
         errors = [f"the apply campaign is {state.state}"]
+    receipt_fields: dict[str, Any] = {
+        "work_item_id": work_item["work_item_id"],
+        "mandate_id": mandate["mandate_id"],
+        "campaign_dir": str(run_dir),
+        "of_work_item": request.change_work_item,
+        "apply_work_item": work_item["work_item_id"],
+        "status": receipt.get("status") if receipt else None,
+        "approver": receipt.get("approver") if receipt else str(mandate["issuer"]),
+        "outcome": "completed" if completed else "failed",
+        "errors": errors,
+    }
+    if is_apply:
+        receipt_fields["apply_receipt"] = str(receipt_path) if receipt else None
+    else:
+        receipt_fields["rollback_receipt"] = str(receipt_path) if receipt else None
     return {
         "run_id": run_dir.name,
         "protocol": APPLY_PROTOCOL,
@@ -940,18 +980,7 @@ def result_for_apply(
                 "cost_usd": 0.0,
             },
         },
-        "receipt": {
-            "work_item_id": work_item["work_item_id"],
-            "mandate_id": mandate["mandate_id"],
-            "campaign_dir": str(run_dir),
-            "of_work_item": request.change_work_item,
-            "apply_work_item": work_item["work_item_id"],
-            "apply_receipt": str(receipt_path) if receipt else None,
-            "status": receipt.get("status") if receipt else None,
-            "approver": receipt.get("approver") if receipt else str(mandate["issuer"]),
-            "outcome": "completed" if completed else "failed",
-            "errors": errors,
-        },
+        "receipt": receipt_fields,
         "candidate_file": str(receipt_path) if receipt else None,
     }
 

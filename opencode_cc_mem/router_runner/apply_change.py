@@ -25,6 +25,8 @@ APPLY_RUN_MARKER = "_apply-change_"
 MAKE_RUN_MARKER = "_bounded-change_"
 CONFIRM_APPLY_STAGE = "confirm_apply"
 APPLY_STAGE = "apply"
+CONFIRM_ROLLBACK_STAGE = "confirm_rollback"
+ROLLBACK_STAGE = "rollback"
 APPLY_REQUEST = "request.json"
 APPLY_CONTEXT = "apply-context.json"
 APPLY_RECEIPT = "reports/apply-receipt.json"
@@ -306,6 +308,36 @@ def render_apply(
         change_request = ChangeRequest.from_dict(raw, project)
     campaign = project / "campaigns" / apply_work_item
     campaign.mkdir(parents=True, exist_ok=True)
+    if request.mode == "apply":
+        stages = [
+            {"id": CONFIRM_APPLY_STAGE, "type": "human"},
+            {
+                "id": APPLY_STAGE,
+                "type": "script",
+                "command": [sys.executable, "-m", "router_runner.change_tools", "apply"],
+                "outputs": ["reports/apply-receipt.json"],
+                "gate": [sys.executable, "-m", "router_runner.change_tools", "confirm"],
+                "timeout_seconds": pack["apply"]["timeout_seconds"],
+                "on_gate_fail": "human",
+            },
+        ]
+        title = "Apply brief"
+        rule = "The apply is checked by the gate. A rollback restores the backups byte for byte."
+    else:
+        stages = [
+            {"id": CONFIRM_ROLLBACK_STAGE, "type": "human"},
+            {
+                "id": ROLLBACK_STAGE,
+                "type": "script",
+                "command": [sys.executable, "-m", "router_runner.change_tools", "rollback"],
+                "outputs": ["reports/rollback-receipt.json"],
+                "gate": [sys.executable, "-m", "router_runner.change_tools", "confirm-rollback"],
+                "timeout_seconds": pack["apply"]["timeout_seconds"],
+                "on_gate_fail": "human",
+            },
+        ]
+        title = "Rollback brief"
+        rule = "The rollback restores every target from the backups of the apply."
     protocol = {
         "schema": 1,
         "id": "apply-change-" + re.sub(r"[^A-Za-z0-9.-]", "-", apply_work_item),
@@ -326,18 +358,7 @@ def render_apply(
             "max_followups": 0,
             "max_cost_usd": change_request.max_cost_usd,
         },
-        "stages": [
-            {"id": CONFIRM_APPLY_STAGE, "type": "human"},
-            {
-                "id": APPLY_STAGE,
-                "type": "script",
-                "command": [sys.executable, "-m", "router_runner.change_tools", "apply"],
-                "outputs": ["reports/apply-receipt.json"],
-                "gate": [sys.executable, "-m", "router_runner.change_tools", "confirm"],
-                "timeout_seconds": pack["apply"]["timeout_seconds"],
-                "on_gate_fail": "human",
-            },
-        ],
+        "stages": stages,
     }
     protocol_path = campaign / "protocol.json"
     protocol_path.write_text(json.dumps(protocol, indent=2) + "\n", encoding="utf-8")
@@ -345,7 +366,7 @@ def render_apply(
     digest = protocol_sha256(load_protocol(protocol_path))
 
     lines = [
-        "# Apply brief",
+        f"# {title}",
         "",
         f"Change Work Item: {request.change_work_item}",
         f"Apply Work Item: {apply_work_item}",
@@ -366,7 +387,7 @@ def render_apply(
         "",
         "## Rule",
         "",
-        "The apply is checked by the gate. A rollback restores the backups byte for byte.",
+        rule,
         "",
     ]
     brief_path = campaign / "brief.md"

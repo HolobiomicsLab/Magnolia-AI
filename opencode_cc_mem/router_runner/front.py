@@ -50,7 +50,21 @@ from .engine import ControlEngine
 from .job_service import FakeJobService
 from .models import RouterError, TriggerSpec, WorkItemState, WorkSpec, new_id
 from .store import ControlStore
-from .taskpacks import BOUNDED_CHANGE_PROTOCOL, campaign_directories, parse_scope
+from .apply_change import (
+    APPLY_PROTOCOL,
+    APPLY_RUN_MARKER,
+    ApplyError,
+    ApplyRequest,
+    apply_scope,
+    find_make_campaign,
+    load_apply_plan,
+)
+from .taskpacks import (
+    BOUNDED_CHANGE_PROTOCOL,
+    RUN_MARKER,
+    campaign_directories,
+    parse_scope,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 FOCUS_NAME = "front-focus.json"
@@ -481,13 +495,23 @@ def open_agentd(root: str | Path | None, lane: str) -> tuple[ControlEngine, Path
     return engine, project
 
 
-def _change_item(engine: ControlEngine, work_item_id: str) -> dict:
+def _change_item(
+    engine: ControlEngine,
+    work_item_id: str,
+    protocols: tuple[str, ...] = (BOUNDED_CHANGE_PROTOCOL, APPLY_PROTOCOL),
+) -> dict:
     work_item = engine.store.get("work_items", "work_item_id", work_item_id)
     if work_item is None:
         raise FrontError(f"unknown work item: {work_item_id}", 3)
-    if work_item["protocol"] != BOUNDED_CHANGE_PROTOCOL:
+    if work_item["protocol"] not in protocols:
         raise FrontError(f"work item {work_item_id} is not a change job", 3)
     return work_item
+
+
+def _marker_for(work_item: dict) -> str:
+    """The run-directory marker of the campaign of a Work Item."""
+
+    return APPLY_RUN_MARKER if work_item["protocol"] == APPLY_PROTOCOL else RUN_MARKER
 
 
 def _item_of_event(engine: ControlEngine, source_id: str, event_id: str) -> dict | None:
@@ -542,6 +566,9 @@ def _scope_summary(work_item: dict) -> tuple[dict[str, Any], dict[str, str]]:
         "budget": work_item["budget"],
         "thread_context_sha256": scope.get("thread_context_sha256", "none"),
     }
+    if "of_work_item" in scope:
+        summary["of_work_item"] = scope["of_work_item"]
+        summary["patch_sha256"] = scope.get("patch_sha256")
     return summary, scope
 
 
@@ -568,6 +595,9 @@ def _change_answer(engine: ControlEngine, project: Path, work_item: dict) -> dic
         "scope": work_item["scope"],
         "summary": summary,
     }
+    if "of_work_item" in scope:
+        answer["of_work_item"] = scope["of_work_item"]
+        answer["patch_sha256"] = scope.get("patch_sha256")
     if thread:
         # The human reads the discussion at the approval (plan H7). The text is
         # shown only while it is still the text that the approved hash was
@@ -650,6 +680,120 @@ def change_submit(
             # The bundle belongs to a Work Item that was not admitted.
             shutil.rmtree(rendered.campaign_dir, ignore_errors=True)
             raise FrontError(f"the change request was not admitted: {exc}", 3) from exc
+        return _change_answer(
+            engine, project, engine.store.get("work_items", "work_item_id", work_item_id)
+        )
+    finally:
+        engine.store.close()
+
+
+def change_apply(
+    lane: str, change_work_item: str, *, root: str | Path | None = None
+) -> dict[str, Any]:
+    """Submit the apply of a completed change as a second Work Item (plan M4).
+
+    The verify command is the one of the approved change. It runs in the real
+    project after the apply, so the human sees the same check twice: once in
+    the gate's copy, once on the real files.
+    """
+
+    engine, project = open_agentd(root, lane)
+    try:
+        change = _change_item(engine, change_work_item, protocols=(BOUNDED_CHANGE_PROTOCOL,))
+        if change["state"] != WorkItemState.COMPLETED:
+            raise FrontError(f"the change is {change['state']}, not completed", 3)
+        try:
+            make_dir = find_make_campaign(project.resolve(), change_work_item)
+            plan = load_apply_plan(make_dir)
+            verify = json.loads((make_dir / "request.json").read_text(encoding="utf-8"))["verify"]
+        except (ApplyError, OSError, ValueError, KeyError) as exc:
+            raise FrontError(f"cannot apply this change: {exc}", 3) from exc
+        request = ApplyRequest(
+            mode="apply", change_work_item=change_work_item, verify=tuple(verify)
+        )
+        scope = apply_scope(change_work_item, plan, request.verify)
+        work_item_id = new_id("wi")
+        event_id = f"apply-{_stamp()}-{secrets.token_hex(4)}"
+        try:
+            trigger, _created = engine.ingest(
+                TriggerSpec(
+                    source_id=f"front:{operator()}",
+                    source_event_id=event_id,
+                    actor=operator(),
+                    project_hint=lane,
+                    payload={"request": request.to_dict()},
+                )
+            )
+            engine.request_work(
+                trigger["trigger_id"],
+                WorkSpec(
+                    project=lane,
+                    protocol=APPLY_PROTOCOL,
+                    scope=scope,
+                    budget="0 tokens, 1 minutes, 0 USD",
+                ),
+                work_item_id=work_item_id,
+            )
+        except RouterError as exc:
+            raise FrontError(f"the apply was not admitted: {exc}", 3) from exc
+        return _change_answer(
+            engine, project, engine.store.get("work_items", "work_item_id", work_item_id)
+        )
+    finally:
+        engine.store.close()
+
+
+def change_rollback(
+    lane: str, apply_work_item: str, *, root: str | Path | None = None
+) -> dict[str, Any]:
+    """Submit the rollback of a completed apply as a third Work Item (plan M4)."""
+
+    engine, project = open_agentd(root, lane)
+    try:
+        apply_item = _change_item(engine, apply_work_item, protocols=(APPLY_PROTOCOL,))
+        if apply_item["state"] != WorkItemState.COMPLETED:
+            raise FrontError(f"the apply is {apply_item['state']}, not completed", 3)
+        payload = _payload(engine, apply_item)
+        apply_request = payload.get("request") if isinstance(payload, dict) else None
+        if not isinstance(apply_request, dict):
+            raise FrontError("the apply Work Item holds no request", 3)
+        change_work_item = apply_request.get("change_work_item")
+        verify = apply_request.get("verify")
+        if not isinstance(change_work_item, str) or not isinstance(verify, list):
+            raise FrontError("the apply Work Item holds no change Work Item or verify", 3)
+        request = ApplyRequest(
+            mode="rollback", change_work_item=change_work_item, verify=tuple(verify)
+        )
+        try:
+            make_dir = find_make_campaign(project.resolve(), change_work_item)
+            plan = load_apply_plan(make_dir)
+        except ApplyError as exc:
+            raise FrontError(f"cannot roll back this change: {exc}", 3) from exc
+        scope = apply_scope(change_work_item, plan, request.verify)
+        work_item_id = new_id("wi")
+        event_id = f"rollback-{_stamp()}-{secrets.token_hex(4)}"
+        try:
+            trigger, _created = engine.ingest(
+                TriggerSpec(
+                    source_id=f"front:{operator()}",
+                    source_event_id=event_id,
+                    actor=operator(),
+                    project_hint=lane,
+                    payload={"request": request.to_dict()},
+                )
+            )
+            engine.request_work(
+                trigger["trigger_id"],
+                WorkSpec(
+                    project=lane,
+                    protocol=APPLY_PROTOCOL,
+                    scope=scope,
+                    budget="0 tokens, 1 minutes, 0 USD",
+                ),
+                work_item_id=work_item_id,
+            )
+        except RouterError as exc:
+            raise FrontError(f"the rollback was not admitted: {exc}", 3) from exc
         return _change_answer(
             engine, project, engine.store.get("work_items", "work_item_id", work_item_id)
         )
@@ -778,7 +922,7 @@ def _receipt_of(engine: ControlEngine, work_item_id: str) -> dict | None:
         return None
 
 
-def _campaigns_of(project: Path, work_item_id: str) -> list[Path]:
+def _campaigns_of(project: Path, work_item_id: str, marker: str = RUN_MARKER) -> list[Path]:
     """The campaign directories of a Work Item that were completely made.
 
     A directory is not a campaign yet. The executor writes its state file
@@ -787,7 +931,7 @@ def _campaigns_of(project: Path, work_item_id: str) -> list[Path]:
 
     return [
         path
-        for path in campaign_directories(project, work_item_id)
+        for path in campaign_directories(project, work_item_id, marker)
         if (path / "control" / "campaign.json").is_file()
     ]
 
@@ -800,14 +944,15 @@ def change_status(
     engine, project = open_agentd(root, lane)
     try:
         work_item = _change_item(engine, work_item_id)
-        made = campaign_directories(project.resolve(), work_item_id)
+        marker = _marker_for(work_item)
+        made = campaign_directories(project.resolve(), work_item_id, marker)
         if len(made) > 1:
             raise FrontError(f"the Work Item has {len(made)} campaign directories", 5)
         campaign = None
         receipt = None
         if made:
             run_dir = made[0]
-            if run_dir in _campaigns_of(project, work_item_id):
+            if run_dir in _campaigns_of(project, work_item_id, marker):
                 try:
                     state = json.loads(
                         (run_dir / "control" / "campaign.json").read_text(encoding="utf-8")
@@ -897,21 +1042,23 @@ def change_stop(lane: str, work_item_id: str, *, root: str | Path | None = None)
 
     engine, project = open_agentd(root, lane)
     try:
-        was_running = _change_item(engine, work_item_id)["state"] == WorkItemState.RUNNING
+        work_item = _change_item(engine, work_item_id)
+        was_running = work_item["state"] == WorkItemState.RUNNING
         try:
             engine.stop(work_item_id, operator())
         except RouterError as exc:
             raise FrontError(f"cannot stop: {exc}", 3) from exc
     finally:
         engine.store.close()
-    directories = _campaigns_of(project, work_item_id)
+    marker = _marker_for(work_item)
+    directories = _campaigns_of(project, work_item_id, marker)
     if not directories and was_running:
         # The executor may be between its start and the end of its first
         # write of the campaign. Give it a moment, so that its campaign is
         # halted too.
         deadline = time.monotonic() + _START_WAIT_SECONDS
         while time.monotonic() < deadline:
-            directories = _campaigns_of(project, work_item_id)
+            directories = _campaigns_of(project, work_item_id, marker)
             if directories or _executor_pid(project, work_item_id) is None:
                 break
             time.sleep(0.05)
@@ -1054,6 +1201,10 @@ def _change_command(args: argparse.Namespace) -> dict[str, Any]:
     if args.change == "approve":
         _require_terminal()
         return change_approve(args.lane, args.work_item, args.nonce)
+    if args.change == "apply":
+        return change_apply(args.lane, args.change_work_item)
+    if args.change == "rollback":
+        return change_rollback(args.lane, args.apply_work_item)
     if args.change == "run":
         return change_run(args.lane, args.work_item)
     if args.change == "status":
@@ -1106,6 +1257,18 @@ def _parser() -> argparse.ArgumentParser:
     approve_change.add_argument("--lane", required=True)
     approve_change.add_argument("--work-item", required=True)
     approve_change.add_argument("--nonce", required=True)
+
+    apply_change = change_sub.add_parser(
+        "apply", help="submit the apply of a completed change; ask for an approval"
+    )
+    apply_change.add_argument("--lane", required=True)
+    apply_change.add_argument("--change-work-item", required=True)
+
+    rollback_change = change_sub.add_parser(
+        "rollback", help="submit the rollback of a completed apply; ask for an approval"
+    )
+    rollback_change.add_argument("--lane", required=True)
+    rollback_change.add_argument("--apply-work-item", required=True)
 
     for name in ("run", "status", "stop", "report"):
         command = change_sub.add_parser(name)
