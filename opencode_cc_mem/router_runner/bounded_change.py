@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,7 @@ PACK_PATH = (
     / "bounded-change-v0.1.json"
 )
 PACK_ENV = "MAGNOLIA_CHANGE_PACK"
+MAX_CORE_HOURS = 1
 BUNDLE_FILES = ("protocol.json", "brief.md", "prompts/worker.md", "request.json", "targets.json")
 _WI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -90,6 +92,40 @@ def stage_inputs(rendered: Rendered, run_dir: str | Path) -> list[Path]:
 def _copy_bytes(source: Path, target: Path) -> Path:
     target.write_bytes(source.read_bytes())
     return target
+
+
+CONFIRM_STAGE = "confirm_request"
+MAKE_STAGE = "make_change"
+
+
+def latest_thread_reply(project: str | Path, thread_key: str) -> str | None:
+    """The text of the newest reply of a talk thread. ``None`` when it has none.
+
+    A reply is the ``*_reply.md`` file of a run of the always-on runtime of the
+    project. The database of that runtime is opened read-only.
+    """
+
+    project = Path(project)
+    database = project / ".magnolia" / "always-on.db"
+    if not database.is_file():
+        return None
+    try:
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = connection.execute(
+                "SELECT reply_path FROM ao_runs "
+                "WHERE lane = ? AND thread_key = ? ORDER BY created_at DESC",
+                (project.name, thread_key),
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        raise RenderError(f"cannot read thread {thread_key!r} of {project.name}: {exc}") from exc
+    for (reply_path,) in rows:
+        path = Path(reply_path)
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    return None
 
 
 def _sha(data: bytes) -> str:
@@ -210,7 +246,10 @@ def render(
         "budget": {
             "max_tokens": request.max_tokens,
             "max_wall_hours": request.max_wall_minutes / 60,
-            "max_core_hours": 0,
+            # Must be above zero. The supervisor halts a campaign whose usage
+            # reaches a cap, and usage starts at zero. A change in M3 and M4
+            # runs no compute job; this is a guard for a stray one.
+            "max_core_hours": MAX_CORE_HOURS,
             "max_attempts_per_stage": 1,
             "max_parallel_jobs": 1,
             "max_followups": 0,

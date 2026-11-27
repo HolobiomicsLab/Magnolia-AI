@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "bounded-change-v0.1",
+  "kind": "bounded-change",
+  "status": "active",
+  "protocol_file": "protocols/bounded-change-v0.1.json",
+  "adapter": "router_runner.taskpacks:BoundedChangeTaskPack",
+  "entry": null,
+  "scope": "one human-approved change: a worker writes a patch and a gate proves it; no real project file changes",
+  "budget": {"max_tokens": 200000, "max_wall_minutes": 30, "max_cost_usd": 0.5}
+}

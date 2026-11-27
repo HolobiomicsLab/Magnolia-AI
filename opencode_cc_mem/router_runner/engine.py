@@ -14,6 +14,7 @@ no duplication (idempotency keys on effects).
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 
 from .admission import (
@@ -41,6 +42,10 @@ from .store import ControlStore, dumps
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# The shape of an id that new_id() mints for a Work Item.
+_MINTED_ID = re.compile(r"^wi_[0-9a-f]{12}$")
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -106,14 +111,27 @@ class ControlEngine:
 
     # ---------- admission ----------
 
-    def request_work(self, trigger_id: str, work_spec: WorkSpec) -> dict:
+    def request_work(
+        self, trigger_id: str, work_spec: WorkSpec, *, work_item_id: str | None = None
+    ) -> dict:
         """Deterministic gate, then candidate Work Item + approval request.
 
         No Mandate exists before an admitted Decision (invariant 3).
+
+        ``work_item_id`` may be minted by the caller. A change request needs
+        it: its campaign bundle is rendered under that id before the letter is
+        ingested, and the approval hash covers that bundle.
         """
         trigger = self.store.get("triggers", "trigger_id", trigger_id)
         if trigger is None:
             raise RouterError(f"unknown trigger: {trigger_id}")
+        if work_item_id is not None:
+            if not _MINTED_ID.match(work_item_id):
+                raise RouterError(f"work item id must look like {new_id('wi')}: {work_item_id}")
+            if self.store.get("work_items", "work_item_id", work_item_id):
+                raise RouterError(f"work item already exists: {work_item_id}")
+        else:
+            work_item_id = new_id("wi")
         spec = TriggerSpec(
             source_id=trigger["source_id"],
             source_event_id=trigger["source_event_id"],
@@ -132,7 +150,6 @@ class ControlEngine:
                 self._record_decision(trigger_id, "failed", "rejected", reason)
                 raise RouterError(f"admission failed: {reason}")
             self._record_decision(trigger_id, "passed", "needs_approval", reason)
-            work_item_id = new_id("wi")
             now = _now()
             self.store.insert(
                 "work_items",
@@ -305,6 +322,9 @@ class ControlEngine:
         mandate = self.store.get("mandates", "mandate_id", wi["mandate_id"] or "")
         if mandate is None:
             raise RouterError("no Mandate: only admitted work may execute")
+        # A task pack that needs the admitted request (bounded change) reads it
+        # from the trigger. The trigger row travels with the Work Item.
+        wi = {**wi, "trigger": self.store.get("triggers", "trigger_id", wi["trigger_id"])}
 
         previous = self._last_unfinished_attempt(work_item_id)
         if previous is not None:
@@ -390,6 +410,19 @@ class ControlEngine:
                     work_item_id, "ranked_candidates", result["run_id"], result["candidate_file"]
                 )
             wi = self._get_work_item(work_item_id)
+            if wi["state"] == WorkItemState.STOPPED:
+                # A human stop wins (plan P7). The receipt of the attempt is
+                # kept on the effect and the evidence is linked above. Nothing
+                # else moves: no state, no mandate, no approval, no finding.
+                self.store.update(
+                    "work_items", "work_item_id", work_item_id, {"outcome": "stopped"}
+                )
+                return {
+                    "already_completed": False,
+                    "result": result,
+                    "reconciled": reconciled,
+                    "stopped": True,
+                }
             if wi["state"] == WorkItemState.QUEUED:
                 self._transition(work_item_id, WorkItemState.RUNNING)
             self._transition(

@@ -20,7 +20,12 @@ from .models import RouterError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_ROOT = REPO_ROOT / "router_runner" / "taskpacks"
-DEFAULT_ALLOWLIST = frozenset({"demo-taskpack-v0.1", "memory-dreaming-v0.1", "nk2r-challenge-v0.1"})
+DEFAULT_ALLOWLIST = frozenset({
+    "demo-taskpack-v0.1",
+    "memory-dreaming-v0.1",
+    "nk2r-challenge-v0.1",
+    "bounded-change-v0.1",
+})
 _ALLOWED_FIELDS = frozenset({
     "schema", "id", "kind", "status", "protocol_file", "protocol_hash",
     "adapter", "entry", "scope", "budget",

@@ -7,7 +7,9 @@ import json
 import sys
 
 from campaign_runner.cli import _validate_new_campaign
+from campaign_runner.factory import build_runner
 from campaign_runner.models import load_protocol
+from campaign_runner.state import CampaignStore
 from router_runner.bounded_change import render
 from router_runner.change_request import ChangeRequest
 from router_runner.testing.scratch_project import make_scratch_project, snapshot_tree
@@ -115,3 +117,29 @@ def test_render_writes_only_under_the_campaigns_directory(tmp_path):
     render(_request(project), project, WI)
     after = snapshot_tree(project, exclude=["campaigns/"])
     assert after == before
+
+
+def test_rendered_budget_does_not_stop_the_campaign_before_its_first_stage(tmp_path, monkeypatch):
+    """The supervisor halts a campaign whose usage reaches a cap.
+
+    Usage starts at zero, so a cap of zero (``max_core_hours: 0`` as first
+    rendered) halted every change campaign before its first stage. Observed
+    on 2026-11-27 in the first end-to-end run.
+    """
+
+    monkeypatch.setenv("MAGNOLIA_TESTING", "1")
+    project = _project(tmp_path)
+    rendered = render(_request(project), project, WI)
+    protocol = load_protocol(rendered.protocol_path)
+    assert protocol.budget.max_core_hours > 0
+    assert protocol.budget.max_wall_hours > 0
+    assert protocol.budget.max_tokens >= 1
+
+    run_dir = project / "runs" / "2026-11-27_budget"
+    store = CampaignStore(run_dir)
+    store.initialize(rendered.protocol_path, rendered.brief_path)
+    built = build_runner(
+        store, project, job_backend="fake", server="http://127.0.0.1:1", start_service=False
+    )
+    assert built.environment["MAGNOLIA_PROJECT_DIR"] == str(project.resolve())
+    assert built.runner._budget_exceeded(store.load()) == ""

@@ -16,12 +16,13 @@ three files:
 It passes only when every step passes. It stops at the first step that fails.
 
 1. The patch is a unified diff that only changes the text of existing files.
-2. Every path in the patch is a clean path relative to the project, goes
-   through no symlink, does not define the project or its permissions, and is
-   a target.
-3. Every target still has the base hash of the request.
-4. The patch applies to the current content of the targets.
-5. The ``verify`` command of the request exits 0 in a temporary copy.
+2. Every path in the patch is a clean path relative to the project, does not
+   define the project or its permissions, and is a target. A target is a real
+   file: the request rule, which runs again here, refuses a symlink.
+3. No line of the patch holds a key or a password.
+4. Every target still has the base hash of the request.
+5. The patch applies to the current content of the targets.
+6. The ``verify`` command of the request exits 0 in a temporary copy.
 
 The temporary copy holds the targets at their project-relative paths. The
 ``verify`` command runs with that copy as its working directory. A relative
@@ -139,6 +140,7 @@ class Hunk:
     new_count: int
     old_lines: tuple[bytes, ...]  # without the newline
     new_lines: tuple[bytes, ...]  # without the newline
+    added_lines: tuple[bytes, ...]  # the "+" lines only
     old_no_newline: bool  # the last old line has no newline
     new_no_newline: bool  # the last new line has no newline
 
@@ -269,6 +271,7 @@ def _parse_hunk(lines: Sequence[bytes], index: int) -> tuple[Hunk, int]:
     index += 1
     old_lines: list[bytes] = []
     new_lines: list[bytes] = []
+    added_lines: list[bytes] = []
     old_no_newline = new_no_newline = False
     last = ""  # the kind of the line read last: both, old or new
     while len(old_lines) < old_count or len(new_lines) < new_count:
@@ -295,6 +298,7 @@ def _parse_hunk(lines: Sequence[bytes], index: int) -> tuple[Hunk, int]:
             if len(new_lines) >= new_count:
                 raise PatchFormatError(f"line {index}: the hunk is longer than its header says")
             new_lines.append(text)
+            added_lines.append(text)
             last = "new"
         else:
             raise PatchFormatError(f"line {index}: not a diff line: {_show(line)}")
@@ -328,6 +332,7 @@ def _parse_hunk(lines: Sequence[bytes], index: int) -> tuple[Hunk, int]:
             new_count=new_count,
             old_lines=tuple(old_lines),
             new_lines=tuple(new_lines),
+            added_lines=tuple(added_lines),
             old_no_newline=old_no_newline,
             new_no_newline=new_no_newline,
         ),
@@ -551,6 +556,42 @@ def _base_bodies(targets: Sequence[Target], project: Path) -> dict[str, bytes]:
     return bodies
 
 
+# A secret in a line of the patch. Only shapes that are keys with certainty
+# are listed: a false refusal would stop a correct patch. The broad patterns of
+# ``campaign_runner.security`` are not used here; they also match common code.
+_SECRET_SHAPES = (
+    re.compile(r"\bsk-(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-(?:proj|ant|svcacct)-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bolp_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(
+        r"(?i)\b\w*(?:api[_-]?key|secret|token|password|passwd)\w*"
+        r"\s*[:=]\s*[\"'][A-Za-z0-9_/+=.-]{20,}[\"']"
+    ),
+)
+
+
+def find_secret(files: Sequence[FilePatch]) -> str | None:
+    """Name the first file of the patch whose lines hold a key or a password.
+
+    The secret itself is never returned: the message goes into a receipt.
+    ``None`` when the patch holds none.
+    """
+
+    for patch in files:
+        for hunk in patch.hunks:
+            for line in hunk.new_lines:
+                text = line.decode("utf-8", errors="replace")
+                if any(shape.search(text) for shape in _SECRET_SHAPES):
+                    if line in hunk.added_lines:
+                        return f"{patch.path}: an added line holds a key or a password"
+                    return f"{patch.path}: a context line holds a key or a password"
+    return None
+
+
 def _apply_all(files: Sequence[FilePatch], bases: Mapping[str, bytes]) -> dict[str, bytes]:
     news = dict(bases)
     try:
@@ -744,6 +785,11 @@ def check(
     errors = _path_errors(files, project, {target.path for target in targets})
     if errors:
         raise CheckError(EXIT_REFUSED, errors)
+    secret = find_secret(files)
+    if secret:
+        # Plan P11: no secret in a patch. The gate refuses; it never rewrites
+        # the patch, because its hash is part of the plan.
+        raise CheckError(EXIT_REFUSED, [secret])
     bases = _base_bodies(targets, project)
     news = _apply_all(files, bases)
     if _STOP:

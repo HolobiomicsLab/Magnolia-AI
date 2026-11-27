@@ -652,6 +652,55 @@ def test_output_of_a_failed_verify_reaches_the_gate_stderr(tmp_path):
     assert result.stderr.rstrip().endswith("verify exited with code 1")
 
 
+def test_gate_refuses_a_patch_that_adds_a_key_and_does_not_print_it(tmp_path):
+    key = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+    added = (
+        f"diff --git a/{X} b/{X}\n--- a/{X}\n+++ b/{X}\n@@ -1,2 +1,3 @@\n"
+        f" def status():\n+API_KEY = \"{key}\"\n-    return 'wrong'\n+    return 'right'\n"
+    ).encode()
+    project = _project(tmp_path)
+    run_dir = _stage(project, added)
+    result = _run_gate(run_dir)
+    assert result.returncode == 3
+    assert f"{X}: an added line holds a key or a password" in result.stderr
+    assert key not in result.stderr and key not in result.stdout
+    assert not (run_dir / PLAN).exists()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    token = get_token(request)",
+        '    name = "sk-learning-rate-schedule-for-the-model"',  # letters only
+        '    password = "short"',
+        "    SECRET_PATH = settings.secret_path",
+    ],
+)
+def test_ordinary_code_is_not_taken_for_a_key(tmp_path, line):
+    patch = (
+        f"diff --git a/{X} b/{X}\nindex 1111111..2222222 100644\n"
+        f"--- a/{X}\n+++ b/{X}\n@@ -1,2 +1,3 @@\n def status():\n+{line}\n"
+        "-    return 'wrong'\n+    return 'right'\n"
+    ).encode()
+    project = _project(tmp_path)
+    run_dir = _stage(project, patch)
+    assert _run_gate(run_dir).returncode == 0
+
+
+def test_a_key_in_an_unchanged_context_line_is_refused_too(tmp_path):
+    """The patch file keeps its context lines. So they may hold no key either."""
+
+    base = f'API_KEY = "{"sk-" + "z9y8x7w6v5u4t3s2r1q0"}"\ndef status():\n    return "wrong"\n'
+    fixed = base.replace('"wrong"', '"right"')
+    project = _project(tmp_path, {X: base})
+    patch = _fix(tmp_path, before=base.encode(), after=fixed.encode())
+    run_dir = _stage(project, patch)
+    result = _run_gate(run_dir)
+    assert result.returncode == 3
+    assert f"{X}: a context line holds a key or a password" in result.stderr
+    assert not (run_dir / PLAN).exists()
+
+
 # ----------------------------------------------------------------------------
 # the gate process: refused for safety (exit 3)
 # ----------------------------------------------------------------------------
