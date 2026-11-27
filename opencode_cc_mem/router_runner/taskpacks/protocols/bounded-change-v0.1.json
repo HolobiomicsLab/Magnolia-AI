@@ -4,7 +4,7 @@
   "kind": "bounded-change",
   "description": "Template and caps for one human-approved bounded change. The per-request campaign protocol is rendered by router_runner.bounded_change.",
   "worker": {
-    "model": "deepseek/deepseek-flash",
+    "model": "opencode-go/deepseek-v4.1-flash",
     "agent": "campaign-worker",
     "max_steps": 30,
     "timeout_seconds": 900
