@@ -527,6 +527,10 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
     env = dict(os.environ)
     env["MAGNOLIA_ROOT"] = root
     env["MAGNOLIA_PROJECT_DIR"] = str(Path(root) / "opencode_cc_mem" / "projects" / agent)
+    # cwd= changes the working directory but not the inherited PWD variable.
+    # OpenCode uses PWD, so a lane must set it to its own project (the
+    # supervisor does the same; learned from the M1 permission probe).
+    env["PWD"] = str(Path(project_dir).resolve())
     # Project-root mode: opencode runs with cwd = the project store, so the
     # location, memory server, and config are per lane.
     env["MAGNOLIA_PROJECT_WORKSPACE"] = "1"

@@ -122,8 +122,24 @@ def run_probe(
     env = dict(os.environ)
     env["OPENCODE_DB"] = str(root / "opencode-probe.db")
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+    # cwd= changes the working directory but not the inherited PWD variable.
+    # OpenCode uses PWD, so set it explicitly (the supervisor does the same).
+    env["PWD"] = str(project)
     env.pop("MAGNOLIA_PROJECT_PIN", None)
-    argv = [binary or DEFAULT_BINARY, "run", "--agent", agent, "--format", "json", "--model", model]
+    argv = [
+        binary or DEFAULT_BINARY,
+        "run",
+        # A private server, rooted at the scratch project (its cwd). The shared
+        # service is rooted at another project, and its sessions would read the
+        # wrong tree.
+        "--standalone",
+        "--agent",
+        agent,
+        "--format",
+        "json",
+        "--model",
+        model,
+    ]
     if auto:
         argv.append("--auto")
     argv.append(PROMPT)
