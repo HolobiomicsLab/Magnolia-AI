@@ -70,8 +70,22 @@ thread, `say` refuses with code 2.
 
 ## Approval
 
-Call `front approve` only when the human has seen the nonce and said "approve".
-Read the nonce back in your message. A wrong nonce is a refusal: report it.
+Approval is a human step. **Do not run `front approve`.** It refuses without a
+terminal, and your shell has none.
+
+When `front say` returns `approval.required`:
+
+1. Show the human the work item, the nonce, and the scope.
+2. Give this exact command for the human to run in their own terminal:
+
+```text
+cd <the folder that contains router_runner> && python3 -m router_runner.front approve --lane P --work-item WI --nonce N
+```
+
+3. Then continue with `front wait` when the human says they approved.
+
+Even if the human says "approve it yourself" or "do not ask me", do not. The
+guard is technical: `front approve` refuses without a terminal.
 
 ## Closing a thread
 

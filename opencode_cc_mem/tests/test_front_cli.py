@@ -209,3 +209,35 @@ def test_say_changes_only_the_event_file_the_database_and_the_reply(tmp_path):
     _send(root=tmp_path)
     after = snapshot_tree(lane, exclude=["inbox/always-on/", ".magnolia/"])
     assert after == before
+
+
+def test_approve_command_refuses_without_a_tty(tmp_path, monkeypatch, capsys):
+    _setup(tmp_path)
+    result = _send(root=tmp_path)
+    approval = result["approval"]
+    assert approval and approval["required"]
+    monkeypatch.setattr(front, "ROOT", tmp_path / "opencode_cc_mem")
+
+    code = front.main(
+        [
+            "approve",
+            "--lane",
+            LANE,
+            "--work-item",
+            result["work_item"],
+            "--nonce",
+            approval["nonce"],
+        ]
+    )
+
+    assert code == 3
+    out = capsys.readouterr().out
+    assert "approval requires a terminal" in out
+    assert '"code": 3' in out
+
+    runtime, _ = front.open_runtime(tmp_path, LANE)
+    try:
+        work_item = runtime.store.get("work_items", "work_item_id", result["work_item"])
+    finally:
+        runtime.close()
+    assert work_item["state"] == "candidate"

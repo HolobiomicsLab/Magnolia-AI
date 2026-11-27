@@ -363,6 +363,22 @@ def approve(
         runtime.close()
 
 
+def _require_terminal() -> None:
+    """Approval is a human step. A headless agent shell is not a terminal.
+
+    The front agent runs shell commands without a TTY. The human runs the
+    approve command in their own terminal. This check makes the rule real:
+    an agent cannot approve, even if a prompt tells it to.
+    """
+
+    if not sys.stdin.isatty():
+        raise FrontError(
+            "approval requires a terminal: run this command yourself in your own "
+            "terminal; the front agent must not approve for you",
+            3,
+        )
+
+
 def status(lane: str, *, root: str | Path | None = None) -> dict[str, Any]:
     runtime, _ = open_runtime(root, lane)
     try:
@@ -430,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "wait":
             result = wait(args.lane, args.thread, args.since, timeout=args.timeout)
         elif args.command == "approve":
+            _require_terminal()
             result = approve(args.lane, args.work_item, args.nonce)
         elif args.command == "status":
             result = status(args.lane)
