@@ -1,0 +1,209 @@
+"""Strict change request for the bounded-change task pack.
+
+The request is data for one human-approved change job. It names the files that
+may change, the check to run, and the budget. Everything else is rejected.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+DEFINITION_NAMES = frozenset({"agent.json", "opencode.json", "GOAL.md"})
+DEFINITION_DIRS = frozenset({".magnolia", "inbox"})
+SHELL_TOKENS = (";", "|", "&", "$", "`", "\n", ">", "<")
+CAPS = {"max_tokens": 200_000, "max_wall_minutes": 30, "max_cost_usd": 0.5}
+_ALLOWED = frozenset({"title", "request", "targets", "read_only", "verify", "budget"})
+_BUDGET_KEYS = frozenset({"max_tokens", "max_wall_minutes", "max_cost_usd"})
+
+
+class ChangeRequestError(ValueError):
+    """A request that must not become a Work Item."""
+
+
+@dataclass(frozen=True)
+class ChangeRequest:
+    title: str
+    request: str
+    targets: tuple[str, ...]
+    read_only: tuple[str, ...]
+    verify: tuple[str, ...]
+    max_tokens: int
+    max_wall_minutes: int
+    max_cost_usd: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "request": self.request,
+            "targets": list(self.targets),
+            "read_only": list(self.read_only),
+            "verify": list(self.verify),
+            "budget": {
+                "max_tokens": self.max_tokens,
+                "max_wall_minutes": self.max_wall_minutes,
+                "max_cost_usd": self.max_cost_usd,
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any, project: Path) -> "ChangeRequest":
+        if not isinstance(value, Mapping):
+            raise ChangeRequestError("request must be a JSON object")
+        unknown = sorted(set(value) - _ALLOWED)
+        if unknown:
+            raise ChangeRequestError(f"unknown field(s): {', '.join(unknown)}")
+        title = _text(value.get("title"), "title")
+        body = _text(value.get("request"), "request")
+
+        raw_targets = value.get("targets")
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ChangeRequestError("targets must be a non-empty list")
+        targets = tuple(_check_target(project, item) for item in raw_targets)
+
+        raw_read_only = value.get("read_only", [])
+        if not isinstance(raw_read_only, list):
+            raise ChangeRequestError("read_only must be a list")
+        read_only = tuple(_check_read_only(project, item) for item in raw_read_only)
+
+        verify = _check_argv(value.get("verify"))
+
+        budget = value.get("budget", {})
+        if not isinstance(budget, Mapping):
+            raise ChangeRequestError("budget must be an object")
+        unknown_budget = sorted(set(budget) - _BUDGET_KEYS)
+        if unknown_budget:
+            raise ChangeRequestError(f"unknown budget field(s): {', '.join(unknown_budget)}")
+        max_tokens = _int_cap(budget.get("max_tokens", CAPS["max_tokens"]), "max_tokens")
+        max_wall_minutes = _int_cap(
+            budget.get("max_wall_minutes", CAPS["max_wall_minutes"]), "max_wall_minutes"
+        )
+        max_cost_usd = _float_cap(budget.get("max_cost_usd", CAPS["max_cost_usd"]), "max_cost_usd")
+
+        return cls(
+            title=title,
+            request=body,
+            targets=targets,
+            read_only=read_only,
+            verify=verify,
+            max_tokens=max_tokens,
+            max_wall_minutes=max_wall_minutes,
+            max_cost_usd=max_cost_usd,
+        )
+
+    def check_against_pack(self, pack: Mapping[str, Any]) -> None:
+        caps = pack.get("budget_caps") or {}
+        for field, value in (
+            ("max_tokens", self.max_tokens),
+            ("max_wall_minutes", self.max_wall_minutes),
+            ("max_cost_usd", self.max_cost_usd),
+        ):
+            limit = caps.get(field)
+            if isinstance(limit, (int, float)) and value > limit:
+                raise ChangeRequestError(f"{field}={value} exceeds the pack cap {limit}")
+
+
+def load_request(path: str | Path, project: str | Path) -> ChangeRequest:
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ChangeRequestError(f"cannot read request: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ChangeRequestError(f"request is not valid JSON: {exc}") from exc
+    return ChangeRequest.from_dict(raw, Path(project).resolve())
+
+
+def _text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ChangeRequestError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def is_definition_path(relative: str) -> bool:
+    parts = Path(relative).parts
+    if not parts:
+        return True
+    if Path(relative).name in DEFINITION_NAMES:
+        return True
+    if parts[0] in DEFINITION_DIRS:
+        return True
+    if parts[0] == "runs" and len(parts) >= 3 and parts[2] in {"control", "work"}:
+        return True
+    return False
+
+
+def _check_path(project: Path, value: Any) -> tuple[str, Path]:
+    if not isinstance(value, str) or not value.strip():
+        raise ChangeRequestError("path must be a non-empty string")
+    relative = value.strip()
+    # Path.parts silently drops a leading "." and collapses "//", so check the
+    # raw text before parsing it.
+    if (
+        relative.startswith(("./", "../", "/"))
+        or "//" in relative
+        or relative.endswith("/")
+        or "\\" in relative
+    ):
+        raise ChangeRequestError(f"path must be a clean relative path: {relative}")
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts or "." in candidate.parts:
+        raise ChangeRequestError(f"path must be a clean relative path: {relative}")
+    if any(ch in relative for ch in (" ", ",", ";", "\n", "\t")):
+        raise ChangeRequestError(f"path may not contain spaces or separators: {relative}")
+    resolved = (project / relative).resolve()
+    try:
+        resolved.relative_to(project)
+    except ValueError as exc:
+        raise ChangeRequestError(f"path escapes the project: {relative}") from exc
+    if is_definition_path(relative):
+        raise ChangeRequestError(f"path defines the project or its permissions: {relative}")
+    return relative, resolved
+
+
+def _check_target(project: Path, value: Any) -> str:
+    relative, resolved = _check_path(project, value)
+    if resolved.is_symlink():
+        raise ChangeRequestError(f"target must not be a symlink: {relative}")
+    if not resolved.is_file():
+        raise ChangeRequestError(f"target must be an existing regular file: {relative}")
+    return relative
+
+
+def _check_read_only(project: Path, value: Any) -> str:
+    relative, resolved = _check_path(project, value)
+    if not resolved.exists():
+        raise ChangeRequestError(f"read_only path does not exist: {relative}")
+    return relative
+
+
+def _check_argv(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ChangeRequestError("verify must be a non-empty argv array")
+    argv: list[str] = []
+    for token in value:
+        if not isinstance(token, str) or not token:
+            raise ChangeRequestError("verify tokens must be non-empty strings")
+        if ".." in token:
+            raise ChangeRequestError(f"verify token may not contain '..': {token}")
+        if any(mark in token for mark in SHELL_TOKENS):
+            raise ChangeRequestError(f"verify token holds shell syntax: {token}")
+        argv.append(token)
+    return tuple(argv)
+
+
+def _int_cap(value: Any, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ChangeRequestError(f"{name} must be a positive integer")
+    if value > CAPS[name]:
+        raise ChangeRequestError(f"{name}={value} exceeds the cap {CAPS[name]}")
+    return value
+
+
+def _float_cap(value: Any, name: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+        raise ChangeRequestError(f"{name} must be a non-negative number")
+    if float(value) > CAPS[name]:
+        raise ChangeRequestError(f"{name}={value} exceeds the cap {CAPS[name]}")
+    return float(value)
