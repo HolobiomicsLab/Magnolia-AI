@@ -100,6 +100,23 @@ def test_target_through_a_symlinked_folder_is_rejected(tmp_path):
             _parse(project, value)
 
 
+def test_targets_and_read_only_are_sorted_and_unique(tmp_path):
+    """The scope string lists the targets in one order (plan A.2)."""
+
+    project = _project(tmp_path)
+    value = _valid(project)
+    value["targets"] = ["docs/readme.md", "analysis/x.py"]
+    value["read_only"] = ["analysis/x.py", "docs/readme.md"]
+    request = _parse(project, value)
+    assert request.targets == ("analysis/x.py", "docs/readme.md")
+    assert request.read_only == ("analysis/x.py", "docs/readme.md")
+    for field in ("targets", "read_only"):
+        value = _valid(project)
+        value[field] = ["analysis/x.py", "analysis/x.py"]
+        with pytest.raises(ChangeRequestError, match="repeats a path"):
+            _parse(project, value)
+
+
 @pytest.mark.parametrize("bad", ["pytest -q", ["pytest", "-q; rm -rf x"], ["pytest", "$(id)"]])
 def test_verify_must_be_an_argv_array_without_shell_syntax(tmp_path, bad):
     project = _project(tmp_path)

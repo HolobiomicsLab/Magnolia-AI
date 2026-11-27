@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 DEFINITION_NAMES = frozenset({"agent.json", "opencode.json", "GOAL.md"})
 DEFINITION_DIRS = frozenset({".magnolia", "inbox"})
@@ -61,12 +61,16 @@ class ChangeRequest:
         raw_targets = value.get("targets")
         if not isinstance(raw_targets, list) or not raw_targets:
             raise ChangeRequestError("targets must be a non-empty list")
-        targets = tuple(_check_target(project, item) for item in raw_targets)
+        targets = _one_order(
+            (_check_target(project, item) for item in raw_targets), "targets"
+        )
 
         raw_read_only = value.get("read_only", [])
         if not isinstance(raw_read_only, list):
             raise ChangeRequestError("read_only must be a list")
-        read_only = tuple(_check_read_only(project, item) for item in raw_read_only)
+        read_only = _one_order(
+            (_check_read_only(project, item) for item in raw_read_only), "read_only"
+        )
 
         verify = _check_argv(value.get("verify"))
 
@@ -119,6 +123,20 @@ def _text(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ChangeRequestError(f"{name} must be a non-empty string")
     return value.strip()
+
+
+def _one_order(paths: Iterator[str], name: str) -> tuple[str, ...]:
+    """Sorted, with no repeated path.
+
+    The scope string lists the targets (plan A.2). One order for the same set
+    of paths keeps that string stable.
+    """
+
+    ordered = tuple(sorted(paths))
+    repeated = sorted({item for item in ordered if ordered.count(item) > 1})
+    if repeated:
+        raise ChangeRequestError(f"{name} repeats a path: {', '.join(repeated)}")
+    return ordered
 
 
 def is_definition_path(relative: str) -> bool:

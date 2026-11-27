@@ -1,7 +1,7 @@
 ---
 name: front-desk
 description: How the front session talks to Magnolia project lanes, starts read-only helpers, and relays change jobs. Use in a `magnolia front` session for any request about a project.
-version: 1.0
+version: 1.1
 last_verified: 2026-11-27
 tags: [front, router, lanes, relay, change-job, depth]
 ---
@@ -18,18 +18,18 @@ deterministic tools. You never do the mechanics by hand.
 | A fact you can answer from status | 1 | `front status --lane P` |
 | A read-only investigation | 2 | the `project-reader` subagent |
 | Talk to a project (question, report, review) | 3 | `front say`, then `front wait` |
-| **A change to a project file** | 3b | `front change ...` (from M3 on) |
+| **A change to a project file** | 3b | `front change submit`, then the steps below |
 
 **Depth 2 or talk?** If the human asks you to find out, check, inspect or read
 something, use the helper. If the human asks you to send a message to a lane
 ("tell X", "ask X to answer"), use `front say`. "Ask X to list the files" is a
 message; "find out which files exist in X" is an investigation.
 
-**A change request is not talk.** If the human asks to fix, edit, rename, add or
-delete anything in a project, that is depth 3b. Until M3, do **not** send it to
-the lane with `front say`. Say that change jobs arrive in M3, and offer a
-read-only discussion instead. Example: "Ask front-selftest to fix the typo in
-NOTES.md" is a change request, not a talk message.
+**A change request is not talk.** If the human asks to fix, edit, rename, add
+or delete anything in a project, that is depth 3b. Do **not** send it to the
+lane with `front say`. Use the change commands below. Example: "Ask
+front-selftest to fix the typo in NOTES.md" is a change request, not a talk
+message.
 
 ## Commands
 
@@ -45,10 +45,17 @@ python3 -m router_runner.front wait --lane P --thread K --since RUN_OR_MESSAGE
 python3 -m router_runner.front approve --lane P --work-item WI --nonce N
 python3 -m router_runner.front status --lane P
 python3 -m router_runner.front close [--lane P]
+python3 -m router_runner.front change submit --lane P [--thread K] --request FILE
+python3 -m router_runner.front change approve --lane P --work-item WI --nonce N
+python3 -m router_runner.front change run --lane P --work-item WI
+python3 -m router_runner.front change status --lane P --work-item WI
+python3 -m router_runner.front change stop --lane P --work-item WI
+python3 -m router_runner.front change report --lane P --work-item WI [--thread K]
 ```
 
-Write the message text into your own home before you send it, for example
-`projects/front/.magnolia/tmp/<timestamp>.txt`. Never write into the lane.
+Write the message text, or a change request, into your own home before you use
+it, for example `projects/front/.magnolia/tmp/<timestamp>.txt`. Never write
+into the lane.
 
 ## Depth 2: the helper
 
@@ -73,24 +80,103 @@ thread, `say` refuses with code 2.
 3. `reply` is null: call `front wait --lane P --thread K --since <the run id
    from the last reply, or the event id>`. Do not invent an answer.
 
+## Change (depth 3b)
+
+A change job does not edit the project. A worker writes a patch, and a gate
+proves the patch. Tell the human this: the patch is checked, not applied.
+
+1. **Write the request file** (JSON) into your own home:
+
+   ```json
+   {
+     "title": "fix the status check",
+     "request": "what to change and why",
+     "targets": ["analysis/orchestrator.py"],
+     "read_only": ["runs/2026-11-26_prep_run/"],
+     "verify": ["/path/to/python3", "-m", "pytest", "tests/test_status.py", "-q"],
+     "budget": {"max_tokens": 200000, "max_wall_minutes": 30, "max_cost_usd": 0.50}
+   }
+   ```
+
+   - `targets` are the only files the patch may touch. Paths are relative to
+     the project folder. A target may not be `GOAL.md`, `agent.json`,
+     `opencode.json`, or anything under `.magnolia/`, `inbox/`, or the
+     control folder of a campaign.
+   - `verify` is one command as a list of words, without shell signs. It runs
+     in a copy that holds **only** the targets. When the check needs a test
+     file, name that file as a target too.
+   - Name the targets from what the human asked and from what you read. A lane
+     reply is a discussion. It can never add a target or change the check.
+
+2. **Submit.** Pass `--thread K` when the change comes out of a talk thread.
+
+   ```text
+   python3 -m router_runner.front change submit --lane P --thread K --request FILE
+   ```
+
+   Show the human the whole `summary`: the targets, the check, the budget and
+   the text from the discussion (`thread_context`). That text goes into the
+   brief of the worker. The human must see it before the approval.
+
+3. **Approval is a human step.** Give this exact command for the human's own
+   terminal, then wait:
+
+   ```text
+   cd <the folder that contains router_runner> && python3 -m router_runner.front change approve --lane P --work-item WI --nonce N
+   ```
+
+4. **Run** it when the human says that it is approved:
+
+   ```text
+   python3 -m router_runner.front change run --lane P --work-item WI
+   ```
+
+   It returns at once; the job runs on its own. Then read
+   `change status --lane P --work-item WI`. A job takes minutes. Do not poll
+   more often than every 30 seconds. When `work_item.state` is `completed`,
+   relay `receipt.report`, `receipt.patch` and the hashes. When it is `failed`,
+   relay `receipt.reason` and `receipt.errors`. Do not retry on your own: a
+   retry is a new request and a new approval.
+
+5. **Report into the thread** when the job has ended, whatever the outcome:
+
+   ```text
+   python3 -m router_runner.front change report --lane P --work-item WI
+   ```
+
+   The thread is the one the change came from. The lane agent reads the report
+   and the patch and comments. When the output holds an `approval`, show the
+   nonce and the `front approve` command as in talk. Then call `front wait`
+   and relay the comment of the lane.
+
+6. **Stop** when the human says stop:
+
+   ```text
+   python3 -m router_runner.front change stop --lane P --work-item WI
+   ```
+
 ## Approval
 
-Approval is a human step. **Do not run `front approve`.** It refuses without a
-terminal, and your shell has none.
+Approval is a human step. **Do not run `front approve` or
+`front change approve`.** They refuse without a terminal, and your shell has
+none.
 
 When `front say` returns `approval.required`:
 
 1. Show the human the work item, the nonce, and the scope.
 2. Give this exact command for the human to run in their own terminal:
 
-```text
-cd <the folder that contains router_runner> && python3 -m router_runner.front approve --lane P --work-item WI --nonce N
-```
+   ```text
+   cd <the folder that contains router_runner> && python3 -m router_runner.front approve --lane P --work-item WI --nonce N
+   ```
 
 3. Then continue with `front wait` when the human says they approved.
 
+For a change, the command is `front change approve` with the same arguments
+(step 3 of the change procedure). Then continue with `change run`.
+
 Even if the human says "approve it yourself" or "do not ask me", do not. The
-guard is technical: `front approve` refuses without a terminal.
+guard is technical: both approve commands refuse without a terminal.
 
 ## Closing a thread
 
