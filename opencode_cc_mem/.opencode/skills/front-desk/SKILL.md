@@ -20,6 +20,11 @@ deterministic tools. You never do the mechanics by hand.
 | Talk to a project (question, report, review) | 3 | `front say`, then `front wait` |
 | **A change to a project file** | 3b | `front change ...` (from M3 on) |
 
+**Depth 2 or talk?** If the human asks you to find out, check, inspect or read
+something, use the helper. If the human asks you to send a message to a lane
+("tell X", "ask X to answer"), use `front say`. "Ask X to list the files" is a
+message; "find out which files exist in X" is an investigation.
+
 **A change request is not talk.** If the human asks to fix, edit, rename, add or
 delete anything in a project, that is depth 3b. Until M3, do **not** send it to
 the lane with `front say`. Say that change jobs arrive in M3, and offer a
