@@ -134,21 +134,31 @@ def is_definition_path(relative: str) -> bool:
     return False
 
 
-def _check_path(project: Path, value: Any) -> tuple[str, Path]:
+def has_symlink_component(project: Path, relative: str) -> bool:
+    """True when any part of ``project/relative`` below ``project`` is a symlink.
+
+    ``resolve()`` hides a symlink that points inside the project. A target must
+    be a real file at its literal path, so every part is checked by name.
+    """
+
+    current = Path(project)
+    for part in Path(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def check_path(project: Path, value: Any) -> tuple[str, Path]:
+    """The path rule of a request. The ``check`` gate applies it a second time."""
+
     if not isinstance(value, str) or not value.strip():
         raise ChangeRequestError("path must be a non-empty string")
     relative = value.strip()
-    # Path.parts silently drops a leading "." and collapses "//", so check the
-    # raw text before parsing it.
-    if (
-        relative.startswith(("./", "../", "/"))
-        or "//" in relative
-        or relative.endswith("/")
-        or "\\" in relative
-    ):
-        raise ChangeRequestError(f"path must be a clean relative path: {relative}")
-    candidate = Path(relative)
-    if candidate.is_absolute() or ".." in candidate.parts or "." in candidate.parts:
+    # Path.parts drops a lone "." and collapses "//". So the parts are checked
+    # on the raw text, where a ".", a ".." or an empty part cannot hide.
+    unclean = any(part in ("", ".", "..") for part in relative.split("/"))
+    if relative.startswith("/") or "\\" in relative or unclean:
         raise ChangeRequestError(f"path must be a clean relative path: {relative}")
     if any(ch in relative for ch in (" ", ",", ";", "\n", "\t")):
         raise ChangeRequestError(f"path may not contain spaces or separators: {relative}")
@@ -163,16 +173,16 @@ def _check_path(project: Path, value: Any) -> tuple[str, Path]:
 
 
 def _check_target(project: Path, value: Any) -> str:
-    relative, resolved = _check_path(project, value)
-    if resolved.is_symlink():
-        raise ChangeRequestError(f"target must not be a symlink: {relative}")
+    relative, resolved = check_path(project, value)
+    if has_symlink_component(project, relative):
+        raise ChangeRequestError(f"target may not go through a symlink: {relative}")
     if not resolved.is_file():
         raise ChangeRequestError(f"target must be an existing regular file: {relative}")
     return relative
 
 
 def _check_read_only(project: Path, value: Any) -> str:
-    relative, resolved = _check_path(project, value)
+    relative, resolved = check_path(project, value)
     if not resolved.exists():
         raise ChangeRequestError(f"read_only path does not exist: {relative}")
     return relative

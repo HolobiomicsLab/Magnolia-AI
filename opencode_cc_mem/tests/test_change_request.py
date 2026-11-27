@@ -57,6 +57,9 @@ def test_empty_request_or_title_is_rejected(tmp_path):
         "analysis/../../x.py",
         "analysis//x.py",
         "./analysis/x.py",
+        # These two stay inside the project. Only the clean-path rule refuses them.
+        "analysis/./x.py",
+        "analysis/docs/../x.py",
         "analysis/x y.py",
         "analysis/x,y.py",
         "analysis/x;y.py",
@@ -77,6 +80,20 @@ def test_target_must_be_an_existing_regular_file(tmp_path):
     (project / "link.py").symlink_to(tmp_path / "outside.py")
 
     for target in ("docs/dir", "missing.py", "link.py"):
+        value = _valid(project)
+        value["targets"] = [target]
+        with pytest.raises(ChangeRequestError):
+            _parse(project, value)
+
+
+def test_target_through_a_symlinked_folder_is_rejected(tmp_path):
+    """The M3-3 case "a path through a symlink". The file exists in both cases."""
+
+    project = _project(tmp_path)
+    (project / "alias").symlink_to(project / "analysis", target_is_directory=True)
+    (tmp_path / "outside.py").write_text("x\n", encoding="utf-8")
+    (project / "escape").symlink_to(tmp_path, target_is_directory=True)
+    for target in ("alias/x.py", "escape/outside.py"):
         value = _valid(project)
         value["targets"] = [target]
         with pytest.raises(ChangeRequestError):
@@ -124,8 +141,17 @@ def test_budget_above_the_pack_caps_is_rejected(tmp_path, budget):
 )
 def test_target_that_defines_the_project_is_rejected(tmp_path, target):
     project = _project(tmp_path)
-    (project / "runs" / "2026-11-27_x" / "control").mkdir(parents=True)
-    (project / "runs" / "2026-11-27_x" / "control" / "protocol.json").write_text("{}\n")
+    # Every file exists. Only the definition rule can refuse it.
+    for relative in (
+        "opencode.json",
+        ".magnolia/entries/x.md",
+        "inbox/x.md",
+        "runs/2026-11-27_x/control/protocol.json",
+        "runs/2026-11-27_x/work/change.patch",
+    ):
+        path = project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
     value = _valid(project)
     value["targets"] = [target]
     with pytest.raises(ChangeRequestError):

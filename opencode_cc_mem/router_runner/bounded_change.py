@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ PACK_PATH = (
     / "protocols"
     / "bounded-change-v0.1.json"
 )
+PACK_ENV = "MAGNOLIA_CHANGE_PACK"
 BUNDLE_FILES = ("protocol.json", "brief.md", "prompts/worker.md", "request.json", "targets.json")
 _WI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -48,12 +50,46 @@ class Rendered:
     scope: str
 
 
-def load_pack(path: str | Path = PACK_PATH) -> dict[str, Any]:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def pack_path() -> Path:
+    """The pack descriptor in use: the shipped file, or the one ``PACK_ENV`` names.
+
+    The renderer (at submit and at run), the adapter and the ``check`` gate must
+    all read the same file. A process that sets ``MAGNOLIA_CHANGE_PACK`` to a
+    copy changes all three together; a pack that differs between submit and run
+    changes the rendered bytes, and the adapter refuses the hash mismatch.
+    """
+
+    override = os.environ.get(PACK_ENV)
+    return Path(override) if override else PACK_PATH
+
+
+def load_pack(path: str | Path | None = None) -> dict[str, Any]:
+    return json.loads(Path(path or pack_path()).read_text(encoding="utf-8"))
 
 
 def _canonical(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+STAGED_INPUTS = ("request.json", "targets.json")
+
+
+def stage_inputs(rendered: Rendered, run_dir: str | Path) -> list[Path]:
+    """Copy the inputs of the ``make_change`` stage into the run directory.
+
+    The protocol lists them as stage ``inputs``, and the supervisor expects an
+    input at ``<run_dir>/<name>``. The worker and the gate read them there. The
+    worker may write only under ``work/``, so these copies stay as written.
+    """
+
+    run_dir = Path(run_dir)
+    sources = (rendered.request_path, rendered.targets_path)
+    return [_copy_bytes(source, run_dir / name) for source, name in zip(sources, STAGED_INPUTS)]
+
+
+def _copy_bytes(source: Path, target: Path) -> Path:
+    target.write_bytes(source.read_bytes())
+    return target
 
 
 def _sha(data: bytes) -> str:
