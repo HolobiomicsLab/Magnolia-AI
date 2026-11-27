@@ -15,5 +15,8 @@
     "max_wall_minutes": 30,
     "max_cost_usd": 0.5
   },
-  "verify_timeout_seconds": 300
+  "verify_timeout_seconds": 300,
+  "job_timeout_seconds": 3600,
+  "job_poll_seconds": 10,
+  "max_parallel_jobs": 2
 }

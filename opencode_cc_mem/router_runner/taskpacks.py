@@ -51,6 +51,7 @@ from .bounded_change import (
     Rendered,
     RenderError,
     latest_thread_reply,
+    load_pack,
     render,
     stage_inputs,
 )
@@ -286,7 +287,7 @@ _SCOPE_FIELDS = (
     "thread_context_sha256",
 )
 _TERMINAL = frozenset({"completed", "failed", "halted"})
-_MAX_PASSES = 20
+_MAX_PASSES = 360
 _BUSY_RETRIES = 5
 _WORK_ITEM_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -457,6 +458,14 @@ def drive(
 
     busy_seen = 0
     confirmed = False
+    protocol = store.verify_protocol()
+    has_job = any(stage.type == "job" for stage in protocol.stages)
+    poll_seconds = 0.0
+    if has_job:
+        try:
+            poll_seconds = float(load_pack().get("job_poll_seconds", 10))
+        except (OSError, ValueError, TypeError):
+            poll_seconds = 10.0
     for _pass in range(_MAX_PASSES):
         outcome = built.runner.run_once()
         state = outcome["state"]
@@ -480,6 +489,12 @@ def drive(
             return _halt(store, f"{REVIEW}: {_last_reason(store)}")
         if name == "paused":
             return _halt(store, f"{REVIEW}: the campaign is paused")
+        if name == "waiting_job":
+            # A long job is not a reason to halt, also after a restart. Wait
+            # for the next poll; the job stage timeout cancels a stuck job.
+            if poll_seconds > 0:
+                time.sleep(poll_seconds)
+            continue
         if not fresh:
             return _halt(
                 store,
@@ -634,9 +649,16 @@ class BoundedChangeTaskPack:
     directory, and it runs once: a retry is a new request and a new approval.
     """
 
-    def __init__(self, manifest: TaskPackManifest, *, worker_factory: Any = None) -> None:
+    def __init__(
+        self,
+        manifest: TaskPackManifest,
+        *,
+        worker_factory: Any = None,
+        job_backend: Any = "compchem",
+    ) -> None:
         self.manifest = manifest
         self.worker_factory = worker_factory
+        self.job_backend = job_backend
 
     def _worker(self) -> Any:
         if self.worker_factory is not None:
@@ -644,7 +666,12 @@ class BoundedChangeTaskPack:
         return worker_double_from_environment()
 
     def _build(self, store: CampaignStore, project: Path) -> BuiltRunner:
-        return build_runner(store, project, worker_factory=self._worker())
+        return build_runner(
+            store,
+            project,
+            worker_factory=self._worker(),
+            job_backend=self.job_backend,
+        )
 
     def run(
         self,

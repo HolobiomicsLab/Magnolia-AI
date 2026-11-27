@@ -80,7 +80,7 @@ def build_runner(
     project_dir: str | Path | None = None,
     protocol: Protocol | None = None,
     *,
-    job_backend: str = "compchem",
+    job_backend: Any = "compchem",
     distill_on_complete: bool = False,
     distill_db: str | None = None,
     opencode_bin: str | None = None,
@@ -171,7 +171,13 @@ def build_runner(
             max_retries=protocol.reviewer.repair_attempts,
             max_steps=protocol.reviewer.max_steps,
         )
-    backend: Any = FakeJobBackend() if job_backend == "fake" else CompchemJobBackend()
+    backend: Any
+    if isinstance(job_backend, str):
+        backend = FakeJobBackend() if job_backend == "fake" else CompchemJobBackend()
+    else:
+        # A test passes a real backend object (for example a FakeJobBackend with
+        # a scripted status queue). The runner uses it as it is.
+        backend = job_backend
     jobs = JobController(
         store,
         resolved_project,

@@ -7,6 +7,7 @@ may change, the check to run, and the budget. Everything else is rejected.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -15,8 +16,9 @@ DEFINITION_NAMES = frozenset({"agent.json", "opencode.json", "GOAL.md"})
 DEFINITION_DIRS = frozenset({".magnolia", "inbox"})
 SHELL_TOKENS = (";", "|", "&", "$", "`", "\n", ">", "<")
 CAPS = {"max_tokens": 200_000, "max_wall_minutes": 30, "max_cost_usd": 0.5}
-_ALLOWED = frozenset({"title", "request", "targets", "read_only", "verify", "budget"})
+_ALLOWED = frozenset({"title", "request", "targets", "read_only", "verify", "budget", "job"})
 _BUDGET_KEYS = frozenset({"max_tokens", "max_wall_minutes", "max_cost_usd"})
+_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
 class ChangeRequestError(ValueError):
@@ -33,9 +35,10 @@ class ChangeRequest:
     max_tokens: int
     max_wall_minutes: int
     max_cost_usd: float
+    job: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value: dict[str, Any] = {
             "title": self.title,
             "request": self.request,
             "targets": list(self.targets),
@@ -47,6 +50,9 @@ class ChangeRequest:
                 "max_cost_usd": self.max_cost_usd,
             },
         }
+        if self.job is not None:
+            value["job"] = self.job
+        return value
 
     @classmethod
     def from_dict(cls, value: Any, project: Path) -> "ChangeRequest":
@@ -86,6 +92,12 @@ class ChangeRequest:
         )
         max_cost_usd = _float_cap(budget.get("max_cost_usd", CAPS["max_cost_usd"]), "max_cost_usd")
 
+        job = value.get("job")
+        if job is not None and (
+            not isinstance(job, str) or not _JOB_ID.fullmatch(job)
+        ):
+            raise ChangeRequestError("job must be a job template id (letters, digits, '.', '_', '-')")
+
         return cls(
             title=title,
             request=body,
@@ -95,6 +107,7 @@ class ChangeRequest:
             max_tokens=max_tokens,
             max_wall_minutes=max_wall_minutes,
             max_cost_usd=max_cost_usd,
+            job=job,
         )
 
     def check_against_pack(self, pack: Mapping[str, Any]) -> None:

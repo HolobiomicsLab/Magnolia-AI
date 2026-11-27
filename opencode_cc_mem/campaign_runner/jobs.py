@@ -110,9 +110,33 @@ def load_job_plan(
         raise JobError(f"invalid job template id: {template_id}")
     path = run_dir / "control" / "jobs" / f"{template_id}.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        body = path.read_bytes()
     except FileNotFoundError as exc:
         raise JobError(f"job template not found: {path}") from exc
+    except OSError as exc:
+        raise JobError(f"cannot read job template {path}: {exc}") from exc
+    manifest_path = run_dir / "control" / "jobs" / "approved.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise JobIntegrityError(
+                f"cannot read the approved job manifest {manifest_path}: {exc}"
+            ) from exc
+        expected = (
+            (manifest.get("templates") or {}).get(template_id)
+            if isinstance(manifest, dict)
+            else None
+        )
+        if expected is not None:
+            actual = hashlib.sha256(body).hexdigest()
+            if actual != expected:
+                raise JobIntegrityError(
+                    f"job template {template_id} changed after approval: "
+                    f"approved {expected}, found {actual}"
+                )
+    try:
+        data = json.loads(body)
     except json.JSONDecodeError as exc:
         raise JobError(f"invalid job template JSON: {exc}") from exc
     if not isinstance(data, dict) or set(data) != {"jobs"}:

@@ -980,6 +980,13 @@ if [ "${MAGNOLIA_ALWAYS_ON:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-always-on
     python3 "$SCRIPT_DIR/magnolia-always-on-loops" --root "$REPO_ROOT" >/dev/null 2>&1 || true
 fi
 
+# Start one change executor per enabled lane (M5). It holds a lock, opens the
+# control engine once, and runs approved Work Items one at a time. The starter
+# never kills a process. Kill switch: MAGNOLIA_CHANGE_EXECUTOR=0.
+if [ "${MAGNOLIA_CHANGE_EXECUTOR:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-change-executors" ]; then
+    python3 "$SCRIPT_DIR/magnolia-change-executors" --root "$REPO_ROOT" >/dev/null 2>&1 || true
+fi
+
 # Run opencode with the project directory as its location. MAGNOLIA_PROJECT_DIR
 # stays absolute for the MCP server env and the tools daemon; plugins see "."
 # so their relative store paths resolve against the project workspace.

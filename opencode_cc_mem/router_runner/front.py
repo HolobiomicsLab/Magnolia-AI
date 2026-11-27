@@ -50,6 +50,7 @@ from .engine import ControlEngine
 from .job_service import FakeJobService
 from .models import RouterError, TriggerSpec, WorkItemState, WorkSpec, new_id
 from .store import ControlStore
+from .change_executor import lock_is_free
 from .apply_change import (
     APPLY_PROTOCOL,
     APPLY_RUN_MARKER,
@@ -858,17 +859,24 @@ def _executor_pid(project: Path, work_item_id: str) -> int | None:
         command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except (OSError, ValueError):
         return None
-    if b"router_runner.agentd" in command and work_item_id.encode() in command and _running(pid):
+    executor_modules = (b"router_runner.agentd", b"router_runner.change_executor")
+    if (
+        any(module in command for module in executor_modules)
+        and work_item_id.encode() in command
+        and _running(pid)
+    ):
         return pid
     return None
 
 
 def change_run(lane: str, work_item_id: str, *, root: str | Path | None = None) -> dict[str, Any]:
-    """Start the detached executor of an approved change.
+    """Hand an approved change to the change executor (plan M5).
 
-    The Work Item must be ``queued``, the state after the approval. The
-    executor writes its output to ``<P>/.magnolia/front/<WI>.log`` and its pid
-    to the file beside it. This returns at once; it never waits for the job.
+    The Work Item must be ``queued``, the state after the approval. When the
+    lane executor holds the lane lock, the item is already queued for it and
+    this returns at once. Otherwise a one-shot executor runs this one item:
+    it writes its output to ``<P>/.magnolia/front/<WI>.log`` and its pid to the
+    file beside it. This never waits for the job.
     """
 
     engine, project = open_agentd(root, lane)
@@ -879,6 +887,14 @@ def change_run(lane: str, work_item_id: str, *, root: str | Path | None = None) 
                 f"the Work Item is {work_item['state']}, not queued; approve it first", 3
             )
         front_dir = project / ".magnolia" / "front"
+        executor_log = front_dir / "executor.log"
+        if not lock_is_free(project):
+            return {
+                "started": False,
+                "queued": True,
+                "executor": "lane",
+                "log": str(executor_log),
+            }
         log = front_dir / f"{work_item_id}.log"
         try:
             front_dir.mkdir(parents=True, exist_ok=True)
@@ -887,13 +903,11 @@ def change_run(lane: str, work_item_id: str, *, root: str | Path | None = None) 
                     [
                         sys.executable,
                         "-m",
-                        "router_runner.agentd",
-                        "execute",
+                        "router_runner.change_executor",
+                        "--project-dir",
+                        str(project),
+                        "--work-item",
                         work_item_id,
-                        "--db",
-                        str(project / ".magnolia" / "agentd.db"),
-                        "--out-root",
-                        str(project / "runs"),
                     ],
                     cwd=str(CODE_ROOT),
                     env=_executor_environment(lane),
