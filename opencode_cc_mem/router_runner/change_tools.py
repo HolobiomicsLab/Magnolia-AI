@@ -975,7 +975,7 @@ def _plan_bodies(
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise CheckError(EXIT_USAGE, [f"cannot read the approved change: {exc}"]) from exc
     plan_paths = [target.path for target in plan.targets]
-    if set(plan_paths) != set(approved_targets):
+    if not set(plan_paths).issubset(set(approved_targets)):
         raise CheckError(
             EXIT_FAILED,
             [
