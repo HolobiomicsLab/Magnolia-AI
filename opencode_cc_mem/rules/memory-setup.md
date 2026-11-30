@@ -31,7 +31,11 @@ magnolia setup                               # interactive both-steps (step 1 = 
 ```
 
 The **provider is derived from the model name** (`deepseek-*` → deepseek,
-`claude*` → anthropic, `gpt-*`/`o3-*`/`o4-*` → openai, `kimi-*`/`k3*` → kimi).
+`claude*` → anthropic, `gpt-*`/`o3-*`/`o4-*` → openai, `kimi-*`/`k3*` → kimi,
+`opencode-go/*` → opencode-go). For the OpenCode Go plan, set
+`opencode-go/deepseek-v4.1-flash`; the key comes from `OPENCODE_GO_API_KEY`
+(exported in `.bashrc`). The Go endpoint is OpenAI-compatible and needs an
+`x-opencode-session` header, which the memory client adds automatically.
 `--provider` is only for proxy/OpenAI-compatible endpoints where the name
 doesn't identify the vendor. Do not ask the user for a provider.
 
