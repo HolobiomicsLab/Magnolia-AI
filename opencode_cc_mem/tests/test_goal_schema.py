@@ -409,6 +409,16 @@ def test_score_argv_absolute_project_path_is_checked(tmp_path):
     goal = _parse(project, value)
     assert "tools/goal_score.py" in goal.snapshot(project)
 
+    value = _valid(project)
+    value["goal_test_files"] = ["tests/**"]
+    value["goal_test"]["score_argv"] = [
+        sys.executable,
+        str(project / "tools" / "goal_score.py"),
+        "tests/",
+    ]
+    with pytest.raises(GoalError, match="not in goal_test_files"):
+        _parse(project, value)
+
 
 def test_symlinked_score_script_is_rejected(tmp_path):
     project = _project(tmp_path)
@@ -540,6 +550,16 @@ def _state(**overrides):
 
 def test_validate_state_accepts_queued_and_enforces_pending_approval():
     validate_state(_state())
+    validate_state(
+        _state(
+            budget_used={
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "wall_minutes": 0.5,
+                "jobs": 0,
+            }
+        )
+    )
 
     with pytest.raises(GoalError, match="required"):
         validate_state(_state(phase="waiting_make_approval"))
@@ -618,6 +638,16 @@ def test_validate_record_allows_failure_records_and_checks_counters():
                     "direction": "min",
                     "target": 0,
                 },
+                "hash": "a" * 64,
+                "files_sha256": {"tests/test_app.py": "b" * 64},
+            }
+        )
+    )
+    # An exit-code-only goal has no metric.
+    validate_record(
+        _record(
+            goal_test={
+                "exit": 1,
                 "hash": "a" * 64,
                 "files_sha256": {"tests/test_app.py": "b" * 64},
             }

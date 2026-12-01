@@ -756,7 +756,7 @@ def _budget_used(value: Any, name: str) -> Mapping[str, Any]:
     _unknown(block, _BUDGET_USED_KEYS, name)
     _non_negative_int(block.get("tokens"), f"{name}.tokens")
     _non_negative_number(block.get("cost_usd"), f"{name}.cost_usd")
-    _non_negative_int(block.get("wall_minutes"), f"{name}.wall_minutes")
+    _non_negative_number(block.get("wall_minutes"), f"{name}.wall_minutes")
     _non_negative_int(block.get("jobs"), f"{name}.jobs")
     return block
 
@@ -786,7 +786,9 @@ def _goal_test_result(value: Any, name: str) -> Mapping[str, Any]:
     exit_code = block.get("exit")
     if not isinstance(exit_code, int) or isinstance(exit_code, bool):
         raise GoalError(f"{name}.exit must be an integer")
-    _metric_result(block.get("metric"), f"{name}.metric")
+    metric = block.get("metric")
+    if metric is not None:
+        _metric_result(metric, f"{name}.metric")
     _text(block.get("hash"), f"{name}.hash")
     files = _mapping(block.get("files_sha256"), f"{name}.files_sha256")
     for relative, digest in files.items():
