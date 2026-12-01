@@ -842,10 +842,14 @@ _looks_cheap_model() {
 }
 
 # Print available OpenCode `provider/model` ids, one per line (best-effort).
+# Uses --standalone when supported so caller env keys (~/.config/magnolia/env)
+# are included instead of only whatever the background OpenCode daemon loaded.
 _list_opencode_models() {
     local bin="${OPENCODE_BIN:-opencode}"
     command -v "$bin" >/dev/null 2>&1 || [ -x "$bin" ] || return 0
-    "$bin" models 2>/dev/null | awk '{
+    local raw=""
+    raw="$("$bin" models --standalone 2>/dev/null)" || raw="$("$bin" models 2>/dev/null)" || true
+    printf '%s\n' "$raw" | awk '{
         for (i = 1; i <= NF; i++) {
             if ($i ~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:-]+$/ && !seen[$i]++) {
                 print $i
@@ -855,8 +859,37 @@ _list_opencode_models() {
     }'
 }
 
+# Print `provider/<model>` lines from OpenCode's local models.json cache for a
+# provider that is not yet authenticated (with a minimal fallback for anthropic).
+_cached_provider_models() {
+    local prov="$1"
+    MAG_PROV="$prov" "$PYTHON_CMD" -c '
+import json, os, pathlib
+prov = os.environ["MAG_PROV"]
+cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+p = pathlib.Path(cache_root) / "opencode" / "models.json"
+models = []
+if p.exists():
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        entry = data.get(prov)
+        if isinstance(entry, dict) and isinstance(entry.get("models"), dict):
+            models = sorted(f"{prov}/{k}" for k in entry["models"].keys())
+    except Exception:
+        models = []
+if not models and prov == "anthropic":
+    models = [
+        "anthropic/claude-haiku-4-5-20251001",
+        "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-opus-4-6",
+    ]
+for m in models:
+    print(m)
+'
+}
+
 # Summarize providers from a newline-delimited model list (stdin):
-# outputs `provider<TAB>count` with opencode-go and opencode prioritized first.
+# outputs `provider<TAB>count` with opencode-go, opencode, and anthropic first.
 _oc_list_providers() {
     "$PYTHON_CMD" -c '
 import sys
@@ -867,8 +900,8 @@ for raw in sys.stdin:
         continue
     p = m.split("/", 1)[0]
     counts[p] = counts.get(p, 0) + 1
-priority = {"opencode-go": 0, "opencode": 1}
-for p in sorted(counts, key=lambda x: (priority.get(x, 2), x)):
+priority = {"opencode-go": 0, "opencode": 1, "anthropic": 2}
+for p in sorted(counts, key=lambda x: (priority.get(x, 3), x)):
     print(f"{p}\t{counts[p]}")
 '
 }
@@ -903,10 +936,11 @@ for m in out:
 }
 
 # Interactive provider-first model picker over a newline-delimited model catalog.
-# Args: <catalog_str> <cheap_first:0|1> <default_desc>
+# Args: <catalog_str> <cheap_first:0|1> <default_desc> [unauth_provs_csv]
 # Prints chosen provider/model id on stdout (or "" if user pressed Enter to keep default).
 _browse_opencode_models() {
     local catalog="$1" cheap_first="${2:-0}" default_desc="${3:-OpenCode default}"
+    local unauth_provs="${4:-}"
     local providers=() counts=() line p c
     while IFS=$'\t' read -r p c; do
         [ -n "$p" ] || continue
@@ -919,10 +953,16 @@ _browse_opencode_models() {
     fi
 
     while true; do
-        echo "  Authenticated OpenCode providers:" >&2
-        local i=1
+        echo "  OpenCode providers:" >&2
+        local i=1 note=""
         while [ "$i" -le "${#providers[@]}" ]; do
-            printf '    %2d) %-18s (%s models)\n' "$i" "${providers[$((i - 1))]}" "${counts[$((i - 1))]}" >&2
+            p="${providers[$((i - 1))]}"
+            c="${counts[$((i - 1))]}"
+            note=""
+            case ",$unauth_provs," in
+                *",$p,"*) note=" — sign in needed" ;;
+            esac
+            printf '    %2d) %-22s (%s models%s)\n' "$i" "$p" "$c" "$note" >&2
             i=$((i + 1))
         done
         echo "  Tip: in 'opencode auth login', OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate providers." >&2
@@ -1054,14 +1094,30 @@ except Exception:
     fi
 
     # Collect authenticated OpenCode models once for provider-first menus.
-    local oc_models=() oc_catalog="" line
+    local oc_models=() oc_catalog="" line has_anthropic=0
     while IFS= read -r line; do
         if [ -n "$line" ]; then
             oc_models+=("$line")
             oc_catalog="${oc_catalog}${line}
 "
+            case "$line" in
+                anthropic/*) has_anthropic=1 ;;
+            esac
         fi
     done < <(_list_opencode_models)
+
+    # Keep Anthropic visible as a Step 1 provider even before 'opencode auth login'
+    # so users wanting Claude models can pick one and authenticate on the spot.
+    local step1_catalog="$oc_catalog" unauth_provs=""
+    if [ "$has_anthropic" -eq 0 ]; then
+        local anth_models=""
+        anth_models="$(_cached_provider_models anthropic)"
+        if [ -n "$anth_models" ]; then
+            step1_catalog="${step1_catalog}${anth_models}
+"
+            unauth_provs="anthropic"
+        fi
+    fi
 
     echo
     echo "Step 1 — main model (drives the agent you talk to)."
@@ -1070,15 +1126,41 @@ except Exception:
     local cur_main chosen_main ans=""
     cur_main="$(setup_get main_model)"
     chosen_main="$cur_main"
-    if [ "${#oc_models[@]}" -gt 0 ]; then
-        ans="$(_browse_opencode_models "$oc_catalog" 0 "${cur_main:-OpenCode default}" || true)"
+    if [ -n "$step1_catalog" ]; then
+        ans="$(_browse_opencode_models "$step1_catalog" 0 "${cur_main:-OpenCode default}" "$unauth_provs" || true)"
     else
         echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
         ans="$(_read_from_tty "  main model: " || true)"
     fi
     if [ -n "$ans" ]; then
+        case "$ans" in
+            anthropic/*)
+                if [ "$has_anthropic" -eq 0 ] && [ -t 0 ]; then
+                    echo "  Anthropic is not signed in to OpenCode yet."
+                    local auth_now
+                    auth_now="$(_read_from_tty "  Run 'opencode auth login' for Anthropic now? [Y/n]: " || true)"
+                    case "${auth_now:-y}" in
+                        y|Y|yes|YES)
+                            "${OPENCODE_BIN:-opencode}" auth login || true
+                            ;;
+                    esac
+                fi
+                ;;
+        esac
         echo "  verifying '$ans' with one real round-trip (may take ~1 min)…"
-        if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
+        local verify_ok=0 verify_out=""
+        if verify_out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
+            :
+        fi
+        if printf '%s\n' "$verify_out" | grep -q MAIN_MODEL_OK; then
+            verify_ok=1
+        elif printf '%s\n' "$verify_out" | grep -q -- '--standalone'; then
+            # OpenCode v1 fallback (no --standalone flag).
+            if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
+                verify_ok=1
+            fi
+        fi
+        if [ "$verify_ok" -eq 1 ]; then
             setup_set "main_model=$ans"
             chosen_main="$ans"
             echo "  OK — main model verified."

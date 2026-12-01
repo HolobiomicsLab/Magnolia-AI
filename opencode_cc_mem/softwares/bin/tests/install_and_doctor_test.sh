@@ -279,6 +279,52 @@ test_provider_picker_sorting_and_filtering() {
         _browse_opencode_models "$1" 1 "default"
     ' _ "$sample" 2>/dev/null)"
     assert_eq "$chosen_back" "opencode/deepseek-v4.1-flash-free" "provider_picker_back_to_providers_with_0"
+
+    local cache_dir cached_anth stub_oc listed_models menu_err
+    cache_dir="$(mktemp -d)"
+    mkdir -p "$cache_dir/opencode"
+    cat > "$cache_dir/opencode/models.json" <<'EOF'
+{"anthropic":{"models":{"claude-haiku-4-5-20251001":{},"claude-sonnet-4-6":{}}}}
+EOF
+    cached_anth="$(XDG_CACHE_HOME="$cache_dir" bash -c '
+        PYTHON_CMD=python3
+        eval "$(awk "/^_cached_provider_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        _cached_provider_models anthropic
+    ' | paste -sd ',' -)"
+    assert_eq "$cached_anth" "anthropic/claude-haiku-4-5-20251001,anthropic/claude-sonnet-4-6" "cached_provider_models_reads_models_json"
+
+    menu_err="$(printf '\n' | bash -c '
+        PYTHON_CMD=python3
+        eval "$(awk "/^_oc_list_providers\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        eval "$(awk "/^_oc_filter_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        eval "$(awk "/^_browse_opencode_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        _read_from_tty() { printf "%s" "$1" >&2; IFS= read -r a || return 1; printf "%s" "$a"; }
+        _browse_opencode_models "$1" 0 "default" "anthropic"
+    ' _ "$sample" 2>&1 >/dev/null)"
+    if printf '%s\n' "$menu_err" | grep -qE "anthropic.*sign in needed"; then
+        pass "provider_picker_marks_unauthenticated_anthropic"
+    else
+        fail "provider_picker_marks_unauthenticated_anthropic" "err=$menu_err"
+    fi
+
+    stub_oc="$(mktemp -d)"
+    cat > "$stub_oc/opencode" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "models" ] && [ "${2:-}" = "--standalone" ]; then
+    echo "opencode-go/deepseek-v4.1-flash"
+    echo "anthropic/claude-sonnet-4-6"
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "$stub_oc/opencode"
+    listed_models="$(OPENCODE_BIN="$stub_oc/opencode" bash -c '
+        eval "$(awk "/^_list_opencode_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        _list_opencode_models
+    ' | paste -sd ',' -)"
+    assert_eq "$listed_models" "opencode-go/deepseek-v4.1-flash,anthropic/claude-sonnet-4-6" "list_opencode_models_uses_standalone"
+
+    rm -rf "$cache_dir" "$stub_oc"
 }
 
 if [ $# -gt 0 ]; then
