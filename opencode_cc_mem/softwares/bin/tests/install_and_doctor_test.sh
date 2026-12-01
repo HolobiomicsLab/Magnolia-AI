@@ -327,6 +327,80 @@ EOF
     rm -rf "$cache_dir" "$stub_oc"
 }
 
+test_service_subcommand_and_doctor_mcp_check() {
+    if [ -z "$REAL_VENV" ]; then
+        fail "service_and_doctor_mcp" "no .venv found"
+        return
+    fi
+    local root fake_home stub_dir state_file out rc
+    root="$(make_scratch_install_repo)"
+    fake_home="$(mktemp -d)"
+    stub_dir="$(mktemp -d)"
+    state_file="$stub_dir/service_db.txt"
+
+    cat > "$stub_dir/opencode" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+    --version) echo "opencode 2.4.3"; exit 0 ;;
+    service)
+        case "\${2:-}" in
+            get)
+                [ -f "$state_file" ] && cat "$state_file"
+                exit 0
+                ;;
+            set)
+                if [ "\${3:-}" = "env" ] && [ "\${4:-}" = "OPENCODE_DB" ]; then
+                    printf '%s\n' "\${5:-}" > "$state_file"
+                fi
+                exit 0
+                ;;
+            restart|status)
+                echo "http://127.0.0.1:49999"
+                exit 0
+                ;;
+        esac
+        ;;
+    mcp)
+        if [ "\${2:-}" = "list" ]; then
+            echo "✗ compchem-memory  failed: Connection closed"
+            exit 0
+        fi
+        ;;
+esac
+exit 0
+EOF
+    chmod +x "$stub_dir/opencode"
+
+    # 1. `magnolia service restart` persists OPENCODE_DB via `opencode service set env`.
+    out="$(HOME="$fake_home" PATH="$stub_dir:$PATH" \
+           env -u MAGNOLIA_OPENCODE_V2 -u MAGNOLIA_OPENCODE_V2_BIN -u OPENCODE_DB \
+           "$root/opencode_cc_mem/softwares/bin/magnolia" service restart 2>&1)"
+    rc=$?
+    assert_eq "$rc" "0" "magnolia_service_restart_exit_0"
+    assert_eq "$(cat "$state_file" 2>/dev/null || true)" \
+        "$fake_home/.local/share/opencode/opencode-v2.db" \
+        "magnolia_service_restart_persists_opencode_db"
+
+    # 2. `magnolia doctor <project>` catches a failed compchem-memory MCP and recommends `magnolia service restart`.
+    mkdir -p "$root/opencode_cc_mem/projects/demo/.magnolia"
+    cat > "$root/opencode_cc_mem/projects/demo/opencode.json" <<'EOF'
+{"mcp":{"servers":{"compchem-tools":{"type":"remote"},"compchem-memory":{"type":"local"}}}}
+EOF
+    out="$(HOME="$fake_home" PATH="$stub_dir:$PATH" \
+           env -u MAGNOLIA_OPENCODE_V2 -u MAGNOLIA_OPENCODE_V2_BIN -u OPENCODE_DB \
+           "$root/opencode_cc_mem/softwares/bin/magnolia" doctor demo 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] && \
+       printf '%s\n' "$out" | grep -q "compchem-memory MCP is failed in OpenCode" && \
+       printf '%s\n' "$out" | grep -q "magnolia service restart"; then
+        pass "doctor_catches_failed_compchem_memory_mcp"
+    else
+        fail "doctor_catches_failed_compchem_memory_mcp" "rc=$rc out=$out"
+    fi
+
+    rm -rf "$root" "$fake_home" "$stub_dir"
+}
+
 if [ $# -gt 0 ]; then
     "$1"
 else
@@ -337,6 +411,7 @@ else
     test_doctor_catches_v1_under_v2_mode
     test_env_file_does_not_override_caller_env
     test_provider_picker_sorting_and_filtering
+    test_service_subcommand_and_doctor_mcp_check
 fi
 
 echo ""

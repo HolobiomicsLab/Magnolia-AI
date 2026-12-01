@@ -355,8 +355,10 @@ Two options are worth knowing early:
   It does not block or edit the session; without a key it does nothing, and failed judge calls
   go to `.magnolia/claim-critic/errors.jsonl`.
   See the [hook guide](docs/harness-adaptation.md#what-the-opencode-plugins-actually-do) before enabling it.
-- `magnolia memory status` reports which models are in force, and `magnolia doctor [project]` runs a
-  quick health check across Python, OpenCode, memory config and the `compchem-tools` daemon.
+- `magnolia memory status` reports which models are in force, `magnolia doctor [project]` runs a
+  quick health check across Python, OpenCode, memory config, live MCP status and the
+  `compchem-tools` daemon, and `magnolia service restart` restarts the OpenCode v2 background
+  service while keeping Magnolia's `OPENCODE_DB` intact.
 
 Commands run through `magnolia-run <command…>` are recorded in the session log, so shell-driven work
 is captured alongside tool calls.
