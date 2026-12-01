@@ -684,3 +684,52 @@ def test_call_llm_zai_disables_thinking(monkeypatch):
     assert llm.call_llm("sys", "user", disable_thinking=True) == "from glm"
     assert captured["url"] == "https://api.z.ai/api/paas/v4/chat/completions"
     assert captured["json"]["thinking"] == {"type": "disabled"}
+
+
+# ============ OpenCode CLI provider (no separate API key) =============
+
+def test_opencode_go_model_resolves_to_opencode_provider(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
+    assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
+
+
+def test_explicit_opencode_provider_uses_default_go_flash(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode")
+    assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
+
+
+def test_critic_route_ignores_opencode_provider(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_CRITIC_PROVIDER", "opencode")
+    monkeypatch.setenv("MAGNOLIA_CRITIC_MODEL", "opencode-go/deepseek-v4.1-flash")
+    assert llm.resolve_route("critic") is None
+
+
+def test_call_llm_opencode_runs_isolated_and_parses_jsonl(monkeypatch, tmp_path):
+    fake_oc = tmp_path / "opencode"
+    env_dump = tmp_path / "captured.json"
+    fake_oc.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], "
+        "'cfg': json.loads(os.environ['OPENCODE_CONFIG_CONTENT']), "
+        "'cwd': os.getcwd()}))\n"
+        "print(json.dumps({'part': {'type': 'text', 'messageID': 'm1', 'text': 'MEMORY_OK'}}))\n"
+        "print(json.dumps({'part': {'type': 'step-finish', 'reason': 'stop'}}))\n",
+        encoding="utf-8",
+    )
+    fake_oc.chmod(0o755)
+    monkeypatch.setenv("MAGNOLIA_OPENCODE_BIN", str(fake_oc))
+    monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode")
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
+
+    assert llm.is_llm_available() is True
+    out, finish = llm.call_llm("be brief", "ping", return_finish_reason=True)
+    assert out == "MEMORY_OK"
+    assert finish == "stop"
+
+    cap = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "--standalone" in cap["argv"]
+    assert "opencode-go/deepseek-v4.1-flash" in cap["argv"]
+    assert cap["cfg"]["mcp"]["servers"] == {}
+    assert cap["cfg"]["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
+    assert cap["cwd"] != str(tmp_path)

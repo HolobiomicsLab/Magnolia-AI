@@ -324,12 +324,14 @@ magnolia my_project
 
 *(If you did not link `magnolia` into `~/.local/bin`, run `./opencode_cc_mem/softwares/bin/magnolia`.)*
 
-`magnolia setup` configures two model roles in sequence: the **main** model (the agent you
-converse with) and the **memory** model (a cheaper background model for distillation,
-handover and re-ranking). If no memory API key is set in your shell, `magnolia setup`
-offers to save it in `~/.config/magnolia/env` (`chmod 600`, loaded automatically on every
-launch) so you do not have to edit `~/.bashrc` or `~/.zshrc`. Memory stays off until
-verified and can be configured later by telling the agent *"set up memory"*.
+`magnolia setup` walks you through two numbered menus so you do not have to memorize
+model IDs: the **main** model (picked from your authenticated `opencode models`, or
+OpenCode's default) and the **memory** model (used frequently in the background for
+distillation, handover and re-ranking). Because memory runs often in the background, a
+fast, inexpensive model is recommended—for example **`opencode-go/deepseek-v4.1-flash`**
+on the OpenCode Go plan, which reuses your OpenCode login with no separate API key. You
+can also point memory at a direct API key (saved in `~/.config/magnolia/env`,
+`chmod 600`), or skip it and tell the agent *"set up memory"* later.
 
 To check your setup at any time:
 
