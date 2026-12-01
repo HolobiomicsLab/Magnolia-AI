@@ -31,7 +31,6 @@ from router_runner.goal_schema import (
     Goal,
     GoalError,
     TERMINAL_PHASES,
-    expand_goal_test_files,
     load_goal,
     snapshot_goal_test_files,
     validate_record,
@@ -73,13 +72,26 @@ class JobStatus:
 
 
 class GoalBackend(Protocol):
-    """The change pipeline the driver talks to (fake in G1, real in G3)."""
+    """The change pipeline the driver talks to (fake in G1, real in G3).
+
+    ``create_make``, ``create_apply`` and ``create_rollback`` must be
+    idempotent per ``(goal_id, round_no, step)``: a crash between the call and
+    ``save_state`` must not create a second Work Item. The front writes the
+    durable human decision to ``rounds/<n>/<step>-decision.json``; the driver
+    reads that file, so an approval survives a fresh ``--once`` process.
+    """
 
     def create_make(
         self, goal: Goal, proposal: Mapping[str, Any], round_no: int
     ) -> Approval: ...
 
-    def create_apply(self, goal: Goal, make: Approval, round_no: int) -> Approval: ...
+    def create_apply(
+        self,
+        goal: Goal,
+        make: Approval,
+        patch_sha256: str | None,
+        round_no: int,
+    ) -> Approval: ...
 
     def create_rollback(
         self, goal: Goal, apply: Approval, round_no: int
@@ -170,6 +182,38 @@ class GoalStore:
 
     def snapshot(self) -> dict[str, str]:
         return json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+
+    def decision_path(self, round_no: int, step: str) -> Path:
+        return self.round_dir(round_no) / f"{step}-decision.json"
+
+    def write_decision(
+        self,
+        round_no: int,
+        step: str,
+        verdict: str,
+        *,
+        reason: str = "",
+        nonce: str = "",
+    ) -> None:
+        path = self.decision_path(round_no, step)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "step": step,
+            "verdict": verdict,
+            "nonce": nonce,
+            "reason": reason,
+        }
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        temporary.replace(path)
+
+    def read_decision(self, round_no: int, step: str) -> dict[str, Any] | None:
+        path = self.decision_path(round_no, step)
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def load_state(self) -> dict[str, Any]:
         value = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -267,8 +311,10 @@ class GoalDriver:
         self._proposal: dict[str, Any] | None = None
         self._proposal_sha256: str | None = None
         self._make: Approval | None = None
+        self._make_patch: str | None = None
         self._apply: Approval | None = None
         self._rollback: Approval | None = None
+        self._rejected_rollback = False
 
     @classmethod
     def create(
@@ -315,12 +361,12 @@ class GoalDriver:
         return self
 
     def close(self) -> None:
-        if self._goal_lock is not None:
-            _unflock(self._goal_lock)
-            self._goal_lock = None
         if self._active_lock is not None:
             _unflock(self._active_lock)
             self._active_lock = None
+        if self._goal_lock is not None:
+            _unflock(self._goal_lock)
+            self._goal_lock = None
 
     def __enter__(self) -> "GoalDriver":
         return self.open()
@@ -335,6 +381,8 @@ class GoalDriver:
         return None if pending is None else pending["nonce"]
 
     def approve(self, step: str, nonce: str) -> None:
+        if self.store.stop_path.exists():
+            raise GoalError("the goal is stopped; approval is refused")
         state = self.store.load_state()
         expected = f"waiting_{step}_approval"
         if state["phase"] != expected:
@@ -342,6 +390,7 @@ class GoalDriver:
         pending = state.get("pending_approval")
         if pending is None or pending["step"] != step or pending["nonce"] != nonce:
             raise GoalError("the nonce does not match the pending approval")
+        self.store.write_decision(state["round"], step, "approved", nonce=nonce)
         self._decision = (step, "approved", "")
 
     def reject(self, step: str, reason: str) -> None:
@@ -349,28 +398,34 @@ class GoalDriver:
         expected = f"waiting_{step}_approval"
         if state["phase"] != expected:
             raise GoalError(f"goal is {state['phase']}, not {expected}")
+        self.store.write_decision(state["round"], step, "rejected", reason=reason)
         self._decision = (step, "rejected", reason)
 
     def stop(self) -> None:
-        self.store.stop_path.write_text("stop\n", encoding="utf-8")
+        temporary = self.store.stop_path.with_suffix(".tmp")
+        temporary.write_text("stop\n", encoding="utf-8")
+        temporary.replace(self.store.stop_path)
         if self._active_work_item is not None:
             self.backend.stop(self._active_work_item)
-        state = self.store.load_state()
-        if state["phase"] not in TERMINAL_PHASES:
-            state["pending_approval"] = None
-            state["phase"] = "stopped"
-            state["last_decision"] = "stop"
-            self.store.append_decision(
-                {"round": state["round"], "decision": "stop", "reason": "STOP sentinel"}
-            )
-            self.store.save_state(state)
 
     # -- the state machine --------------------------------------------
 
+    def _stop_from_sentinel(self, state: dict[str, Any]) -> str:
+        state["pending_approval"] = None
+        state["phase"] = "stopped"
+        state["last_decision"] = "stop"
+        self._write_record(state, decision="stop")
+        self.store.append_decision(
+            {"round": state["round"], "decision": "stop", "reason": "STOP sentinel"}
+        )
+        self.store.save_state(state)
+        return state["phase"]
+
     def step(self) -> str:
         if self.store.stop_path.exists():
-            if self.store.load_state()["phase"] not in TERMINAL_PHASES:
-                self.stop()
+            state = self.store.load_state()
+            if state["phase"] not in TERMINAL_PHASES:
+                self._stop_from_sentinel(state)
             return self.store.load_state()["phase"]
 
         state = self.store.load_state()
@@ -383,6 +438,11 @@ class GoalDriver:
             raise GoalError(f"no handler for phase {phase}")
         result = handler(state)
         self._save(state, started, phase)
+        if self.store.stop_path.exists():
+            current = self.store.load_state()
+            if current["phase"] not in TERMINAL_PHASES:
+                self._stop_from_sentinel(current)
+            return self.store.load_state()["phase"]
         return result
 
     def run(self, *, once: bool = False, interval: float = DEFAULT_INTERVAL) -> int:
@@ -396,7 +456,9 @@ class GoalDriver:
                     phase.startswith(WAITING_PREFIX) or phase.startswith(RUNNING_PREFIX)
                 ):
                     return 0
-                if not once:
+                if once:
+                    continue
+                if phase.startswith(WAITING_PREFIX) or phase.startswith(RUNNING_PREFIX):
                     time.sleep(max(0.05, interval))
         finally:
             self.close()
@@ -413,9 +475,10 @@ class GoalDriver:
         except IntegrityBreach as exc:
             return self._kill(state, "goal_test_integrity", str(exc))
         except ScoreError as exc:
-            return self._fail_round(state, str(exc))
+            return self._baseline_retry(state, str(exc))
         if result is None:
-            return self._round_continues(state, "goal-test infrastructure")
+            return self._baseline_retry(state, "goal-test infrastructure")
+        state["counters"]["goal_test_failures"] = 0
         self._write_round_goal_test(state["round"], result)
         state["goal_test"] = result
         if result["exit"] == 0:
@@ -423,11 +486,27 @@ class GoalDriver:
             state["last_decision"] = "complete"
             self._write_record(state, decision="complete")
             return state["phase"]
-        state["best_score"] = result["metric"]["value"]
-        state["best_round"] = state["round"]
+        metric = result["metric"]
+        if metric is not None:
+            state["best_score"] = metric["value"]
+            state["best_round"] = state["round"]
         state["files_at_best"] = True
         state["round"] = 1
         state["phase"] = "proposing"
+        return state["phase"]
+
+    def _baseline_retry(self, state: dict[str, Any], reason: str) -> str:
+        state["counters"]["goal_test_failures"] += 1
+        self.store.append_decision(
+            {
+                "round": state["round"],
+                "decision": "continue",
+                "reason": f"baseline: {reason}",
+            }
+        )
+        if state["counters"]["goal_test_failures"] >= self.goal.kill.goal_test_failures:
+            return self._kill(state, "goal_test_failures", reason)
+        state["phase"] = "baseline"
         return state["phase"]
 
     def _step_proposing(self, state: dict[str, Any]) -> str:
@@ -481,14 +560,18 @@ class GoalDriver:
         return state["phase"]
 
     def _step_waiting_make_approval(self, state: dict[str, Any]) -> str:
-        decision = self._consume_decision("make")
-        if decision == "approved":
-            state["pending_approval"] = None
-            state["phase"] = "approved_make"
-        elif decision == "rejected":
-            return self._fail_round(
-                state, "make rejected by the human", pending_clear=True
-            )
+        decision = self._consume_decision("make", state["round"])
+        if decision is not None:
+            verdict, reason = decision
+            if verdict == "approved":
+                state["pending_approval"] = None
+                state["phase"] = "approved_make"
+            elif verdict == "rejected":
+                return self._fail_round(
+                    state,
+                    f"make rejected: {reason}",
+                    pending_clear=True,
+                )
         return state["phase"]
 
     def _step_approved_make(self, state: dict[str, Any]) -> str:
@@ -511,6 +594,7 @@ class GoalDriver:
                 state, f"make failed: {status.error or status.outcome}"
             )
         self._write_result(state["round"], "make", status)
+        self._make_patch = status.patch_sha256
         state["phase"] = "make_done"
         return state["phase"]
 
@@ -519,7 +603,9 @@ class GoalDriver:
             return state["phase"]
         if self._make is None:
             return self._fail_round(state, "make result missing")
-        approval = self.backend.create_apply(self.goal, self._make, state["round"])
+        approval = self.backend.create_apply(
+            self.goal, self._make, self._make_patch, state["round"]
+        )
         self._apply = approval
         self._count_job(state)
         state["pending_approval"] = {
@@ -534,14 +620,18 @@ class GoalDriver:
         return state["phase"]
 
     def _step_waiting_apply_approval(self, state: dict[str, Any]) -> str:
-        decision = self._consume_decision("apply")
-        if decision == "approved":
-            state["pending_approval"] = None
-            state["phase"] = "approved_apply"
-        elif decision == "rejected":
-            return self._fail_round(
-                state, "apply rejected by the human", pending_clear=True
-            )
+        decision = self._consume_decision("apply", state["round"])
+        if decision is not None:
+            verdict, reason = decision
+            if verdict == "approved":
+                state["pending_approval"] = None
+                state["phase"] = "approved_apply"
+            elif verdict == "rejected":
+                return self._fail_round(
+                    state,
+                    f"apply rejected: {reason}",
+                    pending_clear=True,
+                )
         return state["phase"]
 
     def _step_approved_apply(self, state: dict[str, Any]) -> str:
@@ -564,6 +654,10 @@ class GoalDriver:
                 state, f"apply failed: {status.error or status.outcome}"
             )
         self._write_result(state["round"], "apply", status)
+        state["phase"] = "apply_done"
+        return state["phase"]
+
+    def _step_apply_done(self, state: dict[str, Any]) -> str:
         state["phase"] = "evaluating"
         return state["phase"]
 
@@ -576,6 +670,7 @@ class GoalDriver:
             return self._fail_round(state, str(exc))
         if result is None:
             return self._round_continues(state, "goal-test infrastructure")
+        state["counters"]["goal_test_failures"] = 0
         self._write_round_goal_test(state["round"], result)
         state["goal_test"] = result
         if result["exit"] == 0:
@@ -584,8 +679,25 @@ class GoalDriver:
             self._write_record(state, decision="complete")
             return state["phase"]
 
-        score = result["metric"]["value"]
+        # The evaluator is advisory and is skipped on exit 0.
+        if self._budget_stop(state):
+            return state["phase"]
+        try:
+            evaluation = self.evaluator.evaluate(self.goal, state, result)
+        except Exception:
+            evaluation = None
+        if evaluation is not None:
+            self._add_usage(state, evaluation.usage)
+
+        metric = result["metric"]
+        if metric is None:
+            state["counters"]["no_progress_rounds"] += 1
+            state["phase"] = "recorded"
+            return state["phase"]
+
+        score = metric["value"]
         if state["best_score"] is not None and self._worse(score, state["best_score"]):
+            state["files_at_best"] = False
             state["counters"]["no_progress_rounds"] += 1
             state["counters"]["repeated_failures"] += 1
             if self._budget_stop(state):
@@ -614,26 +726,29 @@ class GoalDriver:
         return state["phase"]
 
     def _step_waiting_rollback_approval(self, state: dict[str, Any]) -> str:
-        decision = self._consume_decision("rollback")
-        if decision in ("approved", "rejected"):
+        decision = self._consume_decision("rollback", state["round"])
+        if decision is not None:
             state["pending_approval"] = None
-        if decision == "approved":
-            state["phase"] = "approved_rollback"
-        elif decision == "rejected":
-            # The regressed files become the measured baseline.
-            score = state.get("goal_test", {}).get("metric", {}).get("value")
-            if score is not None:
-                state["best_score"] = score
-                state["best_round"] = state["round"]
-            state["files_at_best"] = True
-            self.store.append_decision(
-                {
-                    "round": state["round"],
-                    "decision": "continue",
-                    "reason": "rollback rejected",
-                }
-            )
-            state["phase"] = "recorded"
+            verdict, reason = decision
+            if verdict == "approved":
+                state["phase"] = "approved_rollback"
+            elif verdict == "rejected":
+                # The regressed files become the measured baseline.
+                metric = state.get("goal_test", {}).get("metric")
+                if metric is not None:
+                    state["best_score"] = metric["value"]
+                    state["best_round"] = state["round"]
+                state["files_at_best"] = True
+                state["last_decision"] = "rejected"
+                self._rejected_rollback = True
+                self.store.append_decision(
+                    {
+                        "round": state["round"],
+                        "decision": "rejected",
+                        "reason": reason or "rollback rejected",
+                    }
+                )
+                state["phase"] = "recorded"
         return state["phase"]
 
     def _step_approved_rollback(self, state: dict[str, Any]) -> str:
@@ -664,9 +779,16 @@ class GoalDriver:
             return self._fail_round(state, str(exc))
         if check is None:
             return self._round_continues(state, "rollback verification infrastructure")
-        if (
-            state["best_score"] is not None
-            and check["metric"]["value"] == state["best_score"]
+        state["counters"]["goal_test_failures"] = 0
+        metric = check["metric"]
+        if metric is None:
+            state["files_at_best"] = False
+            return self._retry_rollback(state, "rollback verification has no score")
+        if state["best_score"] is not None and math.isclose(
+            metric["value"],
+            state["best_score"],
+            rel_tol=1e-9,
+            abs_tol=1e-9,
         ):
             state["files_at_best"] = True
             state["phase"] = "rollback_done"
@@ -682,10 +804,14 @@ class GoalDriver:
         return state["phase"]
 
     def _step_recorded(self, state: dict[str, Any]) -> str:
-        self._write_record(state, decision="continue")
-        self.store.append_decision(
-            {"round": state["round"], "decision": "continue", "reason": "recorded"}
-        )
+        if self._rejected_rollback:
+            self._write_record(state, decision="rejected")
+            self._rejected_rollback = False
+        else:
+            self._write_record(state, decision="continue")
+            self.store.append_decision(
+                {"round": state["round"], "decision": "continue", "reason": "recorded"}
+            )
         if self._kill_check(state):
             return state["phase"]
         if self._budget_stop(state):
@@ -701,9 +827,12 @@ class GoalDriver:
     def _validate_proposal(self, request: Mapping[str, Any]) -> ChangeRequest:
         if not isinstance(request, Mapping):
             raise GoalError("proposal must be an object")
-        if request.get("kind") not in (None, "bounded_change"):
+        if request.get("kind") != "bounded_change":
             raise GoalError("the pilot accepts only bounded_change")
-        payload = request.get("request", request)
+        unknown = sorted(set(request) - {"kind", "request"})
+        if unknown:
+            raise GoalError("proposal has unknown field(s): " + ", ".join(unknown))
+        payload = request.get("request")
         if not isinstance(payload, Mapping):
             raise GoalError("proposal request must be an object")
         try:
@@ -739,13 +868,12 @@ class GoalDriver:
             return None
 
         try:
-            files = expand_goal_test_files(self.project, self.goal.goal_test_files)
+            hashes = snapshot_goal_test_files(self.project, self.goal.goal_test_files)
         except GoalError as exc:
             raise IntegrityBreach(str(exc)) from exc
         snapshot = self.store.snapshot()
-        if set(files) != set(snapshot):
+        if set(hashes) != set(snapshot):
             raise IntegrityBreach("goal-test file set changed")
-        hashes = snapshot_goal_test_files(self.project, self.goal.goal_test_files)
         if hashes != snapshot:
             raise IntegrityBreach("goal-test file hash changed")
 
@@ -779,16 +907,11 @@ class GoalDriver:
         )
         return result
 
-    def _score(self) -> dict[str, Any]:
+    def _score(self) -> dict[str, Any] | None:
         score_argv = self.goal.goal_test.score_argv
         metric = self.goal.goal_test.metric
         if score_argv is None or metric is None:
-            return {
-                "name": metric.name if metric else "exit",
-                "value": 0.0,
-                "direction": metric.direction if metric else "min",
-                "target": metric.target if metric else 0.0,
-            }
+            return None
         completed = subprocess.run(
             list(score_argv),
             cwd=self.project,
@@ -797,6 +920,8 @@ class GoalDriver:
             text=True,
             timeout=self.goal.goal_test.timeout_seconds,
         )
+        if completed.returncode != 0:
+            raise GoalError(f"score command exited {completed.returncode}")
         lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
         if not lines:
             raise GoalError("score command printed nothing")
@@ -814,18 +939,16 @@ class GoalDriver:
         }
 
     def _worse(self, value: float, best: float) -> bool:
-        return (
-            value > best
-            if self.goal.goal_test.metric.direction == "min"
-            else value < best
-        )
+        metric = self.goal.goal_test.metric
+        if metric is None:
+            return False
+        return value > best if metric.direction == "min" else value < best
 
     def _better(self, value: float, best: float) -> bool:
-        return (
-            value < best
-            if self.goal.goal_test.metric.direction == "min"
-            else value > best
-        )
+        metric = self.goal.goal_test.metric
+        if metric is None:
+            return False
+        return value < best if metric.direction == "min" else value > best
 
     def _record_score(self, state: dict[str, Any], value: float) -> None:
         best = state["best_score"]
@@ -847,6 +970,7 @@ class GoalDriver:
         )
         if state["counters"]["goal_test_failures"] >= self.goal.kill.goal_test_failures:
             return self._kill(state, "goal_test_failures", reason)
+        self._write_record(state, decision="continue")
         state["round"] += 1
         if state["round"] > self.goal.budget.max_rounds:
             return self._stop_for_budget(state, "round cap")
@@ -863,11 +987,12 @@ class GoalDriver:
         self.store.append_decision(
             {"round": state["round"], "decision": "continue", "reason": reason}
         )
-        if state["counters"]["repeated_failures"] >= self.goal.kill.repeated_failures:
-            return self._kill(state, "repeated_failures", reason)
-        state["round"] += 1
+        if self._kill_check(state):
+            return state["phase"]
+        self._write_record(state, decision="continue")
         if state["round"] > self.goal.budget.max_rounds:
             return self._stop_for_budget(state, "round cap")
+        state["round"] += 1
         state["phase"] = "proposing"
         return state["phase"]
 
@@ -879,6 +1004,8 @@ class GoalDriver:
         )
         if state["counters"]["repeated_failures"] >= self.goal.kill.repeated_failures:
             return self._kill(state, "repeated_failures", reason)
+        if self._budget_stop(state):
+            return state["phase"]
         if self._apply is None:
             state["phase"] = "proposing"
             return state["phase"]
@@ -902,12 +1029,15 @@ class GoalDriver:
         state["phase"] = "waiting_rollback_approval"
         return state["phase"]
 
-    def _consume_decision(self, step: str) -> str | None:
-        if self._decision is None or self._decision[0] != step:
+    def _consume_decision(self, step: str, round_no: int) -> tuple[str, str] | None:
+        if self._decision is not None and self._decision[0] == step:
+            _, verdict, reason = self._decision
+            self._decision = None
+            return verdict, reason
+        value = self.store.read_decision(round_no, step)
+        if value is None:
             return None
-        _, verdict, _reason = self._decision
-        self._decision = None
-        return verdict
+        return str(value.get("verdict")), str(value.get("reason", ""))
 
     def _count_job(self, state: dict[str, Any]) -> None:
         state["budget_used"]["jobs"] += 1
@@ -956,7 +1086,7 @@ class GoalDriver:
             "evidence": "decisions.jsonl",
         }
         self.store.append_kill(entry)
-        self._write_record(state, decision="kill")
+        self._write_record(state, decision="kill", kill=entry)
         self.store.append_decision(
             {"round": state["round"], "decision": "kill", "reason": condition}
         )
@@ -1031,50 +1161,94 @@ class GoalDriver:
             json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
-    def _write_record(self, state: dict[str, Any], *, decision: str) -> None:
-        round_dir = self.store.round_dir(state["round"])
+    def _write_record(
+        self,
+        state: dict[str, Any],
+        *,
+        decision: str,
+        kill: Mapping[str, Any] | None = None,
+    ) -> None:
+        round_no = state["round"]
+        round_dir = self.store.round_dir(round_no)
         round_dir.mkdir(parents=True, exist_ok=True)
         record = {
             "schema": SCHEMA,
-            "round": state["round"],
+            "round": round_no,
             "proposal_sha256": self._proposal_sha256,
-            "make": None,
-            "apply": None,
-            "rollback": None,
+            "make": self._record_step(round_no, "make"),
+            "apply": self._record_step(round_no, "apply"),
+            "rollback": self._record_step(round_no, "rollback"),
             "goal_test": state.get("goal_test"),
             "budget_used": dict(state["budget_used"]),
             "counters": dict(state["counters"]),
             "decision": decision,
-            "kill": None,
+            "kill": dict(kill) if kill is not None else None,
         }
         validate_record(record)
         (round_dir / "record.json").write_text(
             json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
+    def _record_step(self, round_no: int, step: str) -> dict[str, Any] | None:
+        approval = self._read_approval(round_no, step)
+        result_path = self.store.round_dir(round_no) / f"{step}-result.json"
+        result = (
+            json.loads(result_path.read_text(encoding="utf-8"))
+            if result_path.is_file()
+            else None
+        )
+        if approval is None and result is None:
+            return None
+        return {
+            "work_item": approval.work_item if approval is not None else None,
+            "approval": (
+                {
+                    "nonce": approval.nonce,
+                    "content_hash": approval.content_hash,
+                }
+                if approval is not None
+                else None
+            ),
+            "result": result,
+        }
+
+    def _load_round_artifacts(self, state: dict[str, Any]) -> None:
+        round_no = state["round"]
+        proposal_path = self.store.round_dir(round_no) / "proposal.json"
+        if proposal_path.is_file():
+            proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+            self._proposal = proposal
+            self._proposal_sha256 = hashlib.sha256(
+                json.dumps(proposal, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+        for step in ("make", "apply", "rollback"):
+            approval = self._read_approval(round_no, step)
+            if approval is not None:
+                setattr(self, f"_{step}", approval)
+        result_path = self.store.round_dir(round_no) / "make-result.json"
+        if result_path.is_file():
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self._make_patch = result.get("patch_sha256")
+
     def _recover(self) -> None:
         state = self.store.load_state()
         if state["phase"] in TERMINAL_PHASES:
             return
+        if self.store.stop_path.exists():
+            return
+        self._load_round_artifacts(state)
         if state["phase"].startswith(RUNNING_PREFIX):
             step = state["phase"][len(RUNNING_PREFIX) :].split("_")[0]
-            approval = self._read_approval(state["round"], step)
+            approval = getattr(self, f"_{step}", None)
             if approval is None:
-                state["phase"] = "proposing"
-                state["pending_approval"] = None
-                self.store.save_state(state)
-                return
-            setattr(self, f"_{step}", approval)
+                raise GoalError(
+                    f"state is {state['phase']} but "
+                    f"{self.store.round_dir(state['round']) / f'{step}-approval.json'} "
+                    "is missing"
+                )
             status = self.backend.status(approval.work_item)
             if status.state in {"queued", "running"}:
                 self._active_work_item = approval.work_item
-                return
-            if status.state == "completed":
-                self._active_work_item = None
-                return
-            state["phase"] = "proposing"
-            state["pending_approval"] = None
-            self.store.save_state(state)
 
     def _read_approval(self, round_no: int, step: str) -> Approval | None:
         path = self.store.round_dir(round_no) / f"{step}-approval.json"

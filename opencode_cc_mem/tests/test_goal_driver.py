@@ -11,6 +11,7 @@ import pytest
 
 from router_runner.goal_driver import (
     Approval,
+    Evaluation,
     GoalDriver,
     JobStatus,
     Proposal,
@@ -133,6 +134,7 @@ class FakeProposer:
         self.usage = usage or Usage(tokens=1)
         self.calls = 0
         self.records = []
+        self.evaluate_calls = 0
 
     def propose(self, goal, state, records):
         self.calls += 1
@@ -142,7 +144,8 @@ class FakeProposer:
         return Proposal(self.request, self.usage)
 
     def evaluate(self, goal, state, result):
-        return None
+        self.evaluate_calls += 1
+        return Evaluation()
 
 
 class ScriptedProposer:
@@ -160,7 +163,7 @@ class ScriptedProposer:
         return Proposal(result, Usage(tokens=1))
 
     def evaluate(self, goal, state, result):
-        return None
+        return Evaluation()
 
 
 class Clock:
@@ -201,8 +204,10 @@ class FakeBackend:
     def create_make(self, goal, proposal, round_no):
         return self._new("make", proposal)
 
-    def create_apply(self, goal, make, round_no):
-        return self._new("apply", make)
+    def create_apply(self, goal, make, patch_sha256, round_no):
+        approval = self._new("apply", make)
+        self.items[approval.work_item]["patch_sha256"] = patch_sha256
+        return approval
 
     def create_rollback(self, goal, apply, round_no):
         return self._new("rollback", apply)
@@ -275,10 +280,13 @@ def _create(
     value=3,
     goal_test=None,
     clock=None,
+    goal_dict=None,
 ):
     project = _project(tmp_path, value=value, goal_test=goal_test)
     goal_file = project / "goal.json"
-    goal_file.write_text(json.dumps(_goal(**(goal_overrides or {}))), encoding="utf-8")
+    goal_file.write_text(
+        json.dumps(goal_dict or _goal(**(goal_overrides or {}))), encoding="utf-8"
+    )
     backend = backend or FakeBackend(
         project, apply_scores=apply_scores, auto_complete=auto_complete
     )
@@ -383,11 +391,13 @@ def test_driver_cannot_approve_its_own_round(tmp_path):
 
 
 def test_goal_test_pass_completes(tmp_path):
-    driver, _backend, _proposer, _project_dir = _create(tmp_path, apply_scores=[0])
+    driver, _backend, proposer, _project_dir = _create(tmp_path, apply_scores=[0])
     driver.open()
     try:
         phases = _drive(driver)
         assert phases[-1] == "completed"
+        assert "apply_done" in phases
+        assert proposer.evaluate_calls == 0
         assert driver.store.load_state()["phase"] == "completed"
     finally:
         driver.close()
@@ -960,5 +970,362 @@ def test_reject_make_runs_no_make_job(tmp_path):
         assert driver.step() == "proposing"
         make = [item for item in backend.items.values() if item["step"] == "make"]
         assert make[0]["state"] == "queued"
+    finally:
+        driver.close()
+
+
+# --------------------------------------------------------------------------
+# Review-driven G1 hardening
+
+
+class StepClock:
+    def __init__(self, step_seconds=1.0):
+        self.step_seconds = step_seconds
+        self.value = 0.0
+
+    def __call__(self):
+        self.value += self.step_seconds
+        return self.value
+
+
+def test_decision_file_survives_a_fresh_driver(tmp_path):
+    driver, backend, proposer, project = _create(tmp_path, apply_scores=[0])
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        driver.approve("make", driver.pending_nonce())
+    finally:
+        driver.close()
+
+    second = GoalDriver(project, "pilot", proposer=proposer, backend=backend)
+    second.open()
+    try:
+        assert second.step() == "approved_make"
+    finally:
+        second.close()
+
+
+def test_resume_at_proposed_loads_the_proposal(tmp_path):
+    driver, backend, proposer, project = _create(tmp_path)
+    driver.open()
+    try:
+        for _ in range(3):
+            driver.step()
+        assert driver.store.load_state()["phase"] == "proposed"
+    finally:
+        driver.close()
+
+    second = GoalDriver(project, "pilot", proposer=proposer, backend=backend)
+    second.open()
+    try:
+        assert second.step() == "waiting_make_approval"
+    finally:
+        second.close()
+
+
+def test_recover_records_a_failed_job(tmp_path):
+    driver, backend, proposer, project = _create(
+        tmp_path, apply_scores=[0], auto_complete=False
+    )
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        driver.approve("make", driver.pending_nonce())
+        for _ in range(4):
+            phase = driver.step()
+            if phase == "running_make":
+                break
+        assert phase == "running_make"
+    finally:
+        driver.close()
+
+    work_item = [key for key, item in backend.items.items() if item["step"] == "make"][
+        0
+    ]
+    backend.stop(work_item)
+    second = GoalDriver(project, "pilot", proposer=proposer, backend=backend)
+    second.open()
+    try:
+        assert second.step() == "proposing"
+        state = second.store.load_state()
+        assert state["counters"]["repeated_failures"] == 1
+        assert "make failed" in (second.store.root / "decisions.jsonl").read_text()
+    finally:
+        second.close()
+
+
+def test_backend_stop_is_called_for_a_running_job(tmp_path):
+    driver, backend, _proposer, _project_dir = _create(
+        tmp_path, apply_scores=[0], auto_complete=False
+    )
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        driver.approve("make", driver.pending_nonce())
+        for _ in range(4):
+            phase = driver.step()
+            if phase == "running_make":
+                break
+        driver.stop()
+        make = [item for item in backend.items.values() if item["step"] == "make"]
+        assert make[0]["state"] == "failed"
+        assert driver.step() == "stopped"
+    finally:
+        driver.close()
+
+
+def test_approve_under_stop_is_refused(tmp_path):
+    driver, _backend, _proposer, _project_dir = _create(tmp_path)
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        driver.store.stop_path.write_text("stop\n")
+        with pytest.raises(GoalError):
+            driver.approve("make", driver.pending_nonce())
+    finally:
+        driver.close()
+
+
+def test_exit_code_only_goal_does_not_crash(tmp_path):
+    goal = _goal()
+    del goal["goal_test"]["score_argv"]
+    del goal["goal_test"]["metric"]
+    driver, _backend, _proposer, _project_dir = _create(
+        tmp_path, apply_scores=[0], goal_dict=goal
+    )
+    driver.open()
+    try:
+        phases = _drive(driver)
+        assert phases[-1] == "completed"
+    finally:
+        driver.close()
+
+
+def test_passing_round_0_completes(tmp_path):
+    driver, backend, _proposer, _project_dir = _create(
+        tmp_path, goal_test="raise SystemExit(0)\n"
+    )
+    driver.open()
+    try:
+        phases = _drive(driver)
+        assert phases[-1] == "completed"
+        assert driver.store.load_state()["round"] == 0
+        assert not backend.items
+    finally:
+        driver.close()
+
+
+def test_removed_goal_test_file_kills_the_goal(tmp_path):
+    driver, _backend, _proposer, project = _create(tmp_path)
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        driver.approve("make", driver.pending_nonce())
+        for _ in range(6):
+            phase = driver.step()
+            if phase == "waiting_apply_approval":
+                break
+        driver.approve("apply", driver.pending_nonce())
+        for _ in range(6):
+            phase = driver.step()
+            if phase == "running_apply":
+                break
+        (project / "tests" / "goal_test.py").unlink()
+        for _ in range(4):
+            phase = driver.step()
+            if phase == "killed":
+                break
+        assert phase == "killed"
+    finally:
+        driver.close()
+
+
+def test_wall_time_counts_active_steps_only(tmp_path):
+    clock = StepClock()
+    driver, _backend, _proposer, _project_dir = _create(tmp_path, clock=clock)
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        before = driver.store.load_state()["budget_used"]["wall_minutes"]
+        driver.step()
+        assert driver.store.load_state()["budget_used"]["wall_minutes"] == before
+        driver.approve("make", driver.pending_nonce())
+        driver.step()
+        assert driver.store.load_state()["budget_used"]["wall_minutes"] == before
+        driver.step()
+        assert driver.store.load_state()["budget_used"]["wall_minutes"] > before
+    finally:
+        driver.close()
+
+
+def test_wall_cap_stops_the_loop(tmp_path):
+    clock = StepClock(120.0)
+    driver, _backend, _proposer, _project_dir = _create(
+        tmp_path,
+        clock=clock,
+        apply_scores=[0],
+        goal_overrides={"budget": {"max_wall_minutes": 1}},
+    )
+    driver.open()
+    try:
+        phases = _drive(driver)
+        assert phases[-1] == "stopped"
+    finally:
+        driver.close()
+
+
+def test_rejected_rollback_sets_best_to_current_score(tmp_path):
+    driver, _backend, _proposer, _project_dir = _create(
+        tmp_path,
+        apply_scores=[5],
+        goal_overrides={"kill": {"no_progress_rounds": 100, "repeated_failures": 100}},
+    )
+    driver.open()
+    try:
+        for _ in range(30):
+            phase = driver.step()
+            if phase == "waiting_make_approval":
+                driver.approve("make", driver.pending_nonce())
+            elif phase == "waiting_apply_approval":
+                driver.approve("apply", driver.pending_nonce())
+            elif phase == "waiting_rollback_approval":
+                driver.reject("rollback", "bad")
+            elif phase == "recorded":
+                break
+        state = driver.store.load_state()
+        recorded_round = state["round"]
+        assert state["best_score"] == 5
+        assert state["files_at_best"] is True
+        driver.step()
+        record = json.loads(
+            (
+                _project_dir
+                / ".magnolia"
+                / "goals"
+                / "pilot"
+                / "rounds"
+                / str(recorded_round)
+                / "record.json"
+            ).read_text()
+        )
+        assert record["decision"] == "rejected"
+    finally:
+        driver.close()
+
+
+def test_the_loop_reaches_round_1_with_only_the_goal_commands(tmp_path, monkeypatch):
+    import router_runner.goal_driver as goal_driver
+
+    calls = []
+
+    class Result:
+        def __init__(self, code, out):
+            self.returncode = code
+            self.stdout = out
+            self.stderr = ""
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if "tests/goal_test.py" in argv:
+            return Result(1, "1 failed")
+        return Result(0, "3")
+
+    monkeypatch.setattr(goal_driver.subprocess, "run", fake_run)
+    driver, _backend, _proposer, _project_dir = _create(tmp_path, apply_scores=[0])
+    driver.open()
+    try:
+        _drive(driver, max_steps=20)
+    finally:
+        driver.close()
+    allowed = {
+        (sys.executable, "tests/goal_test.py"),
+        (sys.executable, "tools/goal_score.py"),
+    }
+    assert len(calls) > 2
+    assert all(tuple(call) in allowed for call in calls)
+
+
+def test_evaluator_is_called_on_a_nonzero_goal_test(tmp_path):
+    driver, _backend, proposer, _project_dir = _create(
+        tmp_path,
+        apply_scores=[2],
+        goal_overrides={"kill": {"no_progress_rounds": 100}},
+    )
+    driver.open()
+    try:
+        _drive(driver, max_steps=20)
+        assert proposer.evaluate_calls >= 1
+    finally:
+        driver.close()
+
+
+def test_record_contains_make_apply_and_kill(tmp_path):
+    driver, _backend, _proposer, _project_dir = _create(
+        tmp_path,
+        apply_scores=[3, 3, 3],
+        goal_overrides={"kill": {"no_progress_rounds": 2}},
+    )
+    driver.open()
+    try:
+        _drive(driver, max_steps=30)
+    finally:
+        driver.close()
+    rounds = _project_dir / ".magnolia" / "goals" / "pilot" / "rounds"
+    records = [json.loads(path.read_text()) for path in rounds.glob("*/record.json")]
+    kill_records = [record for record in records if record["kill"] is not None]
+    assert kill_records
+    last = kill_records[-1]
+    assert last["make"] is not None
+    assert last["apply"] is not None
+    assert last["kill"]["rule"] == "no_progress_rounds"
+
+
+def test_baseline_retries_and_resets_goal_test_failures(tmp_path):
+    script = (
+        "import pathlib, time\n"
+        "p = pathlib.Path(__file__).resolve().parent.parent / 'count.txt'\n"
+        "n = int(p.read_text()) if p.exists() else 0\n"
+        "p.write_text(str(n + 1))\n"
+        "if n < 2:\n"
+        "    time.sleep(2)\n"
+        "raise SystemExit(1)\n"
+    )
+    driver, _backend, _proposer, _project_dir = _create(
+        tmp_path,
+        goal_test=script,
+        goal_overrides={"goal_test": {"timeout_seconds": 1}},
+    )
+    driver.open()
+    try:
+        driver.step()
+        assert driver.step() == "baseline"
+        state = driver.store.load_state()
+        assert state["counters"]["goal_test_failures"] == 1
+        assert driver.step() == "proposing"
+        assert driver.store.load_state()["counters"]["goal_test_failures"] == 0
+    finally:
+        driver.close()
+
+
+def test_make_patch_is_passed_to_apply(tmp_path):
+    driver, backend, _proposer, _project_dir = _create(tmp_path)
+    driver.open()
+    try:
+        for _ in range(4):
+            driver.step()
+        driver.approve("make", driver.pending_nonce())
+        for _ in range(6):
+            phase = driver.step()
+            if phase == "waiting_apply_approval":
+                break
+        make = [item for item in backend.items.values() if item["step"] == "make"][0]
+        apply = [item for item in backend.items.values() if item["step"] == "apply"][0]
+        assert apply["patch_sha256"] == make["patch_sha256"]
     finally:
         driver.close()

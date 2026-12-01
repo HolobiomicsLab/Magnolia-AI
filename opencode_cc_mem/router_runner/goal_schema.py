@@ -498,7 +498,7 @@ def validate_record(value: Any) -> dict[str, Any]:
     for key in _COUNTER_KEYS:
         _non_negative_int(counters.get(key), f"record.counters.{key}")
     decision = value.get("decision")
-    if decision not in {"continue", "complete", "stop", "kill"}:
+    if decision not in {"continue", "complete", "stop", "kill", "rejected"}:
         raise GoalError(f"unknown record decision: {decision!r}")
     if value.get("kill") is not None:
         validate_kill_entry(value.get("kill"))
