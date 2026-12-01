@@ -288,9 +288,11 @@ documented in [`docs/memory.md`](docs/memory.md).
 
 Start with the **[onboarding guide](docs/getting-started.md)** for platform checks,
 OpenCode installation, credentials and a first-session/restart exercise. The supplied
-shell path expects Python 3.11+, Git, Bash, GNU coreutils, curl, `setsid` and OpenCode.
-Linux is the reference environment; macOS needs additional shell utilities and may
-need a manually supervised tools server. Scientific programs are installed separately.
+shell path expects Python 3.11+, Git, Bash, curl and OpenCode (v2 by default; set
+`MAGNOLIA_OPENCODE_V2=0` for v1). Linux is the reference environment. On macOS,
+`compchem-tools-daemon.sh` and `magnolia` fall back to Python when `setsid` or GNU
+`timeout` are absent; `magnolia-run` still expects GNU `date` (`coreutils`) on `PATH`.
+Scientific programs are installed separately.
 
 The main model is configured in OpenCode. Background memory uses Magnolia's separate
 Python client and credentials; an OpenCode subscription/login does not configure it.
@@ -328,6 +330,11 @@ it can neither act nor remember.
 
 ## First session
 
+Always start sessions through the `magnolia` launcher rather than running `opencode`
+directly: the launcher renders the per-project `projects/<name>/opencode.json`, writes
+the active-project markers used by plugins, and starts the per-project `compchem-tools`
+HTTP daemon.
+
 ```bash
 # Configure the models and open the first session
 ./opencode_cc_mem/softwares/bin/magnolia setup my_project
@@ -335,6 +342,11 @@ it can neither act nor remember.
 # On later sessions, reopen the project without setup
 ./opencode_cc_mem/softwares/bin/magnolia my_project
 ```
+
+The launcher uses OpenCode v2 by default: it checks `MAGNOLIA_OPENCODE_V2_BIN`, then
+`~/.local/share/magnolia-v2/bin/opencode`, and otherwise uses `opencode` from `PATH`
+when `opencode --version` reports `2.x`. Pass `MAGNOLIA_OPENCODE_V2=0` to launch with
+OpenCode v1.
 
 `magnolia setup` configures two model roles in sequence: the **main** model, which is the agent you
 converse with, and the **memory** model, a cheaper background model that handles distillation,
