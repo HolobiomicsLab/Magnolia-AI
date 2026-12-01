@@ -581,6 +581,22 @@ print("rendered opencode.json: memory enabled =", m.get("enabled"),
     fi
 }
 
+# Portable timeout wrapper (macOS ships no GNU `timeout`).
+_run_with_timeout() {
+    local secs="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "$secs" "$@"
+    else
+        "$PYTHON_CMD" -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.call(sys.argv[2:], timeout=int(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$secs" "$@"
+    fi
+}
+
 # Interactive two-step setup (step 2 can also be done later via the agent
 # + `magnolia memory set` — see rules/memory-setup.md).
 setup_run() {
@@ -614,7 +630,7 @@ except Exception:
     ans="$(_read_from_tty "  main model: " || true)"
     if [ -n "$ans" ]; then
         echo "  verifying with one real round-trip (may take ~1 min)…"
-        if timeout 180 opencode run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
+        if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
             setup_set "main_model=$ans"
             echo "  OK — main model verified."
         else
@@ -754,7 +770,25 @@ if [ -z "${MAGNOLIA_OPENCODE_V2:-}" ]; then
 fi
 OPENCODE_BIN="opencode"
 if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
-    V2_BIN="${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
+    if [ -n "${MAGNOLIA_OPENCODE_V2_BIN:-}" ]; then
+        V2_BIN="$MAGNOLIA_OPENCODE_V2_BIN"
+    elif [ -x "$HOME/.local/share/magnolia-v2/bin/opencode" ]; then
+        V2_BIN="$HOME/.local/share/magnolia-v2/bin/opencode"
+    elif command -v opencode >/dev/null 2>&1; then
+        _path_oc="$(command -v opencode)"
+        _path_ver="$("$_path_oc" --version 2>/dev/null | head -1 || true)"
+        case "$_path_ver" in
+            *2.*|2.*) V2_BIN="$_path_oc" ;;
+            *)
+                echo "error: MAGNOLIA_OPENCODE_V2=1 requires OpenCode v2, but '$_path_oc' is '${_path_ver:-unknown}'." >&2
+                echo "  install OpenCode v2, set MAGNOLIA_OPENCODE_V2_BIN, or pass MAGNOLIA_OPENCODE_V2=0 for v1." >&2
+                exit 1
+                ;;
+        esac
+    else
+        echo "error: opencode v2 binary not found (install opencode or set MAGNOLIA_OPENCODE_V2_BIN)" >&2
+        exit 1
+    fi
     if [ ! -x "$V2_BIN" ]; then
         echo "error: v2 binary not found at $V2_BIN (set MAGNOLIA_OPENCODE_V2_BIN)" >&2
         exit 1
@@ -831,6 +865,7 @@ export MAGNOLIA_PROJECT_DIR="$REPO_ROOT/opencode_cc_mem/projects/$PROJECT"
 # is active. opencode does not pass shell env vars to plugin code; this file
 # is the only reliable channel. The workspace marker is kept for legacy; the
 # project-store marker is the authoritative one in project-root mode.
+mkdir -p "$OPENCODE_DIR/.magnolia" "$PROJECT_WORKSPACE/.magnolia"
 echo "$PROJECT" > "$OPENCODE_DIR/.magnolia/.active-project"
 echo "$PROJECT" > "$PROJECT_WORKSPACE/.magnolia/.active-project"
 # Absolute workspace path for compchem-memory's stale-server override. The
