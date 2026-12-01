@@ -16,7 +16,9 @@ import glob
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -127,6 +129,10 @@ _RECORD_KEYS = frozenset(
     }
 )
 _KILL_LEDGER_KEYS = frozenset({"rule", "round", "condition", "evidence"})
+_BUDGET_USED_KEYS = frozenset({"tokens", "cost_usd", "wall_minutes", "jobs"})
+_GOAL_TEST_RESULT_KEYS = frozenset(
+    {"exit", "metric", "hash", "files_sha256", "attempts", "stdout", "stderr"}
+)
 
 
 class GoalError(ValueError):
@@ -250,8 +256,7 @@ class Goal:
         if not isinstance(value, Mapping):
             raise GoalError("goal file must be a JSON object")
         _unknown(value, _TOP_KEYS, "goal")
-        if isinstance(value.get("schema"), bool) or value.get("schema") != SCHEMA:
-            raise GoalError(f"schema must be {SCHEMA}")
+        _schema_ok(value.get("schema"), "goal")
         goal_text = _text(value.get("goal"), "goal")
 
         allowed = _mapping(value.get("allowed"), "allowed")
@@ -327,6 +332,13 @@ class Goal:
             raise GoalError(
                 "a path cannot be both a target and read_only: " + ", ".join(both)
             )
+        forbidden_targets = sorted(
+            target for target in self.targets if _matches(target, self.forbid)
+        )
+        if forbidden_targets:
+            raise GoalError(
+                "a target is in allowed.forbid: " + ", ".join(forbidden_targets)
+            )
         not_forbidden = [
             relative for relative in files if not _matches(relative, self.forbid)
         ]
@@ -341,12 +353,6 @@ class Goal:
             raise GoalError(
                 "score_argv script is not in goal_test_files: "
                 + ", ".join(sorted(missing_snapshot))
-            )
-        missing_forbid = [rel for rel in scripts if not _matches(rel, self.forbid)]
-        if missing_forbid:
-            raise GoalError(
-                "score_argv script is not in allowed.forbid: "
-                + ", ".join(sorted(missing_forbid))
             )
 
 
@@ -367,29 +373,36 @@ def expand_goal_test_files(
 ) -> dict[str, Path]:
     """Expand the goal-test globs to ``relative -> absolute`` files.
 
-    Every pattern must match at least one regular file. A file that goes
-    through a symlink is refused, as in ``change_request``.
+    Every pattern must match at least one regular file. A path that goes
+    through a symlink is refused, as in ``change_request``. A ``__pycache__``
+    component or a ``.pyc``/``.pyo`` file is refused: the goal-test subprocess
+    sets ``PYTHONDONTWRITEBYTECODE=1``, so stale bytecode is never part of the
+    snapshot.
     """
 
     project = Path(project).resolve()
     found: dict[str, Path] = {}
-    for pattern in patterns:
-        # ``Path.glob("tests/**")`` yields directories only. ``glob`` with
+    for raw_pattern in patterns:
+        pattern = _check_pattern(raw_pattern, "goal_test_files")
+        # ``root_dir`` keeps glob metacharacters in the project path literal.
+        # ``Path.glob("tests/**")`` yields directories only; ``glob`` with
         # ``recursive=True`` yields the files too, which is what the snapshot
         # needs.
-        matches = [
-            Path(path)
-            for path in glob.glob(str(project / pattern), recursive=True)
-            if Path(path).is_file()
-        ]
-        if not matches:
-            raise GoalError(f"goal_test_files pattern matches no file: {pattern}")
-        for path in matches:
-            relative = path.relative_to(project).as_posix()
+        matches: list[tuple[str, Path]] = []
+        for relative_text in glob.glob(pattern, root_dir=project, recursive=True):
+            relative = Path(relative_text).as_posix()
             if has_symlink_component(project, relative):
                 raise GoalError(
                     f"goal-test file may not go through a symlink: {relative}"
                 )
+            if _is_bytecode(relative):
+                raise GoalError(f"goal_test_files may not include bytecode: {relative}")
+            path = project / relative
+            if path.is_file():
+                matches.append((relative, path))
+        if not matches:
+            raise GoalError(f"goal_test_files pattern matches no file: {pattern}")
+        for relative, path in matches:
             found[relative] = path
     return dict(sorted(found.items()))
 
@@ -412,13 +425,13 @@ def validate_state(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise GoalError("state must be a JSON object")
     _unknown(value, _STATE_KEYS, "state")
-    if isinstance(value.get("schema"), bool) or value.get("schema") != SCHEMA:
-        raise GoalError(f"state schema must be {SCHEMA}")
+    _required(value, _STATE_KEYS, "state")
+    _schema_ok(value.get("schema"), "state")
     phase = value.get("phase")
     if phase not in PHASES:
         raise GoalError(f"unknown phase: {phase!r}")
-    _non_negative_int(value.get("round"), "state.round")
-    _mapping(value.get("budget_used"), "state.budget_used")
+    round_number = _non_negative_int(value.get("round"), "state.round")
+    _budget_used(value.get("budget_used"), "state.budget_used")
     counters = _mapping(value.get("counters"), "state.counters")
     _unknown(counters, _COUNTER_KEYS, "state.counters")
     for key in _COUNTER_KEYS:
@@ -431,11 +444,31 @@ def validate_state(value: Any) -> dict[str, Any]:
         _non_negative_int(best_round, "state.best_round")
     if not isinstance(value.get("files_at_best"), bool):
         raise GoalError("state.files_at_best must be a boolean")
-    _text(value.get("last_decision"), "state.last_decision")
-    _mapping(value.get("goal_test"), "state.goal_test")
+    last_decision = value.get("last_decision")
+    if last_decision is not None:
+        _text(last_decision, "state.last_decision")
+    goal_test = value.get("goal_test")
+    if goal_test is not None:
+        _goal_test_result(goal_test, "state.goal_test")
     pending = value.get("pending_approval")
-    if pending is not None:
-        _pending_approval(pending)
+    expected = {
+        "waiting_make_approval": "make",
+        "waiting_apply_approval": "apply",
+        "waiting_rollback_approval": "rollback",
+    }.get(phase)
+    if expected is None:
+        if pending is not None:
+            raise GoalError(f"state.pending_approval must be null in phase {phase}")
+    else:
+        if pending is None:
+            raise GoalError(f"state.pending_approval is required in phase {phase}")
+        block = _pending_approval(pending)
+        if block.get("step") != expected:
+            raise GoalError(
+                f"state.pending_approval.step must be {expected} in phase {phase}"
+            )
+        if block.get("round") != round_number:
+            raise GoalError("state.pending_approval.round must equal state.round")
     return dict(value)
 
 
@@ -445,23 +478,30 @@ def validate_record(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise GoalError("record must be a JSON object")
     _unknown(value, _RECORD_KEYS, "record")
-    if isinstance(value.get("schema"), bool) or value.get("schema") != SCHEMA:
-        raise GoalError(f"record schema must be {SCHEMA}")
+    _required(value, _RECORD_KEYS, "record")
+    _schema_ok(value.get("schema"), "record")
     _non_negative_int(value.get("round"), "record.round")
-    _text(value.get("proposal_sha256"), "record.proposal_sha256")
+    proposal = value.get("proposal_sha256")
+    if proposal is not None:
+        _text(proposal, "record.proposal_sha256")
     for key in ("make", "apply"):
-        _mapping(value.get(key), f"record.{key}")
+        if value.get(key) is not None:
+            _mapping(value.get(key), f"record.{key}")
     if value.get("rollback") is not None:
         _mapping(value.get("rollback"), "record.rollback")
-    _mapping(value.get("goal_test"), "record.goal_test")
-    _mapping(value.get("budget_used"), "record.budget_used")
+    goal_test = value.get("goal_test")
+    if goal_test is not None:
+        _goal_test_result(goal_test, "record.goal_test")
+    _budget_used(value.get("budget_used"), "record.budget_used")
     counters = _mapping(value.get("counters"), "record.counters")
     _unknown(counters, _COUNTER_KEYS, "record.counters")
+    for key in _COUNTER_KEYS:
+        _non_negative_int(counters.get(key), f"record.counters.{key}")
     decision = value.get("decision")
-    if decision not in {"continue", "stop", "kill"}:
+    if decision not in {"continue", "complete", "stop", "kill"}:
         raise GoalError(f"unknown record decision: {decision!r}")
     if value.get("kill") is not None:
-        _mapping(value.get("kill"), "record.kill")
+        validate_kill_entry(value.get("kill"))
     return dict(value)
 
 
@@ -567,7 +607,7 @@ def _kill(value: Any) -> Kill:
     )
 
 
-def _pending_approval(value: Any) -> None:
+def _pending_approval(value: Any) -> Mapping[str, Any]:
     block = _mapping(value, "state.pending_approval")
     _unknown(block, _PENDING_KEYS, "state.pending_approval")
     _non_negative_int(block.get("round"), "state.pending_approval.round")
@@ -577,6 +617,7 @@ def _pending_approval(value: Any) -> None:
     _text(block.get("work_item"), "state.pending_approval.work_item")
     _text(block.get("nonce"), "state.pending_approval.nonce")
     _text(block.get("content_hash"), "state.pending_approval.content_hash")
+    return block
 
 
 # --------------------------------------------------------------------------
@@ -603,6 +644,11 @@ def _check_read_only(project: Path, value: Any) -> str:
     return pattern
 
 
+def _is_bytecode(relative: str) -> bool:
+    parts = relative.split("/")
+    return "__pycache__" in parts or relative.endswith((".pyc", ".pyo"))
+
+
 def _check_pattern(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise GoalError(f"{name} must be a non-empty string")
@@ -612,6 +658,8 @@ def _check_pattern(value: Any, name: str) -> str:
         raise GoalError(f"{name} must be a clean relative pattern: {pattern}")
     if any(ch in pattern for ch in (" ", ",", ";", "\n", "\t")):
         raise GoalError(f"{name} may not contain spaces or separators: {pattern}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in pattern):
+        raise GoalError(f"{name} may not contain control characters")
     return pattern
 
 
@@ -623,7 +671,11 @@ def _argv(value: Any, name: str) -> tuple[str, ...]:
 
 
 def _score_files(project: Path, goal_test: GoalTest) -> list[str]:
-    """Project files named by ``score_argv`` (directories are skipped)."""
+    """Project files named by ``score_argv`` (directories are skipped).
+
+    An absolute token is accepted only when it points inside the project. A
+    symlink component is refused, whether the token is relative or absolute.
+    """
 
     if goal_test.score_argv is None:
         return []
@@ -631,34 +683,123 @@ def _score_files(project: Path, goal_test: GoalTest) -> list[str]:
     for token in goal_test.score_argv:
         candidate = Path(token)
         if candidate.is_absolute():
-            continue
-        path = (project / candidate).resolve()
-        try:
-            relative = path.relative_to(project).as_posix()
-        except ValueError:
-            continue
+            try:
+                relative_path = candidate.relative_to(project)
+            except ValueError:
+                try:
+                    relative_path = candidate.resolve().relative_to(project)
+                except ValueError:
+                    # An external binary, e.g. /venv/bin/python3.
+                    continue
+            relative = relative_path.as_posix()
+            if relative in ("", "."):
+                continue
+        else:
+            relative = candidate.as_posix()
+            if any(part in ("", ".", "..") for part in relative.split("/")):
+                raise GoalError(f"score_argv path must be clean: {token}")
+        if has_symlink_component(project, relative):
+            raise GoalError(f"score_argv path may not go through a symlink: {relative}")
+        path = project / relative
         if path.is_file():
             found.append(relative)
     return sorted(set(found))
 
 
 def _matches(relative: str, patterns: Iterable[str]) -> bool:
-    """Glob coverage for a concrete relative path.
+    """Path-segment glob coverage for a concrete relative path.
 
-    ``fnmatch`` treats ``**`` and ``*`` alike for this purpose. The forbid
-    patterns are broad by design (``tests/**``), so this is the intended
-    reading.
+    ``*`` matches inside one segment only; ``**`` matches zero or more
+    segments. ``fnmatch`` alone lets ``*`` cross ``/`` and misses the
+    zero-segment case of ``a/**/b``, so the matcher is written out.
     """
 
-    from fnmatch import fnmatchcase
+    parts = relative.split("/")
+    return any(_match_parts(parts, pattern.split("/")) for pattern in patterns)
 
-    return any(fnmatchcase(relative, pattern) for pattern in patterns)
+
+def _match_parts(path_parts: list[str], pattern_parts: list[str]) -> bool:
+    if not pattern_parts:
+        return not path_parts
+    head = pattern_parts[0]
+    if head == "**":
+        for index in range(len(path_parts) + 1):
+            if _match_parts(path_parts[index:], pattern_parts[1:]):
+                return True
+        return False
+    if not path_parts:
+        return False
+    if not fnmatchcase(path_parts[0], head):
+        return False
+    return _match_parts(path_parts[1:], pattern_parts[1:])
 
 
 def _mapping(value: Any, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise GoalError(f"{name} must be a JSON object")
     return value
+
+
+def _schema_ok(value: Any, name: str) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value != SCHEMA:
+        raise GoalError(f"{name} schema must be {SCHEMA}")
+
+
+def _required(value: Mapping[str, Any], keys: frozenset[str], name: str) -> None:
+    missing = sorted(keys - set(value))
+    if missing:
+        raise GoalError(f"{name} is missing field(s): {', '.join(missing)}")
+
+
+def _budget_used(value: Any, name: str) -> Mapping[str, Any]:
+    block = _mapping(value, name)
+    _unknown(block, _BUDGET_USED_KEYS, name)
+    _non_negative_int(block.get("tokens"), f"{name}.tokens")
+    _non_negative_number(block.get("cost_usd"), f"{name}.cost_usd")
+    _non_negative_int(block.get("wall_minutes"), f"{name}.wall_minutes")
+    _non_negative_int(block.get("jobs"), f"{name}.jobs")
+    return block
+
+
+def _non_negative_number(value: Any, name: str) -> float:
+    if not _finite_number(value) or value < 0:
+        raise GoalError(f"{name} must be a non-negative finite number")
+    return float(value)
+
+
+def _metric_result(value: Any, name: str) -> Mapping[str, Any]:
+    block = _mapping(value, name)
+    _unknown(block, frozenset({"name", "value", "direction", "target"}), name)
+    _text(block.get("name"), f"{name}.name")
+    if not _finite_number(block.get("value")):
+        raise GoalError(f"{name}.value must be a finite number")
+    if block.get("direction") not in {"min", "max"}:
+        raise GoalError(f"{name}.direction must be min or max")
+    if not _finite_number(block.get("target")):
+        raise GoalError(f"{name}.target must be a finite number")
+    return block
+
+
+def _goal_test_result(value: Any, name: str) -> Mapping[str, Any]:
+    block = _mapping(value, name)
+    _unknown(block, _GOAL_TEST_RESULT_KEYS, name)
+    exit_code = block.get("exit")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        raise GoalError(f"{name}.exit must be an integer")
+    _metric_result(block.get("metric"), f"{name}.metric")
+    _text(block.get("hash"), f"{name}.hash")
+    files = _mapping(block.get("files_sha256"), f"{name}.files_sha256")
+    for relative, digest in files.items():
+        _text(relative, f"{name}.files_sha256 key")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise GoalError(f"{name}.files_sha256[{relative}] must be a SHA-256 hex")
+    attempts = block.get("attempts")
+    if attempts is not None:
+        _positive_int(attempts, f"{name}.attempts", 100)
+    for key in ("stdout", "stderr"):
+        if block.get(key) is not None:
+            _text(block.get(key), f"{name}.{key}")
+    return block
 
 
 def _unknown(value: Mapping[str, Any], allowed: frozenset[str], name: str) -> None:
@@ -696,18 +837,19 @@ def _non_negative_int(value: Any, name: str) -> int:
 
 
 def _cost(value: Any, name: str, cap: float) -> float:
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
-        raise GoalError(f"{name} must be a non-negative number")
-    if not math.isfinite(float(value)):
-        raise GoalError(f"{name} must be finite")
-    if float(value) > cap:
+    if not _finite_number(value) or value < 0:
+        raise GoalError(f"{name} must be a non-negative finite number")
+    number = float(value)
+    if number > cap:
         raise GoalError(f"{name}={value} exceeds the cap {cap}")
-    return float(value)
+    return number
 
 
 def _finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return False
+    return math.isfinite(number)
