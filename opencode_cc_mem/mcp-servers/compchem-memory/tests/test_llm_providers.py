@@ -693,6 +693,11 @@ def test_opencode_go_model_resolves_to_opencode_provider(monkeypatch):
     assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
 
 
+def test_opencode_zen_model_resolves_to_opencode_provider(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode/deepseek-v4.1-flash-free")
+    assert llm._resolve_call() == ("opencode", "opencode/deepseek-v4.1-flash-free")
+
+
 def test_explicit_opencode_provider_uses_default_go_flash(monkeypatch):
     monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode")
     assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")

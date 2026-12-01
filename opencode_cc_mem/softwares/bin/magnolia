@@ -429,7 +429,7 @@ if mem_on:
     if setup.get("memory_provider"):
         env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
     if (setup.get("memory_provider") == "opencode"
-            or str(setup["memory_model"]).lower().startswith("opencode-go/")):
+            or str(setup["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
         if os.environ.get("MAG_OC_BIN"):
             env["MAGNOLIA_OPENCODE_BIN"] = os.environ["MAG_OC_BIN"]
 
@@ -855,20 +855,169 @@ _list_opencode_models() {
     }'
 }
 
-# Resolve a menu reply: if numeric and in range 1..N of the list, return that
-# item; otherwise return the raw string unchanged.
-_pick_from_list() {
-    local reply="$1"; shift
-    case "$reply" in
-        ''|*[!0-9]*) printf '%s' "$reply"; return 0 ;;
-    esac
-    local idx="$reply"
-    if [ "$idx" -ge 1 ] && [ "$idx" -le "$#" ]; then
-        shift $((idx - 1))
-        printf '%s' "$1"
-    else
-        printf '%s' "$reply"
+# Summarize providers from a newline-delimited model list (stdin):
+# outputs `provider<TAB>count` with opencode-go and opencode prioritized first.
+_oc_list_providers() {
+    "$PYTHON_CMD" -c '
+import sys
+counts = {}
+for raw in sys.stdin:
+    m = raw.strip()
+    if "/" not in m:
+        continue
+    p = m.split("/", 1)[0]
+    counts[p] = counts.get(p, 0) + 1
+priority = {"opencode-go": 0, "opencode": 1}
+for p in sorted(counts, key=lambda x: (priority.get(x, 2), x)):
+    print(f"{p}\t{counts[p]}")
+'
+}
+
+# Filter models (stdin) by optional provider and optional substring query.
+# When cheap_first=1, flash/mini/haiku/free/lite/small/nano/k3 models sort first.
+_oc_filter_models() {
+    local prov="${1:-}" query="${2:-}" cheap_first="${3:-0}"
+    MAG_PROV="$prov" MAG_QUERY="$query" MAG_CHEAP="$cheap_first" "$PYTHON_CMD" -c '
+import os, sys
+prov = os.environ.get("MAG_PROV", "").lower()
+query = os.environ.get("MAG_QUERY", "").lower()
+cheap_first = os.environ.get("MAG_CHEAP") == "1"
+cheap_tokens = ("flash", "mini", "haiku", "small", "nano", "lite", "free", "/k3")
+out = []
+for raw in sys.stdin:
+    m = raw.strip()
+    if not m or "/" not in m:
+        continue
+    ml = m.lower()
+    p = ml.split("/", 1)[0]
+    if prov and p != prov:
+        continue
+    if query and query not in ml:
+        continue
+    out.append(m)
+if cheap_first:
+    out.sort(key=lambda m: (0 if any(t in m.lower() for t in cheap_tokens) else 1, m))
+for m in out:
+    print(m)
+'
+}
+
+# Interactive provider-first model picker over a newline-delimited model catalog.
+# Args: <catalog_str> <cheap_first:0|1> <default_desc>
+# Prints chosen provider/model id on stdout (or "" if user pressed Enter to keep default).
+_browse_opencode_models() {
+    local catalog="$1" cheap_first="${2:-0}" default_desc="${3:-OpenCode default}"
+    local providers=() counts=() line p c
+    while IFS=$'\t' read -r p c; do
+        [ -n "$p" ] || continue
+        providers+=("$p")
+        counts+=("$c")
+    done < <(printf '%s\n' "$catalog" | _oc_list_providers)
+
+    if [ "${#providers[@]}" -eq 0 ]; then
+        return 0
     fi
+
+    echo "  Authenticated OpenCode providers:" >&2
+    local i=1
+    while [ "$i" -le "${#providers[@]}" ]; do
+        printf '    %2d) %-18s (%s models)\n' "$i" "${providers[$((i - 1))]}" "${counts[$((i - 1))]}" >&2
+        i=$((i + 1))
+    done
+    echo "  Tip: in 'opencode auth login', OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate providers." >&2
+    echo "  Press Enter to keep $default_desc, pick a provider number to browse, or type a provider/model id." >&2
+
+    local pick chosen_prov="" filter_q=""
+    pick="$(_read_from_tty "  provider or model: " || true)"
+    [ -z "$pick" ] && return 0
+
+    # Direct provider/model id (no spaces)? Return as-is.
+    case "$pick" in
+        *' '*)
+            echo "  (Ignoring '$pick' — enter a provider number or a provider/model id with no spaces.)" >&2
+            return 1
+            ;;
+        */*)
+            printf '%s' "$pick"
+            return 0
+            ;;
+    esac
+
+    # Numeric provider selection?
+    case "$pick" in
+        *[!0-9]*)
+            # Could be an exact provider name or a search keyword.
+            local matched_prov=""
+            for p in "${providers[@]}"; do
+                if [ "$p" = "$pick" ]; then
+                    matched_prov="$p"; break
+                fi
+            done
+            if [ -n "$matched_prov" ]; then
+                chosen_prov="$matched_prov"
+            else
+                filter_q="$pick"
+            fi
+            ;;
+        *)
+            if [ "$pick" -ge 1 ] && [ "$pick" -le "${#providers[@]}" ]; then
+                chosen_prov="${providers[$((pick - 1))]}"
+            else
+                echo "  Invalid selection '$pick'." >&2
+                return 1
+            fi
+            ;;
+    esac
+
+    # Model selection loop (supports keyword narrowing for large catalogs).
+    while true; do
+        local models=()
+        while IFS= read -r line; do
+            [ -n "$line" ] && models+=("$line")
+        done < <(printf '%s\n' "$catalog" | _oc_filter_models "$chosen_prov" "$filter_q" "$cheap_first")
+
+        if [ "${#models[@]}" -eq 0 ]; then
+            echo "  No models matched${chosen_prov:+ in $chosen_prov}${filter_q:+ for '$filter_q'}." >&2
+            filter_q=""
+            return 1
+        fi
+
+        local max_show=20
+        echo "  Models${chosen_prov:+ in $chosen_prov}${filter_q:+ matching '$filter_q'} (${#models[@]} found):" >&2
+        i=1
+        for line in "${models[@]}"; do
+            [ "$i" -gt "$max_show" ] && break
+            printf '    %2d) %s\n' "$i" "$line" >&2
+            i=$((i + 1))
+        done
+        if [ "${#models[@]}" -gt "$max_show" ]; then
+            echo "    … ($(( ${#models[@]} - max_show )) more — type a keyword like 'flash' or 'claude' to narrow)" >&2
+        fi
+        local mpick
+        mpick="$(_read_from_tty "  model number, filter keyword, or Enter to keep $default_desc: " || true)"
+        [ -z "$mpick" ] && return 0
+        case "$mpick" in
+            *' '*)
+                echo "  Enter a number, a single filter keyword, or a provider/model id." >&2
+                continue
+                ;;
+            */*)
+                printf '%s' "$mpick"
+                return 0
+                ;;
+            *[!0-9]*)
+                filter_q="$mpick"
+                continue
+                ;;
+            *)
+                if [ "$mpick" -ge 1 ] && [ "$mpick" -le "${#models[@]}" ]; then
+                    printf '%s' "${models[$((mpick - 1))]}"
+                    return 0
+                fi
+                echo "  Number out of range (1..${#models[@]})." >&2
+                ;;
+        esac
+    done
 }
 
 # Interactive two-step setup (step 2 can also be done later via the agent
@@ -895,39 +1044,30 @@ except Exception:
         fi
     fi
 
-    # Collect authenticated OpenCode models once for numbered menus.
-    local oc_models=() line
+    # Collect authenticated OpenCode models once for provider-first menus.
+    local oc_models=() oc_catalog="" line
     while IFS= read -r line; do
-        [ -n "$line" ] && oc_models+=("$line")
+        if [ -n "$line" ]; then
+            oc_models+=("$line")
+            oc_catalog="${oc_catalog}${line}
+"
+        fi
     done < <(_list_opencode_models)
 
     echo
     echo "Step 1 — main model (drives the agent you talk to)."
-    local cur_main chosen_main
+    echo "  Recommended: press Enter to use OpenCode's default (you can switch"
+    echo "  anytime inside OpenCode with /models), or pick a specific model below."
+    local cur_main chosen_main ans=""
     cur_main="$(setup_get main_model)"
     chosen_main="$cur_main"
     if [ "${#oc_models[@]}" -gt 0 ]; then
-        echo "  Authenticated OpenCode models (showing up to 15):"
-        local i=1 max_show=15
-        for m in "${oc_models[@]}"; do
-            [ "$i" -gt "$max_show" ] && break
-            printf '    %2d) %s\n' "$i" "$m"
-            i=$((i + 1))
-        done
-        if [ "${#oc_models[@]}" -gt "$max_show" ]; then
-            echo "    … ($(( ${#oc_models[@]} - max_show )) more; run 'opencode models' to see all)"
-        fi
-        echo "  Pick a number, type a provider/model id, or press Enter to keep ${cur_main:-OpenCode default}."
+        ans="$(_browse_opencode_models "$oc_catalog" 0 "${cur_main:-OpenCode default}" || true)"
     else
-        echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default};"
-        echo "  you can also switch anytime inside OpenCode with /models)."
+        echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
+        ans="$(_read_from_tty "  main model: " || true)"
     fi
-    local ans
-    ans="$(_read_from_tty "  main model: " || true)"
     if [ -n "$ans" ]; then
-        if [ "${#oc_models[@]}" -gt 0 ]; then
-            ans="$(_pick_from_list "$ans" "${oc_models[@]}")"
-        fi
         echo "  verifying '$ans' with one real round-trip (may take ~1 min)…"
         if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
             setup_set "main_model=$ans"
@@ -935,7 +1075,8 @@ except Exception:
             echo "  OK — main model verified."
         else
             echo "  FAILED to verify '$ans'." >&2
-            echo "  hints: 'opencode auth login' for your provider; id must be provider/model; check network." >&2
+            echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
+            echo "         id must be provider/model; check credits/network." >&2
             exit 1
         fi
     else
@@ -946,8 +1087,9 @@ except Exception:
     echo "Step 2 — memory model (runs frequently in the background: distillation,"
     echo "         handover, re-ranking)."
     echo "  NOTE: Because it runs often in the background, a fast, inexpensive model is"
-    echo "        strongly recommended — e.g. 'opencode-go/deepseek-v4.1-flash' on the"
-    echo "        OpenCode Go plan — rather than an expensive flagship model."
+    echo "        strongly recommended — e.g. 'opencode-go/deepseek-v4.1-flash' (OpenCode Go"
+    echo "        plan) or 'opencode/deepseek-v4.1-flash-free' — rather than an expensive"
+    echo "        flagship model."
     echo
     echo "  How should Magnolia run background memory?"
     echo "    1) Use your OpenCode login (no separate API key) [recommended]"
@@ -964,16 +1106,32 @@ except Exception:
     case "$mode" in
         1)
             mem_prov="opencode"
-            # Pick the best cheap default available in OpenCode.
+            # Pick the best cheap default matching whichever OpenCode provider is authenticated.
             local def_oc=""
-            if [ -n "$cur_mem" ] && { [ "$cur_prov" = "opencode" ] || [[ "$cur_mem" == opencode-go/* ]]; }; then
+            if [ -n "$cur_mem" ] && { [ "$cur_prov" = "opencode" ] || [[ "$cur_mem" == opencode-go/* ]] || [[ "$cur_mem" == opencode/* ]]; }; then
                 def_oc="$cur_mem"
             fi
             if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
+                for pref in \
+                    "opencode-go/deepseek-v4.1-flash" \
+                    "opencode/deepseek-v4.1-flash-free" \
+                    "opencode/deepseek-v4.1-flash"; do
+                    for m in "${oc_models[@]}"; do
+                        if [ "$m" = "$pref" ]; then
+                            def_oc="$m"; break 2
+                        fi
+                    done
+                done
+            fi
+            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
                 for m in "${oc_models[@]}"; do
-                    if [ "$m" = "opencode-go/deepseek-v4.1-flash" ]; then
-                        def_oc="$m"; break
-                    fi
+                    case "$m" in
+                        opencode-go/*|opencode/*)
+                            if _looks_cheap_model "$m"; then
+                                def_oc="$m"; break
+                            fi
+                            ;;
+                    esac
                 done
             fi
             if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
@@ -984,12 +1142,22 @@ except Exception:
                 done
             fi
             def_oc="${def_oc:-${chosen_main:-opencode-go/deepseek-v4.1-flash}}"
-            echo "  Enter = use [$def_oc], or pick a number from the list above / type a provider/model id."
+            echo "  Press Enter to use [$def_oc], type 'b' to browse providers/models, or type a provider/model id."
             ans="$(_read_from_tty "  memory model [$def_oc]: " || true)"
-            mem="${ans:-$def_oc}"
-            if [ "${#oc_models[@]}" -gt 0 ]; then
-                mem="$(_pick_from_list "$mem" "${oc_models[@]}")"
-            fi
+            case "$ans" in
+                b|B|browse|\?)
+                    if [ "${#oc_models[@]}" -gt 0 ]; then
+                        local browsed=""
+                        browsed="$(_browse_opencode_models "$oc_catalog" 1 "$def_oc" || true)"
+                        mem="${browsed:-$def_oc}"
+                    else
+                        mem="$def_oc"
+                    fi
+                    ;;
+                *)
+                    mem="${ans:-$def_oc}"
+                    ;;
+            esac
             if ! _looks_cheap_model "$mem"; then
                 echo "  WARNING: '$mem' does not look like a flash/mini/haiku model and may use" >&2
                 echo "           significant quota in background memory calls. Consider a cheaper" >&2
@@ -1002,7 +1170,7 @@ except Exception:
             else
                 setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=false"
                 echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                echo "  Check 'opencode auth login' / 'opencode models', or re-run 'magnolia setup'." >&2
+                echo "  Check 'opencode auth login' (OpenCode vs OpenCode Go are separate) or re-run 'magnolia setup'." >&2
             fi
             ;;
         2)

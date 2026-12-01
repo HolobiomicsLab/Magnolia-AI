@@ -245,6 +245,31 @@ test_env_file_does_not_override_caller_env() {
     rm -rf "$root" "$fake_home" "$stub_dir"
 }
 
+test_provider_picker_sorting_and_filtering() {
+    local sample provs filtered
+    sample="$(printf '%s\n' \
+        'anthropic/claude-opus-4-6' \
+        'deepseek/deepseek-v4-pro' \
+        'opencode/deepseek-v4.1-flash-free' \
+        'opencode-go/glm-5.3' \
+        'opencode-go/deepseek-v4.1-flash' \
+        'openrouter/openai/gpt-4o')"
+
+    provs="$(printf '%s\n' "$sample" | bash -c '
+        PYTHON_CMD=python3
+        eval "$(awk "/^_oc_list_providers\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        _oc_list_providers
+    ' | awk '{print $1}' | paste -sd ',' -)"
+    assert_eq "$provs" "opencode-go,opencode,anthropic,deepseek,openrouter" "provider_picker_prioritizes_opencode"
+
+    filtered="$(printf '%s\n' "$sample" | bash -c '
+        PYTHON_CMD=python3
+        eval "$(awk "/^_oc_filter_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        _oc_filter_models "opencode-go" "" "1"
+    ' | paste -sd ',' -)"
+    assert_eq "$filtered" "opencode-go/deepseek-v4.1-flash,opencode-go/glm-5.3" "provider_picker_sorts_cheap_first"
+}
+
 if [ $# -gt 0 ]; then
     "$1"
 else
@@ -254,6 +279,7 @@ else
     test_doctor_healthy_and_env_file
     test_doctor_catches_v1_under_v2_mode
     test_env_file_does_not_override_caller_env
+    test_provider_picker_sorting_and_filtering
 fi
 
 echo ""

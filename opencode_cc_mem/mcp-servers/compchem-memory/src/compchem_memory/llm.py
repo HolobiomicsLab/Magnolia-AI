@@ -223,9 +223,10 @@ _MODEL_PREFIX_PROVIDERS: tuple[tuple[str, str], ...] = (
 
 def _provider_for_model(model: str) -> str | None:
     m = model.strip().lower()
-    # OpenCode Go plan models (e.g. opencode-go/deepseek-v4.1-flash) run
-    # through the user's authenticated OpenCode CLI rather than OpenRouter.
-    if m.startswith("opencode-go/"):
+    # OpenCode / OpenCode Go models (e.g. opencode-go/deepseek-v4.1-flash or
+    # opencode/deepseek-v4.1-flash-free) run through the user's authenticated
+    # OpenCode CLI rather than OpenRouter.
+    if m.startswith(("opencode-go/", "opencode/")):
         return PROVIDER_OPENCODE
     # OpenRouter uses vendor/model ids (e.g. deepseek/deepseek-v4.1-flash).
     # Check the slash form BEFORE the plain-vendor prefixes so an OpenRouter

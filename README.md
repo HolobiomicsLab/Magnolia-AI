@@ -324,14 +324,16 @@ magnolia my_project
 
 *(If you did not link `magnolia` into `~/.local/bin`, run `./opencode_cc_mem/softwares/bin/magnolia`.)*
 
-`magnolia setup` walks you through two numbered menus so you do not have to memorize
-model IDs: the **main** model (picked from your authenticated `opencode models`, or
-OpenCode's default) and the **memory** model (used frequently in the background for
-distillation, handover and re-ranking). Because memory runs often in the background, a
-fast, inexpensive model is recommended—for example **`opencode-go/deepseek-v4.1-flash`**
-on the OpenCode Go plan, which reuses your OpenCode login with no separate API key. You
-can also point memory at a direct API key (saved in `~/.config/magnolia/env`,
-`chmod 600`), or skip it and tell the agent *"set up memory"* later.
+`magnolia setup` walks you through two guided steps so you do not have to memorize
+model IDs: the **main** model (press Enter to use OpenCode's default and switch anytime
+with `/models`, or browse by provider) and the **memory** model (used frequently in the
+background for distillation, handover and re-ranking). Because memory runs often in the
+background, a fast, inexpensive model is recommended—for example
+**`opencode-go/deepseek-v4.1-flash`** on the OpenCode Go plan (note that **OpenCode Go**
+and **OpenCode** are separate provider entries in `opencode auth login`), which reuses
+your OpenCode login with no separate API key. You can also point memory at a direct API
+key (saved in `~/.config/magnolia/env`, `chmod 600`), or skip it and tell the agent
+*"set up memory"* later.
 
 To check your setup at any time:
 

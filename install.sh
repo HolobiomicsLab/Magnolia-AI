@@ -162,14 +162,21 @@ else
 fi
 
 if [ "$SKIP_PIP" -eq 0 ]; then
-    if ! "$VENV_PY" -m pip --version >/dev/null 2>&1; then
-        "$VENV_PY" -m ensurepip --upgrade >/dev/null
-    fi
     echo "  Installing compchem-tools and compchem-memory (this may take a minute)…"
-    "$VENV_PY" -m pip install --upgrade pip -q
-    "$VENV_PY" -m pip install -q \
-        -e "$ROOT/opencode_cc_mem/mcp-servers/compchem-tools" \
-        -e "$ROOT/opencode_cc_mem/mcp-servers/compchem-memory"
+    if command -v uv >/dev/null 2>&1; then
+        echo "  (using uv for faster installation)"
+        uv pip install --python "$VENV_PY" \
+            -e "$ROOT/opencode_cc_mem/mcp-servers/compchem-tools" \
+            -e "$ROOT/opencode_cc_mem/mcp-servers/compchem-memory"
+    else
+        if ! "$VENV_PY" -m pip --version >/dev/null 2>&1; then
+            "$VENV_PY" -m ensurepip --upgrade >/dev/null
+        fi
+        "$VENV_PY" -m pip install --upgrade pip
+        "$VENV_PY" -m pip install \
+            -e "$ROOT/opencode_cc_mem/mcp-servers/compchem-tools" \
+            -e "$ROOT/opencode_cc_mem/mcp-servers/compchem-memory"
+    fi
     ok "installed compchem-tools and compchem-memory"
 else
     ok "skipped pip install (--skip-pip)"

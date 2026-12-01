@@ -8,7 +8,7 @@ Most users only need four commands:
 git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
 cd Magnolia-AI
 ./install.sh
-opencode auth login
+opencode auth login   # note: OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate entries
 ```
 
 Then launch and configure your first project (if you did not link `magnolia` into
@@ -17,6 +17,11 @@ Then launch and configure your first project (if you did not link `magnolia` int
 ```bash
 magnolia setup onboarding_demo
 ```
+
+In Step 1 you can press Enter to keep OpenCode's default (switchable anytime with
+`/models`) or browse by provider. In Step 2, background memory runs often, so a cheap
+flash model such as `opencode-go/deepseek-v4.1-flash` is recommended (reuses your
+OpenCode login with no separate API key).
 
 Run `magnolia doctor onboarding_demo` at any time to check Python packages, OpenCode
 version, memory configuration and the `compchem-tools` daemon.
