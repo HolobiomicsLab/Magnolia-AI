@@ -1,11 +1,29 @@
 # Getting started
 
-Start with a small project that needs no scientific software. Verify installation
-and capture, then check that one reviewed learning can be retrieved after a restart.
-Once that works, add the instruments needed for your research.
+## Quick start (recommended)
 
-The supplied launcher targets OpenCode. For a different client, install the Python
-packages below and continue with [harness adaptation](harness-adaptation.md).
+Most users only need four commands:
+
+```bash
+git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
+cd Magnolia-AI
+./install.sh
+opencode auth login
+```
+
+Then launch and configure your first project (if you did not link `magnolia` into
+`~/.local/bin`, prefix with `./opencode_cc_mem/softwares/bin/`):
+
+```bash
+magnolia setup onboarding_demo
+```
+
+Run `magnolia doctor onboarding_demo` at any time to check Python packages, OpenCode
+version, memory configuration and the `compchem-tools` daemon.
+
+The sections below document the manual installation steps, credential files, pinned
+OpenCode archives and the first-session verification exercise. For a different client,
+install the Python packages below and continue with [harness adaptation](harness-adaptation.md).
 Commands run from the repository root unless stated otherwise.
 
 ## 1. Prepare the machine

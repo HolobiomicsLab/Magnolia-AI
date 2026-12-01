@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Regression tests for install.sh, magnolia doctor, and ~/.config/magnolia/env.
+set -uo pipefail
+
+BIN_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$BIN_DIR/../../.." && pwd)"
+INSTALLER="$REPO_ROOT/install.sh"
+LAUNCHER="$BIN_DIR/magnolia"
+DAEMON="$BIN_DIR/compchem-tools-daemon.sh"
+TEMPLATE="$REPO_ROOT/opencode_cc_mem/opencode.json.template"
+
+# Locate a real venv holding compchem_tools + compchem_memory for offline tests.
+REAL_VENV=""
+for cand in "$REPO_ROOT/.venv" "/home/tjiang/repos/project_magnolia/.venv"; do
+    if [ -x "$cand/bin/python3" ]; then
+        REAL_VENV="$cand"
+        break
+    fi
+done
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    echo "PASS: $1"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    echo "FAIL: $1${2:+ — $2}"
+}
+
+assert_eq() {
+    local got="$1" want="$2" name="$3"
+    if [ "$got" = "$want" ]; then
+        pass "$name"
+    else
+        fail "$name" "got='$got' want='$want'"
+    fi
+}
+
+make_scratch_install_repo() {
+    local root
+    root="$(mktemp -d)"
+    mkdir -p "$root/opencode_cc_mem/softwares/bin" \
+             "$root/opencode_cc_mem/rules" \
+             "$root/opencode_cc_mem/projects/demo/.magnolia"
+    cp "$INSTALLER" "$root/install.sh"
+    chmod +x "$root/install.sh"
+    cp "$LAUNCHER" "$root/opencode_cc_mem/softwares/bin/magnolia"
+    chmod +x "$root/opencode_cc_mem/softwares/bin/magnolia"
+    cp "$DAEMON" "$root/opencode_cc_mem/softwares/bin/compchem-tools-daemon.sh"
+    chmod +x "$root/opencode_cc_mem/softwares/bin/compchem-tools-daemon.sh"
+    cp "$TEMPLATE" "$root/opencode_cc_mem/opencode.json.template"
+    if [ -n "$REAL_VENV" ]; then
+        ln -s "$REAL_VENV" "$root/.venv"
+    fi
+    printf '%s\n' "$root"
+}
+
+test_syntax_and_executable() {
+    bash -n "$INSTALLER" && pass "install_sh_syntax" || fail "install_sh_syntax"
+    bash -n "$LAUNCHER" && pass "magnolia_syntax" || fail "magnolia_syntax"
+    if [ -x "$INSTALLER" ]; then
+        pass "install_sh_executable"
+    else
+        fail "install_sh_executable" "$INSTALLER is not +x"
+    fi
+}
+
+test_install_sh_end_to_end_offline() {
+    if [ -z "$REAL_VENV" ]; then
+        fail "install_sh_end_to_end" "no .venv found for offline import test"
+        return
+    fi
+    local root fake_home stub_dir out rc
+    root="$(make_scratch_install_repo)"
+    fake_home="$(mktemp -d)"
+    stub_dir="$(mktemp -d)"
+
+    cat > "$stub_dir/opencode" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "--version" ] && { echo "opencode 2.4.3"; exit 0; }
+exit 0
+EOF
+    chmod +x "$stub_dir/opencode"
+
+    out="$(HOME="$fake_home" \
+           PATH="$stub_dir:$PATH" \
+           env -u MAGNOLIA_OPENCODE_V2_BIN \
+           "$root/install.sh" --link --skip-pip 2>&1)"
+    rc=$?
+
+    assert_eq "$rc" "0" "install_sh_exit_0"
+
+    if [ -L "$fake_home/.local/bin/magnolia" ] && \
+       [ "$(readlink "$fake_home/.local/bin/magnolia")" = "$root/opencode_cc_mem/softwares/bin/magnolia" ]; then
+        pass "install_sh_creates_local_bin_symlink"
+    else
+        fail "install_sh_creates_local_bin_symlink" "out=$out"
+    fi
+
+    if [ -d "$root/opencode_cc_mem/.magnolia" ]; then
+        pass "install_sh_creates_dot_magnolia"
+    else
+        fail "install_sh_creates_dot_magnolia"
+    fi
+
+    if printf '%s\n' "$out" | grep -q "Installation complete" && \
+       printf '%s\n' "$out" | grep -q "magnolia doctor my_project"; then
+        pass "install_sh_prints_next_steps"
+    else
+        fail "install_sh_prints_next_steps" "out=$out"
+    fi
+
+    rm -rf "$root" "$fake_home" "$stub_dir"
+}
+
+test_install_sh_rejects_old_python() {
+    local root fake_py out rc
+    root="$(make_scratch_install_repo)"
+    fake_py="$(mktemp)"
+    cat > "$fake_py" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    chmod +x "$fake_py"
+
+    out="$("$root/install.sh" --no-link --python "$fake_py" 2>&1)"
+    rc=$?
+
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "older than Python 3.11"; then
+        pass "install_sh_rejects_old_python"
+    else
+        fail "install_sh_rejects_old_python" "rc=$rc out=$out"
+    fi
+
+    rm -rf "$root" "$fake_py"
+}
+
+test_doctor_healthy_and_env_file() {
+    if [ -z "$REAL_VENV" ]; then
+        fail "doctor_healthy" "no .venv found"
+        return
+    fi
+    local root fake_home stub_dir out rc
+    root="$(make_scratch_install_repo)"
+    fake_home="$(mktemp -d)"
+    stub_dir="$(mktemp -d)"
+
+    mkdir -p "$fake_home/.config/magnolia"
+    cat > "$fake_home/.config/magnolia/env" <<'EOF'
+# comment line
+DEEPSEEK_API_KEY="sk-from-file"
+export CUSTOM_TEST_VAR="hello-env"
+EOF
+    chmod 600 "$fake_home/.config/magnolia/env"
+
+    cat > "$stub_dir/opencode" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "--version" ] && { echo "opencode 2.4.3"; exit 0; }
+exit 0
+EOF
+    chmod +x "$stub_dir/opencode"
+
+    out="$(HOME="$fake_home" \
+           PATH="$stub_dir:$PATH" \
+           env -u MAGNOLIA_OPENCODE_V2 -u MAGNOLIA_OPENCODE_V2_BIN -u DEEPSEEK_API_KEY \
+           "$root/opencode_cc_mem/softwares/bin/magnolia" doctor demo 2>&1)"
+    rc=$?
+
+    assert_eq "$rc" "0" "doctor_healthy_exit_0"
+
+    if printf '%s\n' "$out" | grep -q "Magnolia packages import cleanly" && \
+       printf '%s\n' "$out" | grep -q "OpenCode opencode 2.4.3" && \
+       printf '%s\n' "$out" | grep -q "Credential file loaded"; then
+        pass "doctor_reports_expected_checks"
+    else
+        fail "doctor_reports_expected_checks" "out=$out"
+    fi
+
+    rm -rf "$root" "$fake_home" "$stub_dir"
+}
+
+test_doctor_catches_v1_under_v2_mode() {
+    if [ -z "$REAL_VENV" ]; then
+        fail "doctor_catches_v1" "no .venv found"
+        return
+    fi
+    local root fake_home stub_dir out rc
+    root="$(make_scratch_install_repo)"
+    fake_home="$(mktemp -d)"
+    stub_dir="$(mktemp -d)"
+
+    cat > "$stub_dir/opencode" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "--version" ] && { echo "1.18.34"; exit 0; }
+exit 0
+EOF
+    chmod +x "$stub_dir/opencode"
+
+    out="$(HOME="$fake_home" \
+           PATH="$stub_dir:$PATH" \
+           env -u MAGNOLIA_OPENCODE_V2 -u MAGNOLIA_OPENCODE_V2_BIN \
+           "$root/opencode_cc_mem/softwares/bin/magnolia" doctor demo 2>&1)"
+    rc=$?
+
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "\[FAIL\].*is not v2"; then
+        pass "doctor_catches_v1_under_v2_mode"
+    else
+        fail "doctor_catches_v1_under_v2_mode" "rc=$rc out=$out"
+    fi
+
+    rm -rf "$root" "$fake_home" "$stub_dir"
+}
+
+test_env_file_does_not_override_caller_env() {
+    local root fake_home stub_dir out
+    root="$(make_scratch_install_repo)"
+    fake_home="$(mktemp -d)"
+    stub_dir="$(mktemp -d)"
+
+    mkdir -p "$fake_home/.config/magnolia"
+    printf 'DEEPSEEK_API_KEY="from-file"\nONLY_IN_FILE="loaded-from-file"\n' \
+        > "$fake_home/.config/magnolia/env"
+    chmod 600 "$fake_home/.config/magnolia/env"
+
+    # Extract just _load_magnolia_env by running a quick probe via bash.
+    out="$(HOME="$fake_home" DEEPSEEK_API_KEY="from-caller" env -u ONLY_IN_FILE \
+        bash -c '
+            MAGNOLIA_ENV_FILE="$HOME/.config/magnolia/env"
+            eval "$(awk "/^_load_magnolia_env\(\)/,/^\}/" "'"$LAUNCHER"'")"
+            _load_magnolia_env
+            printf "%s|%s\n" "$DEEPSEEK_API_KEY" "${ONLY_IN_FILE:-}"
+        ')"
+
+    assert_eq "$out" "from-caller|loaded-from-file" "env_file_respects_caller_precedence"
+
+    rm -rf "$root" "$fake_home" "$stub_dir"
+}
+
+if [ $# -gt 0 ]; then
+    "$1"
+else
+    test_syntax_and_executable
+    test_install_sh_end_to_end_offline
+    test_install_sh_rejects_old_python
+    test_doctor_healthy_and_env_file
+    test_doctor_catches_v1_under_v2_mode
+    test_env_file_does_not_override_caller_env
+fi
+
+echo ""
+echo "Total: $PASS_COUNT passed, $FAIL_COUNT failed"
+[ "$FAIL_COUNT" -eq 0 ]

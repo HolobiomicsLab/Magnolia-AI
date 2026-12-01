@@ -47,9 +47,41 @@ tools_port_for_project() {
 # Python for config rendering + LLM probes (venv preferred, PATH fallback).
 if [ -x "$VENV_PY" ]; then
     PYTHON_CMD="$VENV_PY"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_CMD="$(command -v python3)"
 else
     PYTHON_CMD="python"
 fi
+
+# Optional machine-local secrets file (chmod 600, outside repo) so users don't
+# need to edit shell rc files for memory API keys. Caller env always wins.
+MAGNOLIA_ENV_FILE="${MAGNOLIA_ENV_FILE:-$HOME/.config/magnolia/env}"
+_load_magnolia_env() {
+    [ -f "$MAGNOLIA_ENV_FILE" ] || return 0
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        line="${line#export }"
+        case "$line" in
+            *=*)
+                key="${line%%=*}"
+                val="${line#*=}"
+                key="${key%"${key##*[![:space:]]}"}"
+                [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+                case "$val" in
+                    \"*\") val="${val#\"}"; val="${val%\"}" ;;
+                    \'*\') val="${val#\'}"; val="${val%\'}" ;;
+                esac
+                if [ -z "${!key:-}" ]; then
+                    export "$key=$val"
+                fi
+                ;;
+        esac
+    done < "$MAGNOLIA_ENV_FILE"
+}
+_load_magnolia_env
 
 # Subdirs created under <project>/.magnolia/ for every new project. Matches
 # the layout that ProjectManager + the auto-extractor + the poller all
@@ -59,6 +91,7 @@ MAGNOLIA_SUBDIRS=(entries staging runs sessions queue archive backups session-no
 usage() {
     cat <<EOF
 Usage: magnolia [--profile NAME] [setup] [--critic] <project>
+       magnolia doctor [project]
        magnolia memory set <model> [--provider P]
        magnolia memory status
 
@@ -597,6 +630,199 @@ except subprocess.TimeoutExpired:
     fi
 }
 
+_save_env_key() {
+    local key="$1" val="$2"
+    mkdir -p "$(dirname "$MAGNOLIA_ENV_FILE")"
+    MAG_ENV_F="$MAGNOLIA_ENV_FILE" MAG_ENV_K="$key" MAG_ENV_V="$val" "$PYTHON_CMD" - <<'PY'
+import os, pathlib
+p = pathlib.Path(os.environ["MAG_ENV_F"])
+k = os.environ["MAG_ENV_K"]
+v = os.environ["MAG_ENV_V"]
+lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+out = [ln for ln in lines if not ln.lstrip().startswith((f"{k}=", f"export {k}="))]
+safe = v.replace("\\", "\\\\").replace('"', '\\"')
+out.append(f'{k}="{safe}"')
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+os.chmod(p, 0o600)
+PY
+}
+
+_key_var_for_model() {
+    local m
+    m="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$m" in
+        *deepseek*) echo "DEEPSEEK_API_KEY" ;;
+        *claude*|*anthropic*) echo "ANTHROPIC_API_KEY" ;;
+        *gpt*|*o1*|*o3*|*o4*|*openai*) echo "OPENAI_API_KEY" ;;
+        *kimi*|*moonshot*) echo "KIMI_API_KEY" ;;
+        *mistral*) echo "MISTRAL_API_KEY" ;;
+        *glm*|*zhipu*) echo "ZHIPU_API_KEY" ;;
+        *) echo "DEEPSEEK_API_KEY" ;;
+    esac
+}
+
+cmd_doctor() {
+    local proj="${1:-}"
+    local fails=0 warns=0
+    local _ok _warn _fail _info
+    _ok()   { printf '  [OK]   %s\n' "$1"; }
+    _warn() { warns=$((warns + 1)); printf '  [WARN] %s\n' "$1"; }
+    _fail() { fails=$((fails + 1)); printf '  [FAIL] %s\n' "$1"; }
+    _info() { printf '  [INFO] %s\n' "$1"; }
+
+    echo "=== Magnolia doctor ==="
+    echo "  repo: $REPO_ROOT"
+
+    # 1. Python & Magnolia packages
+    if [ -x "$PYTHON_CMD" ] || command -v "$PYTHON_CMD" >/dev/null 2>&1; then
+        local py_ver
+        py_ver="$("$PYTHON_CMD" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || echo "")"
+        if "$PYTHON_CMD" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+            _ok "Python $py_ver ($PYTHON_CMD)"
+        else
+            _fail "Python 3.11+ required (found ${py_ver:-unknown} at $PYTHON_CMD) — run ./install.sh"
+        fi
+        local chk_dir imp_info
+        chk_dir="$(mktemp -d)"
+        if imp_info="$(MAGNOLIA_PROJECT_DIR="$chk_dir" \
+                       MAGNOLIA_RULES_DIR="$OPENCODE_DIR/rules" \
+                       MAGNOLIA_DISABLE_BACKGROUND_POLLER=1 \
+                       "$PYTHON_CMD" -c 'import compchem_tools.server, compchem_memory.server, fastmcp; print(getattr(fastmcp, "__version__", "unknown"))' 2>&1)"; then
+            _ok "Magnolia packages import cleanly (fastmcp $imp_info)"
+        else
+            _fail "Magnolia Python packages failed to import — run ./install.sh"
+            echo "         detail: $(printf '%s' "$imp_info" | tail -n 1)"
+        fi
+        rm -rf "$chk_dir"
+    else
+        _fail "Python not found ($PYTHON_CMD) — run ./install.sh"
+    fi
+
+    # 2. OpenCode binary & mode compatibility
+    local oc_bin="" oc_ver=""
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ]; then
+        if [ -n "${MAGNOLIA_OPENCODE_V2_BIN:-}" ] && [ -x "$MAGNOLIA_OPENCODE_V2_BIN" ]; then
+            oc_bin="$MAGNOLIA_OPENCODE_V2_BIN"
+        elif [ -x "$HOME/.local/share/magnolia-v2/bin/opencode" ]; then
+            oc_bin="$HOME/.local/share/magnolia-v2/bin/opencode"
+        elif command -v opencode >/dev/null 2>&1; then
+            oc_bin="$(command -v opencode)"
+        fi
+        if [ -z "$oc_bin" ]; then
+            _fail "OpenCode v2 not found — install with: npm install -g opencode-ai"
+        else
+            oc_ver="$("$oc_bin" --version 2>/dev/null | head -1 || true)"
+            case "$oc_ver" in
+                *2.*|2.*) _ok "OpenCode ${oc_ver} ($oc_bin)" ;;
+                *)
+                    _fail "OpenCode ${oc_ver:-unknown} ($oc_bin) is not v2 — upgrade (npm install -g opencode-ai) or run with MAGNOLIA_OPENCODE_V2=0"
+                    ;;
+            esac
+        fi
+    else
+        if command -v opencode >/dev/null 2>&1; then
+            oc_bin="$(command -v opencode)"
+            oc_ver="$("$oc_bin" --version 2>/dev/null | head -1 || true)"
+            _ok "OpenCode v1 mode: ${oc_ver:-unknown} ($oc_bin)"
+        else
+            _fail "opencode not found on PATH"
+        fi
+    fi
+
+    # 3. Daemon script & shell helpers
+    if [ -x "$SCRIPT_DIR/compchem-tools-daemon.sh" ]; then
+        _ok "compchem-tools-daemon.sh is executable"
+    else
+        _fail "compchem-tools-daemon.sh missing or not executable — run chmod +x $SCRIPT_DIR/compchem-tools-daemon.sh"
+    fi
+
+    if ! command -v setsid >/dev/null 2>&1; then
+        _info "setsid not installed (normal on macOS; compchem-tools-daemon.sh uses Python os.setsid fallback)"
+    fi
+    case "$(date +%s%N 2>/dev/null || echo N)" in
+        *[!0-9]*) _info "BSD date detected (fine for magnolia & daemon; magnolia-run needs GNU coreutils on PATH)" ;;
+    esac
+
+    # 4. Model & memory setup
+    local main_m mem_m mem_en
+    main_m="$(setup_get main_model)"
+    mem_m="$(setup_get memory_model)"
+    mem_en="$(setup_get memory_enabled)"
+    if [ -n "$main_m" ]; then
+        _ok "Main model: $main_m"
+    else
+        _info "Main model: OpenCode default (run 'magnolia setup <project>' to pin one)"
+    fi
+    if [ "$mem_en" = "true" ] && [ -n "$mem_m" ]; then
+        _ok "Memory model: $mem_m (enabled)"
+    else
+        _warn "Memory is OFF — run 'magnolia setup ${proj:-my_project}' (or 'magnolia memory set <model>')"
+    fi
+    if [ -f "$MAGNOLIA_ENV_FILE" ]; then
+        _ok "Credential file loaded: $MAGNOLIA_ENV_FILE"
+    fi
+
+    # 5. Project-specific checks (explicit arg or last active project)
+    if [ -z "$proj" ] && [ -s "$ACTIVE_PROJECT_FILE" ]; then
+        proj="$(cat "$ACTIVE_PROJECT_FILE")"
+    fi
+    if [ -n "$proj" ]; then
+        echo "  project: $proj"
+        local pdir="$PROJECTS_DIR/$proj"
+        if [ -d "$pdir/.magnolia" ]; then
+            _ok "Project notebook exists: $pdir/.magnolia"
+        else
+            _warn "Project '$proj' not scaffolded yet — run: magnolia $proj"
+        fi
+
+        local pcfg="$pdir/opencode.json"
+        if [ -f "$pcfg" ]; then
+            if "$PYTHON_CMD" - "$pcfg" "${MAGNOLIA_OPENCODE_V2:-1}" <<'PY' 2>/dev/null
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+v2 = sys.argv[2] == "1"
+servers = cfg.get("mcp", {}).get("servers", {}) if v2 else cfg.get("mcp", {})
+sys.exit(0 if "compchem-tools" in servers else 1)
+PY
+            then
+                _ok "Rendered config has compchem-tools MCP ($pcfg)"
+            else
+                _fail "Rendered config missing compchem-tools MCP ($pcfg) — re-launch via: magnolia $proj"
+            fi
+        else
+            _info "No $pcfg yet (created automatically on first 'magnolia $proj' launch)"
+        fi
+
+        local branch base port
+        branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
+        base=8001
+        [ "$branch" = "master" ] || base=8101
+        [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && base=8201
+        port="${COMPCHEM_TOOLS_PORT:-$(tools_port_for_project "$proj" "$base")}"
+        if MAGNOLIA_PROJECT_DIR="$pdir" COMPCHEM_TOOLS_PORT="$port" \
+           bash "$SCRIPT_DIR/compchem-tools-daemon.sh" status >/dev/null 2>&1; then
+            local code
+            code="$(curl --noproxy '*' -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null)" || code="000"
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+                _ok "compchem-tools daemon is UP and answering on http://127.0.0.1:$port/mcp"
+            else
+                _fail "compchem-tools supervisor is running but 127.0.0.1:$port is not answering — check $OPENCODE_DIR/logs/compchem-tools-http.log"
+            fi
+        else
+            _info "compchem-tools daemon is stopped on port $port (starts automatically when you run: magnolia $proj)"
+        fi
+    fi
+
+    echo
+    if [ "$fails" -eq 0 ]; then
+        echo "Doctor summary: OK ($warns warning(s), 0 failure(s))."
+        return 0
+    else
+        echo "Doctor summary: $fails failure(s), $warns warning(s)." >&2
+        return 1
+    fi
+}
+
 # Interactive two-step setup (step 2 can also be done later via the agent
 # + `magnolia memory set` — see rules/memory-setup.md).
 setup_run() {
@@ -655,9 +881,33 @@ except Exception:
         setup_set "memory_model=$mem" "memory_enabled=true"
         echo "  OK — memory verified and enabled."
     else
-        setup_set "memory_model=$mem" "memory_enabled=false"
-        echo "  verification FAILED — memory left OFF (main model still works)." >&2
-        echo "  Fix the key/model and re-run setup, or ask your agent: \"set up memory\"." >&2
+        local key_var key_val=""
+        key_var="$(_key_var_for_model "$mem")"
+        if [ -t 0 ] && [ -z "${!key_var:-}" ]; then
+            echo "  No $key_var found in your environment." >&2
+            printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
+            IFS= read -rs key_val || key_val=""
+            echo >&2
+            if [ -n "$key_val" ]; then
+                _save_env_key "$key_var" "$key_val"
+                export "$key_var=$key_val"
+                echo "  re-verifying with saved $key_var…"
+                if probe_memory "$mem" ""; then
+                    setup_set "memory_model=$mem" "memory_enabled=true"
+                    echo "  OK — memory verified and enabled."
+                else
+                    setup_set "memory_model=$mem" "memory_enabled=false"
+                    echo "  verification FAILED — memory left OFF (main model still works)." >&2
+                fi
+            else
+                setup_set "memory_model=$mem" "memory_enabled=false"
+                echo "  skipped — memory left OFF (main model still works)." >&2
+            fi
+        else
+            setup_set "memory_model=$mem" "memory_enabled=false"
+            echo "  verification FAILED — memory left OFF (main model still works)." >&2
+            echo "  Fix the key/model and re-run setup, or ask your agent: \"set up memory\"." >&2
+        fi
     fi
 
     render_active_project
@@ -683,7 +933,12 @@ if [ -z "${MAGNOLIA_OPENCODE_V2:-}" ]; then
     export MAGNOLIA_OPENCODE_V2=1
 fi
 
-# Subcommand dispatch: `magnolia memory …` configures and exits (no launch).
+# Subcommand dispatch: `magnolia doctor` / `magnolia memory …` run and exit.
+if [ "${1:-}" = "doctor" ]; then
+    shift
+    cmd_doctor "${1:-}"
+    exit $?
+fi
 if [ "${1:-}" = "memory" ]; then
     shift
     case "${1:-}" in
