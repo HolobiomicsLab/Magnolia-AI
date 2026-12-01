@@ -710,9 +710,10 @@ def test_call_llm_opencode_runs_isolated_and_parses_jsonl(monkeypatch, tmp_path)
     fake_oc.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
+        "stdin_data = sys.stdin.read()\n"
         f"open({str(env_dump)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], "
         "'cfg': json.loads(os.environ['OPENCODE_CONFIG_CONTENT']), "
-        "'cwd': os.getcwd()}))\n"
+        "'cwd': os.getcwd(), 'stdin': stdin_data}))\n"
         "print(json.dumps({'part': {'type': 'text', 'messageID': 'm1', 'text': 'MEMORY_OK'}}))\n"
         "print(json.dumps({'part': {'type': 'step-finish', 'reason': 'stop'}}))\n",
         encoding="utf-8",
@@ -722,10 +723,20 @@ def test_call_llm_opencode_runs_isolated_and_parses_jsonl(monkeypatch, tmp_path)
     monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode")
     monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
 
+    seen_stdin = []
+    real_run = llm.subprocess.run
+    def spy_run(*args, **kwargs):
+        seen_stdin.append(kwargs.get("stdin"))
+        return real_run(*args, **kwargs)
+    monkeypatch.setattr(llm.subprocess, "run", spy_run)
+
     assert llm.is_llm_available() is True
     out, finish = llm.call_llm("be brief", "ping", return_finish_reason=True)
     assert out == "MEMORY_OK"
     assert finish == "stop"
+    # Critical for stdio MCP servers: child opencode must never inherit stdin,
+    # or it will steal MCP JSON-RPC requests and block waiting for EOF.
+    assert seen_stdin == [llm.subprocess.DEVNULL]
 
     cap = json.loads(env_dump.read_text(encoding="utf-8"))
     assert "--standalone" in cap["argv"]
@@ -733,3 +744,4 @@ def test_call_llm_opencode_runs_isolated_and_parses_jsonl(monkeypatch, tmp_path)
     assert cap["cfg"]["mcp"]["servers"] == {}
     assert cap["cfg"]["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
     assert cap["cwd"] != str(tmp_path)
+    assert cap["stdin"] == ""
