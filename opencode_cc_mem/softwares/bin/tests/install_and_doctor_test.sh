@@ -268,6 +268,17 @@ test_provider_picker_sorting_and_filtering() {
         _oc_filter_models "opencode-go" "" "1"
     ' | paste -sd ',' -)"
     assert_eq "$filtered" "opencode-go/deepseek-v4.1-flash,opencode-go/glm-5.3" "provider_picker_sorts_cheap_first"
+
+    local chosen_back
+    chosen_back="$(printf '5\n0\n2\nflash\n1\n' | bash -c '
+        PYTHON_CMD=python3
+        eval "$(awk "/^_oc_list_providers\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        eval "$(awk "/^_oc_filter_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        eval "$(awk "/^_browse_opencode_models\(\)/,/^\}/" "'"$LAUNCHER"'")"
+        _read_from_tty() { printf "%s" "$1" >&2; IFS= read -r a || return 1; printf "%s" "$a"; }
+        _browse_opencode_models "$1" 1 "default"
+    ' _ "$sample" 2>/dev/null)"
+    assert_eq "$chosen_back" "opencode/deepseek-v4.1-flash-free" "provider_picker_back_to_providers_with_0"
 }
 
 if [ $# -gt 0 ]; then

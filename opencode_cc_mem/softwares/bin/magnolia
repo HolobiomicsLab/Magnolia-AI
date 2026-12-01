@@ -918,105 +918,114 @@ _browse_opencode_models() {
         return 0
     fi
 
-    echo "  Authenticated OpenCode providers:" >&2
-    local i=1
-    while [ "$i" -le "${#providers[@]}" ]; do
-        printf '    %2d) %-18s (%s models)\n' "$i" "${providers[$((i - 1))]}" "${counts[$((i - 1))]}" >&2
-        i=$((i + 1))
-    done
-    echo "  Tip: in 'opencode auth login', OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate providers." >&2
-    echo "  Press Enter to keep $default_desc, pick a provider number to browse, or type a provider/model id." >&2
-
-    local pick chosen_prov="" filter_q=""
-    pick="$(_read_from_tty "  provider or model: " || true)"
-    [ -z "$pick" ] && return 0
-
-    # Direct provider/model id (no spaces)? Return as-is.
-    case "$pick" in
-        *' '*)
-            echo "  (Ignoring '$pick' — enter a provider number or a provider/model id with no spaces.)" >&2
-            return 1
-            ;;
-        */*)
-            printf '%s' "$pick"
-            return 0
-            ;;
-    esac
-
-    # Numeric provider selection?
-    case "$pick" in
-        *[!0-9]*)
-            # Could be an exact provider name or a search keyword.
-            local matched_prov=""
-            for p in "${providers[@]}"; do
-                if [ "$p" = "$pick" ]; then
-                    matched_prov="$p"; break
-                fi
-            done
-            if [ -n "$matched_prov" ]; then
-                chosen_prov="$matched_prov"
-            else
-                filter_q="$pick"
-            fi
-            ;;
-        *)
-            if [ "$pick" -ge 1 ] && [ "$pick" -le "${#providers[@]}" ]; then
-                chosen_prov="${providers[$((pick - 1))]}"
-            else
-                echo "  Invalid selection '$pick'." >&2
-                return 1
-            fi
-            ;;
-    esac
-
-    # Model selection loop (supports keyword narrowing for large catalogs).
     while true; do
-        local models=()
-        while IFS= read -r line; do
-            [ -n "$line" ] && models+=("$line")
-        done < <(printf '%s\n' "$catalog" | _oc_filter_models "$chosen_prov" "$filter_q" "$cheap_first")
-
-        if [ "${#models[@]}" -eq 0 ]; then
-            echo "  No models matched${chosen_prov:+ in $chosen_prov}${filter_q:+ for '$filter_q'}." >&2
-            filter_q=""
-            return 1
-        fi
-
-        local max_show=20
-        echo "  Models${chosen_prov:+ in $chosen_prov}${filter_q:+ matching '$filter_q'} (${#models[@]} found):" >&2
-        i=1
-        for line in "${models[@]}"; do
-            [ "$i" -gt "$max_show" ] && break
-            printf '    %2d) %s\n' "$i" "$line" >&2
+        echo "  Authenticated OpenCode providers:" >&2
+        local i=1
+        while [ "$i" -le "${#providers[@]}" ]; do
+            printf '    %2d) %-18s (%s models)\n' "$i" "${providers[$((i - 1))]}" "${counts[$((i - 1))]}" >&2
             i=$((i + 1))
         done
-        if [ "${#models[@]}" -gt "$max_show" ]; then
-            echo "    … ($(( ${#models[@]} - max_show )) more — type a keyword like 'flash' or 'claude' to narrow)" >&2
-        fi
-        local mpick
-        mpick="$(_read_from_tty "  model number, filter keyword, or Enter to keep $default_desc: " || true)"
-        [ -z "$mpick" ] && return 0
-        case "$mpick" in
+        echo "  Tip: in 'opencode auth login', OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate providers." >&2
+        echo "  Press Enter to keep $default_desc, pick a provider number to browse, or type a provider/model id." >&2
+
+        local pick chosen_prov="" filter_q=""
+        pick="$(_read_from_tty "  provider or model: " || true)"
+        [ -z "$pick" ] && return 0
+
+        # Direct provider/model id (no spaces)? Return as-is.
+        case "$pick" in
             *' '*)
-                echo "  Enter a number, a single filter keyword, or a provider/model id." >&2
+                echo "  (Ignoring '$pick' — enter a provider number or a provider/model id with no spaces.)" >&2
                 continue
                 ;;
             */*)
-                printf '%s' "$mpick"
+                printf '%s' "$pick"
                 return 0
                 ;;
+        esac
+
+        # Provider number, provider name, or global filter keyword.
+        case "$pick" in
             *[!0-9]*)
-                filter_q="$mpick"
-                continue
+                local matched_prov=""
+                for p in "${providers[@]}"; do
+                    if [ "$p" = "$pick" ]; then
+                        matched_prov="$p"; break
+                    fi
+                done
+                if [ -n "$matched_prov" ]; then
+                    chosen_prov="$matched_prov"
+                else
+                    filter_q="$pick"
+                fi
                 ;;
             *)
-                if [ "$mpick" -ge 1 ] && [ "$mpick" -le "${#models[@]}" ]; then
-                    printf '%s' "${models[$((mpick - 1))]}"
-                    return 0
+                if [ "$pick" -ge 1 ] && [ "$pick" -le "${#providers[@]}" ]; then
+                    chosen_prov="${providers[$((pick - 1))]}"
+                else
+                    echo "  Invalid selection '$pick' (choose 1..${#providers[@]})." >&2
+                    continue
                 fi
-                echo "  Number out of range (1..${#models[@]})." >&2
                 ;;
         esac
+
+        # Model selection loop (supports keyword narrowing and 0/b to go back).
+        while true; do
+            local models=()
+            while IFS= read -r line; do
+                [ -n "$line" ] && models+=("$line")
+            done < <(printf '%s\n' "$catalog" | _oc_filter_models "$chosen_prov" "$filter_q" "$cheap_first")
+
+            if [ "${#models[@]}" -eq 0 ]; then
+                if [ -n "$chosen_prov" ] && [ -n "$filter_q" ]; then
+                    echo "  No models matched in $chosen_prov for '$filter_q' — clearing filter." >&2
+                    filter_q=""
+                    continue
+                fi
+                echo "  No models matched${chosen_prov:+ in $chosen_prov}${filter_q:+ for '$filter_q'}." >&2
+                break
+            fi
+
+            local max_show=20
+            echo "  Models${chosen_prov:+ in $chosen_prov}${filter_q:+ matching '$filter_q'} (${#models[@]} found):" >&2
+            i=1
+            for line in "${models[@]}"; do
+                [ "$i" -gt "$max_show" ] && break
+                printf '    %2d) %s\n' "$i" "$line" >&2
+                i=$((i + 1))
+            done
+            if [ "${#models[@]}" -gt "$max_show" ]; then
+                echo "    … ($(( ${#models[@]} - max_show )) more — type a keyword like 'flash' or 'claude' to narrow)" >&2
+            fi
+            echo "     0) <- back to providers" >&2
+            local mpick
+            mpick="$(_read_from_tty "  model number (0/b = back), filter keyword, or Enter to keep $default_desc: " || true)"
+            [ -z "$mpick" ] && return 0
+            case "$mpick" in
+                0|b|B|back|..)
+                    break
+                    ;;
+                *' '*)
+                    echo "  Enter a number, '0'/'b' to go back, a filter keyword, or a provider/model id." >&2
+                    continue
+                    ;;
+                */*)
+                    printf '%s' "$mpick"
+                    return 0
+                    ;;
+                *[!0-9]*)
+                    filter_q="$mpick"
+                    continue
+                    ;;
+                *)
+                    if [ "$mpick" -ge 1 ] && [ "$mpick" -le "${#models[@]}" ]; then
+                        printf '%s' "${models[$((mpick - 1))]}"
+                        return 0
+                    fi
+                    echo "  Number out of range (0..${#models[@]})." >&2
+                    ;;
+            esac
+        done
     done
 }
 
