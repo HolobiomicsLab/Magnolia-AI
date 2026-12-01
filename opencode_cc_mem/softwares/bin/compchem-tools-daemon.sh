@@ -29,7 +29,15 @@ set -u
 # Two levels up would be opencode_cc_mem itself — the .venv and opencode_cc_mem/
 # subdir paths below would then double up (bug fixed 2026-08-19).
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-PY="$ROOT/.venv/bin/python3"
+if [ -n "${MAGNOLIA_PYTHON:-}" ]; then
+  PY="$MAGNOLIA_PYTHON"
+elif [ -x "$ROOT/.venv/bin/python3" ]; then
+  PY="$ROOT/.venv/bin/python3"
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then
+  PY="$VIRTUAL_ENV/bin/python3"
+else
+  PY="$(command -v python3 2>/dev/null || echo "$ROOT/.venv/bin/python3")"
+fi
 PROJECT_DIR="${MAGNOLIA_PROJECT_DIR:-projects/communication}"
 PROJECT_NAME="$(basename "$PROJECT_DIR")"
 
@@ -68,10 +76,13 @@ is_up() {
 
 port_up() {
   # Readiness only (used in the start() wait loop). Best-effort: a
-  # transparent proxy may answer even when the server is down, but the wait
-  # loop then just returns early; the supervisor keeps running regardless.
-  code=$(curl --noproxy '*' -s -o /dev/null -w "%{http_code}" --max-time 2 "http://$HOST:$PORT/" 2>/dev/null || echo 000)
-  [ "$code" != "000" ]
+  # transparent proxy may answer even when the server is down, so start()
+  # pairs this with is_up(). Overwrite $code on curl failure rather than
+  # appending `|| echo 000` inside $(...), because curl already prints "000"
+  # on ECONNREFUSED and appending produced "000000" != "000".
+  local code
+  code="$(curl --noproxy '*' -s -o /dev/null -w "%{http_code}" --max-time 2 "http://$HOST:$PORT/" 2>/dev/null)" || code="000"
+  [ -n "$code" ] && [ "$code" != "000" ]
 }
 
 status() {
@@ -90,30 +101,88 @@ start() {
   fi
   # Clear stale pidfile from a dead supervisor.
   rm -f "$PIDFILE"
+  if [ -z "$PY" ] || [ ! -x "$PY" ]; then
+    echo "error: python interpreter not found or not executable: ${PY:-<unset>} (set MAGNOLIA_PYTHON or create $ROOT/.venv)" >&2
+    return 1
+  fi
   mkdir -p "$LOG_DIR"
   # Supervisor loop: restart the server if it ever exits (crash or wedge).
-  # Runs as its own session leader so it survives logout. Env is baked into
-  # the child-script text (shell functions don't cross into bash -c children).
-  SERVER_ENV="MAGNOLIA_ROOT='$ROOT' MAGNOLIA_RULES_DIR='rules' MAGNOLIA_PROJECT_DIR='$PROJECT_DIR' COMPCHEM_TOOLS_TRANSPORT='http' COMPCHEM_TOOLS_HOST='$HOST' COMPCHEM_TOOLS_PORT='$PORT' PYTHONPATH='${PYTHONPATH:-}' PATH='$ROOT/opencode_cc_mem/softwares/bin:$PATH'"
-  setsid bash -c "
-    echo \"[supervisor] \$(date -Is) start\" >> '$OUT_LOG'
+  # Runs as its own session leader so it survives logout. Pass env directly
+  # rather than interpolating into shell strings; use portable UTC ISO-8601
+  # timestamps (BSD/macOS `date` rejects GNU `date -Is`).
+  LOOP='
+    cd "$MAGNOLIA_ROOT/opencode_cc_mem" || exit 1
+    echo "[supervisor] $(date -u +%Y-%m-%dT%H:%M:%SZ) start" >> "$COMPCHEM_TOOLS_OUT_LOG"
     while true; do
-      env $SERVER_ENV '$PY' -m compchem_tools.server >> '$OUT_LOG' 2>&1
-      echo \"[supervisor] \$(date -Is) server exited rc=\$?; restarting in 2s\" >> '$OUT_LOG'
+      "$COMPCHEM_TOOLS_PY" -m compchem_tools.server >> "$COMPCHEM_TOOLS_OUT_LOG" 2>&1
+      rc=$?
+      echo "[supervisor] $(date -u +%Y-%m-%dT%H:%M:%SZ) server exited rc=$rc; restarting in 2s" >> "$COMPCHEM_TOOLS_OUT_LOG"
       sleep 2
     done
-  " &
+  '
+  # `setsid(1)` is util-linux and does not exist on macOS. Fall back to
+  # Python's os.setsid() + os.execvp(), which preserves the same PID as the
+  # new session leader so $PIDFILE and `stop` (kill -- -$sup) work identically.
+  if command -v setsid >/dev/null 2>&1; then
+    MAGNOLIA_ROOT="$ROOT" \
+    MAGNOLIA_RULES_DIR="rules" \
+    MAGNOLIA_PROJECT_DIR="$PROJECT_DIR" \
+    COMPCHEM_TOOLS_TRANSPORT="http" \
+    COMPCHEM_TOOLS_HOST="$HOST" \
+    COMPCHEM_TOOLS_PORT="$PORT" \
+    COMPCHEM_TOOLS_PY="$PY" \
+    COMPCHEM_TOOLS_OUT_LOG="$OUT_LOG" \
+    PYTHONPATH="${PYTHONPATH:-}" \
+    PATH="$ROOT/opencode_cc_mem/softwares/bin:$PATH" \
+      setsid bash -c "$LOOP" </dev/null >/dev/null 2>&1 &
+  else
+    MAGNOLIA_ROOT="$ROOT" \
+    MAGNOLIA_RULES_DIR="rules" \
+    MAGNOLIA_PROJECT_DIR="$PROJECT_DIR" \
+    COMPCHEM_TOOLS_TRANSPORT="http" \
+    COMPCHEM_TOOLS_HOST="$HOST" \
+    COMPCHEM_TOOLS_PORT="$PORT" \
+    COMPCHEM_TOOLS_PY="$PY" \
+    COMPCHEM_TOOLS_OUT_LOG="$OUT_LOG" \
+    PYTHONPATH="${PYTHONPATH:-}" \
+    PATH="$ROOT/opencode_cc_mem/softwares/bin:$PATH" \
+      "$PY" -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execvp(sys.argv[1], sys.argv[1:])' bash -c "$LOOP" </dev/null >/dev/null 2>&1 &
+  fi
   sup_pid=$!
   echo "$sup_pid" > "$PIDFILE"
-  # Wait for the HTTP endpoint to come up (server import + bind can take a
-  # few seconds). On timeout the supervisor still runs — the warning is
-  # informational only.
-  for _ in $(seq 1 30); do
-    port_up && echo "started: supervisor pid=$sup_pid, http://$HOST:$PORT/mcp" && return 0
+  # Give a broken launcher a moment to exit before probing, so a transparent
+  # proxy answering port_up() cannot race ahead of a dying supervisor.
+  sleep 0.2
+  wait_s="${COMPCHEM_TOOLS_WAIT_SECONDS:-30}"
+  for _ in $(seq 1 "$wait_s"); do
+    if ! is_up; then
+      rm -f "$PIDFILE"
+      echo "error: compchem-tools supervisor exited immediately (pid $sup_pid); check $OUT_LOG" >&2
+      return 1
+    fi
+    if port_up; then
+      if is_up; then
+        echo "started: supervisor pid=$sup_pid, http://$HOST:$PORT/mcp"
+        return 0
+      fi
+      rm -f "$PIDFILE"
+      echo "error: compchem-tools supervisor died during startup (pid $sup_pid); check $OUT_LOG" >&2
+      return 1
+    fi
     sleep 1
   done
-  echo "supervisor pid=$sup_pid running but port not answering after 30s; check $OUT_LOG (a transparent proxy may fake the port check — verify with: ps aux | grep compchem_tools)"
-  return 0
+  if ! is_up; then
+    rm -f "$PIDFILE"
+    echo "error: compchem-tools supervisor is not running; check $OUT_LOG" >&2
+    return 1
+  fi
+  echo "error: supervisor pid=$sup_pid running but port $HOST:$PORT not answering after ${wait_s}s; check $OUT_LOG" >&2
+  return 1
 }
 
 stop() {

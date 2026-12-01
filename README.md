@@ -286,60 +286,60 @@ documented in [`docs/memory.md`](docs/memory.md).
 
 ## Installation
 
-Start with the **[onboarding guide](docs/getting-started.md)** for platform checks,
-OpenCode installation, credentials and a first-session/restart exercise. The supplied
-shell path expects Python 3.11+, Git, Bash, GNU coreutils, curl, `setsid` and OpenCode.
-Linux is the reference environment; macOS needs additional shell utilities and may
-need a manually supervised tools server. Scientific programs are installed separately.
-
-The main model is configured in OpenCode. Background memory uses Magnolia's separate
-Python client and credentials; an OpenCode subscription/login does not configure it.
-See the guide's [provider table](docs/getting-started.md#4-configure-the-two-model-roles).
+Requires **Python 3.11+**, **Git**, **curl** and **[OpenCode](https://opencode.ai/docs/#install)**
+(`npm install -g opencode-ai`). Linux is the reference environment; macOS is supported
+via automatic Python fallbacks in the launcher and tools daemon. Scientific software
+(HADDOCK3, GROMACS, ORCA, gnina, etc.) is installed separately.
 
 ```bash
 git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
 cd Magnolia-AI
-
-# One isolated environment for both helper packages
-python3 -m venv .venv
-.venv/bin/python3 -m pip install -e opencode_cc_mem/mcp-servers/compchem-tools
-.venv/bin/python3 -m pip install -e opencode_cc_mem/mcp-servers/compchem-memory
+./install.sh
 ```
 
-Should `pip` be absent from a minimal Python installation, run
-`.venv/bin/python3 -m ensurepip --upgrade` first.
-
-**Verify the installation** against an empty temporary project before going further:
-
-```bash
-MAGNOLIA_CHECK_DIR="$(mktemp -d)"
-MAGNOLIA_PROJECT_DIR="$MAGNOLIA_CHECK_DIR" \
-MAGNOLIA_RULES_DIR="$PWD/opencode_cc_mem/rules" \
-  .venv/bin/python3 -c "import compchem_tools.server, compchem_memory.server; print('Helper programs are ready.')"
-```
-
-The check imports the two server modules rather than merely testing that their directories are on
-the path, so a broken installation surfaces here rather than in your first session. A
-`ModuleNotFoundError` means the installation did not complete: repeat the step, and if it persists,
-open an issue with the message. Do not continue — without these packages Magnolia can converse, but
-it can neither act nor remember.
+`./install.sh` checks your prerequisites, creates a repo-local `.venv`, installs both
+Magnolia packages (`compchem-tools` and `compchem-memory`), verifies imports, and offers
+to link `magnolia` into `~/.local/bin` so you can launch it from anywhere. For manual
+installation steps, pinned OpenCode archives or non-OpenCode clients, see the
+**[onboarding guide](docs/getting-started.md)**.
 
 ---
 
 ## First session
 
-```bash
-# Configure the models and open the first session
-./opencode_cc_mem/softwares/bin/magnolia setup my_project
+Always start sessions through `magnolia` rather than running `opencode` directly:
+`magnolia` renders the per-project configuration, writes the active-project markers used
+by plugins, and starts the per-project `compchem-tools` MCP daemon automatically.
 
-# On later sessions, reopen the project without setup
-./opencode_cc_mem/softwares/bin/magnolia my_project
+```bash
+# 1. Sign in to your AI provider once
+opencode auth login
+
+# 2. Configure your models and open your first project
+magnolia setup my_project
+
+# 3. On later sessions, reopen the project directly
+magnolia my_project
 ```
 
-`magnolia setup` configures two model roles in sequence: the **main** model, which is the agent you
-converse with, and the **memory** model, a cheaper background model that handles distillation,
-handover and re-ranking. Memory stays disabled until it has been verified. The second step may be
-deferred — start a session and say *"set up memory"*, and Magnolia will walk you through it.
+*(If you did not link `magnolia` into `~/.local/bin`, run `./opencode_cc_mem/softwares/bin/magnolia`.)*
+
+`magnolia setup` walks you through two guided steps so you do not have to memorize
+model IDs: the **main** model (press Enter to use OpenCode's default and switch anytime
+with `/models`, or browse by provider) and the **memory** model (used frequently in the
+background for distillation, handover and re-ranking). Because memory runs often in the
+background, a fast, inexpensive model is recommended—for example
+**`opencode-go/deepseek-v4.1-flash`** on the OpenCode Go plan (note that **OpenCode Go**
+and **OpenCode** are separate provider entries in `opencode auth login`), which reuses
+your OpenCode login with no separate API key. You can also point memory at a direct API
+key (saved in `~/.config/magnolia/env`, `chmod 600`), or skip it and tell the agent
+*"set up memory"* later.
+
+To check your setup at any time:
+
+```bash
+magnolia doctor my_project
+```
 
 Naming a project that does not yet exist offers to scaffold it: the `.magnolia/` structure and a
 seed `GOAL.md`. Place your inputs in `projects/<name>/raw_input/`, and state your objective in the
@@ -355,7 +355,8 @@ Two options are worth knowing early:
   It does not block or edit the session; without a key it does nothing, and failed judge calls
   go to `.magnolia/claim-critic/errors.jsonl`.
   See the [hook guide](docs/harness-adaptation.md#what-the-opencode-plugins-actually-do) before enabling it.
-- `magnolia memory status` reports which models are in force.
+- `magnolia memory status` reports which models are in force, and `magnolia doctor [project]` runs a
+  quick health check across Python, OpenCode, memory config and the `compchem-tools` daemon.
 
 Commands run through `magnolia-run <command…>` are recorded in the session log, so shell-driven work
 is captured alongside tool calls.

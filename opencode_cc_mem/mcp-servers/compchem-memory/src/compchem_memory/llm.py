@@ -63,7 +63,10 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -81,10 +84,11 @@ PROVIDER_KIMI = "kimi"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_MISTRAL = "mistral"
 PROVIDER_ZAI = "zai"
+PROVIDER_OPENCODE = "opencode"
 
 _VALID_PROVIDERS = {
     PROVIDER_DEEPSEEK, PROVIDER_ANTHROPIC, PROVIDER_OPENAI, PROVIDER_KIMI,
-    PROVIDER_OPENROUTER, PROVIDER_MISTRAL, PROVIDER_ZAI,
+    PROVIDER_OPENROUTER, PROVIDER_MISTRAL, PROVIDER_ZAI, PROVIDER_OPENCODE,
 }
 
 _DEFAULT_MODEL = {
@@ -102,6 +106,8 @@ _DEFAULT_MODEL = {
     # Cheapest current general model on each (models.dev, 2026-11-15).
     PROVIDER_MISTRAL: "mistral-small-latest",
     PROVIDER_ZAI: "glm-5.3-flash",
+    # OpenCode CLI login (no separate Python API key; Go plan default).
+    PROVIDER_OPENCODE: "opencode-go/deepseek-v4.1-flash",
 }
 
 _DEFAULT_BASE = {
@@ -217,6 +223,11 @@ _MODEL_PREFIX_PROVIDERS: tuple[tuple[str, str], ...] = (
 
 def _provider_for_model(model: str) -> str | None:
     m = model.strip().lower()
+    # OpenCode / OpenCode Go models (e.g. opencode-go/deepseek-v4.1-flash or
+    # opencode/deepseek-v4.1-flash-free) run through the user's authenticated
+    # OpenCode CLI rather than OpenRouter.
+    if m.startswith(("opencode-go/", "opencode/")):
+        return PROVIDER_OPENCODE
     # OpenRouter uses vendor/model ids (e.g. deepseek/deepseek-v4.1-flash).
     # Check the slash form BEFORE the plain-vendor prefixes so an OpenRouter
     # id is not hijacked by the direct provider with the same prefix.
@@ -357,9 +368,10 @@ def _memory_route() -> Route | None:
 def _critic_route() -> Route | None:
     requested_model = _trimmed_env("MAGNOLIA_CRITIC_MODEL")
     explicit = _trimmed_env("MAGNOLIA_CRITIC_PROVIDER").lower()
-    provider = explicit if explicit in _VALID_PROVIDERS else None
+    provider = explicit if explicit in _PROVIDER_KEYS else None
     if not provider and requested_model:
-        provider = _provider_for_model(requested_model)
+        inferred = _provider_for_model(requested_model)
+        provider = inferred if inferred in _PROVIDER_KEYS else None
     if not provider:
         provider = next((name for name in _CRITIC_AUTODETECT_ORDER
                          if _first_critic_key(name)), None)
@@ -493,7 +505,22 @@ def call_route(
         return CallResult(None, None, None, _scrub_route_error(str(error), route.key), status)
 
 
+def _resolve_opencode_bin() -> str | None:
+    """Locate an executable OpenCode binary for the `opencode` memory backend."""
+    for env_var in ("MAGNOLIA_OPENCODE_BIN", "MAGNOLIA_OPENCODE_V2_BIN"):
+        cand = (os.environ.get(env_var) or "").strip()
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    pinned = Path.home() / ".local" / "share" / "magnolia-v2" / "bin" / "opencode"
+    if pinned.is_file() and os.access(pinned, os.X_OK):
+        return str(pinned)
+    return shutil.which("opencode")
+
+
 def is_llm_available() -> bool:
+    p, _ = _resolve_call()
+    if p == PROVIDER_OPENCODE:
+        return bool(_resolve_opencode_bin())
     p = _resolve_provider()
     return bool(p and _get_api_key(p))
 
@@ -554,6 +581,18 @@ def call_llm(
     if not provider:
         _record_timing(None, None, 0, "no_provider")
         return (None, None) if return_finish_reason else None
+    if provider == PROVIDER_OPENCODE:
+        t0 = time.monotonic()
+        try:
+            out, finish, resolved = _call_opencode(model, system_prompt, user_content)
+            _record_timing(provider, model, (time.monotonic() - t0) * 1000,
+                           "ok" if out else "empty", resolved_model=resolved,
+                           chars=len(out) if out else 0)
+            return (out, finish) if return_finish_reason else out
+        except Exception as e:  # noqa: BLE001 - contract: never raise
+            _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
+                           error=type(e).__name__)
+            return (None, None) if return_finish_reason else None
     key = _get_api_key(provider)
     if not key:
         _record_timing(provider, None, 0, "no_key")
@@ -578,6 +617,108 @@ def call_llm(
         _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
                        error=type(e).__name__)
         return (None, None) if return_finish_reason else None
+
+
+def _parse_opencode_json_output(raw: str) -> tuple[str | None, str | None]:
+    """Extract final assistant text from `opencode run --format json` JSONL.
+
+    Falls back to stripped plain stdout when the output is not JSONL.
+    """
+    texts: dict[str, list[str]] = {}
+    order: list[str] = []
+    saw_json = False
+    finish_reason: str | None = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        saw_json = True
+        part = event.get("part")
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype == "text":
+            body = part.get("text")
+            if isinstance(body, str) and body:
+                mid = str(part.get("messageID") or "_")
+                if mid not in texts:
+                    order.append(mid)
+                    texts[mid] = []
+                texts[mid].append(body)
+        elif ptype == "step-finish":
+            reason = part.get("reason")
+            if isinstance(reason, str):
+                finish_reason = reason
+    if order:
+        return "".join(texts[order[-1]]).strip() or None, finish_reason
+    if saw_json:
+        return None, finish_reason
+    plain = raw.strip()
+    return (plain or None), None
+
+
+def _call_opencode(
+    model: str | None, system_prompt: str, user_content: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Delegate a background memory call to the user's authenticated OpenCode
+    CLI inside an isolated temp directory with MCP servers and tools disabled.
+
+    Never reads or copies vendor OAuth tokens; OpenCode itself handles auth.
+    """
+    oc_bin = _resolve_opencode_bin()
+    if not oc_bin:
+        return None, None, None
+    timeout_s = int(os.environ.get("MAGNOLIA_OPENCODE_LLM_TIMEOUT", "120"))
+    prompt = (
+        f"System instructions:\n{system_prompt}\n\n"
+        f"User input:\n{user_content}\n\n"
+        "Respond directly with the answer only. Do not call any tools."
+    )
+    with tempfile.TemporaryDirectory(prefix="magnolia-mem-oc-") as tmp:
+        env = dict(os.environ)
+        env["PWD"] = tmp
+        env["OPENCODE_DB"] = os.path.join(tmp, "opencode-mem.db")
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "mcp": {"servers": {}},
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+        })
+        argv = [oc_bin, "run", "--format", "json", "--standalone"]
+        if model:
+            argv.extend(["--model", model])
+        argv.append(prompt)
+        proc = subprocess.run(
+            argv,
+            cwd=tmp,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode != 0 and "--standalone" in (proc.stderr or ""):
+            # OpenCode v1 fallback (no --standalone flag).
+            argv_v1 = [a for a in argv if a != "--standalone"]
+            proc = subprocess.run(
+                argv_v1,
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        if proc.returncode != 0:
+            return None, None, model
+        text, finish = _parse_opencode_json_output(proc.stdout or "")
+        return text, finish, model
 
 
 def _call_anthropic(

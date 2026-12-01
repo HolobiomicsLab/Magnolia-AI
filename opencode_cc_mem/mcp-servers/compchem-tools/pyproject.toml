@@ -10,6 +10,9 @@ requires-python = ">=3.11"
 dependencies = [
     "fastmcp>=2.0",
     "pyyaml>=6.0",
+    # Imported directly by server.py for HTTP transport & bearer auth middleware.
+    "starlette>=0.27",
+    "uvicorn>=0.27",
 ]
 
 [project.optional-dependencies]
