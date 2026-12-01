@@ -92,6 +92,7 @@ usage() {
     cat <<EOF
 Usage: magnolia [--profile NAME] [setup] [--critic] <project>
        magnolia doctor [project]
+       magnolia service [status|restart|start|stop]
        magnolia memory set <model> [--provider P]
        magnolia memory status
 
@@ -670,6 +671,97 @@ _key_var_for_model() {
     esac
 }
 
+# Resolve the OpenCode v2 binary path (prints path on stdout, returns 1 if missing/v1).
+_find_opencode_v2_bin() {
+    local cand="" ver=""
+    if [ -n "${MAGNOLIA_OPENCODE_V2_BIN:-}" ]; then
+        [ -x "$MAGNOLIA_OPENCODE_V2_BIN" ] || return 1
+        printf '%s' "$MAGNOLIA_OPENCODE_V2_BIN"
+        return 0
+    elif [ -x "$HOME/.local/share/magnolia-v2/bin/opencode" ]; then
+        printf '%s' "$HOME/.local/share/magnolia-v2/bin/opencode"
+        return 0
+    elif command -v opencode >/dev/null 2>&1; then
+        cand="$(command -v opencode)"
+        ver="$("$cand" --version 2>/dev/null | head -1 || true)"
+        case "$ver" in
+            *2.*|2.*) printf '%s' "$cand"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# Persist OPENCODE_DB in OpenCode v2's service config when unset so even a bare
+# `opencode service restart` or reboot stays on Magnolia's isolated v2 database.
+_ensure_v2_service_db() {
+    local oc_bin="$1" db_path="$2"
+    [ -n "$oc_bin" ] && [ -x "$oc_bin" ] && [ -n "$db_path" ] || return 0
+    local cur=""
+    cur="$("$oc_bin" service get env OPENCODE_DB 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$cur" ]; then
+        "$oc_bin" service set env OPENCODE_DB "$db_path" >/dev/null 2>&1 || true
+    fi
+}
+
+# Inspect a running `opencode serve --service` process on Linux and print
+# `<pid><TAB><opencode_db_or_empty>` when its OPENCODE_DB differs from expected.
+_find_service_db_mismatch() {
+    local expected_db="$1"
+    [ -n "$expected_db" ] && [ -d /proc ] || return 1
+    command -v pgrep >/dev/null 2>&1 || return 1
+    local uid pid actual
+    uid="$(id -u)"
+    while IFS= read -r pid; do
+        [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || continue
+        actual="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^OPENCODE_DB=//p' | head -1 || true)"
+        if [ "$actual" != "$expected_db" ]; then
+            printf '%s\t%s\n' "$pid" "$actual"
+            return 0
+        fi
+    done < <(pgrep -u "$uid" -f "opencode serve --service" 2>/dev/null || true)
+    return 1
+}
+
+# Manage the OpenCode v2 background service with Magnolia's OPENCODE_DB and env.
+cmd_service() {
+    local action="${1:-status}"
+    case "$action" in
+        status|restart|start|stop) ;;
+        -h|--help)
+            echo "Usage: magnolia service [status|restart|start|stop]"
+            echo "Manage the OpenCode v2 background daemon with Magnolia's OPENCODE_DB."
+            return 0
+            ;;
+        *)
+            echo "error: unknown service action '$action' (expected status|restart|start|stop)" >&2
+            return 1
+            ;;
+    esac
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+        echo "error: 'magnolia service' requires OpenCode v2 (MAGNOLIA_OPENCODE_V2=1)." >&2
+        return 1
+    fi
+    local oc_bin=""
+    if ! oc_bin="$(_find_opencode_v2_bin)"; then
+        echo "error: opencode v2 binary not found (install opencode or set MAGNOLIA_OPENCODE_V2_BIN)" >&2
+        return 1
+    fi
+    if [ -z "${OPENCODE_DB:-}" ]; then
+        OPENCODE_DB="$HOME/.local/share/opencode/opencode-v2.db"
+        mkdir -p "$(dirname "$OPENCODE_DB")"
+        export OPENCODE_DB
+    fi
+    if [ "$action" = "start" ] || [ "$action" = "restart" ]; then
+        _ensure_v2_service_db "$oc_bin" "$OPENCODE_DB"
+    fi
+    OPENCODE_DB="$OPENCODE_DB" "$oc_bin" service "$action"
+    local rc=$?
+    if [ "$rc" -eq 0 ] && { [ "$action" = "start" ] || [ "$action" = "restart" ]; }; then
+        echo "OpenCode v2 service (${action}) ready with OPENCODE_DB=$OPENCODE_DB"
+    fi
+    return "$rc"
+}
+
 cmd_doctor() {
     local proj="${1:-}"
     local fails=0 warns=0
@@ -819,6 +911,30 @@ PY
             fi
         else
             _info "compchem-tools daemon is stopped on port $port (starts automatically when you run: magnolia $proj)"
+        fi
+
+        if [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && [ -n "$oc_bin" ] && [ -x "$oc_bin" ]; then
+            local want_db="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode-v2.db}"
+            local svc_db mismatch=""
+            svc_db="$("$oc_bin" service get env OPENCODE_DB 2>/dev/null | tr -d '\r\n' || true)"
+            if [ -n "$svc_db" ]; then
+                _ok "OpenCode service OPENCODE_DB persisted: $svc_db"
+            else
+                _info "OpenCode service OPENCODE_DB not persisted yet (set automatically on next 'magnolia' launch)"
+            fi
+            if [ -f "$pcfg" ] && "$oc_bin" service status >/dev/null 2>&1; then
+                if mismatch="$(_find_service_db_mismatch "$want_db")"; then
+                    local m_pid="${mismatch%%$'\t'*}" m_db="${mismatch#*$'\t'}"
+                    _warn "OpenCode background service (PID $m_pid) is using ${m_db:-default opencode.db} instead of $want_db — run: magnolia service restart"
+                fi
+                local mcp_out=""
+                mcp_out="$(_run_with_timeout 10 bash -c 'cd "$1" && "$2" mcp list' _ "$pdir" "$oc_bin" 2>/dev/null || true)"
+                if printf '%s\n' "$mcp_out" | grep -qE "compchem-memory.*connected"; then
+                    _ok "compchem-memory MCP is connected in OpenCode"
+                elif printf '%s\n' "$mcp_out" | grep -qE "compchem-memory.*failed"; then
+                    _fail "compchem-memory MCP is failed in OpenCode — run: magnolia service restart"
+                fi
+            fi
         fi
     fi
 
@@ -1349,10 +1465,15 @@ if [ -z "${MAGNOLIA_OPENCODE_V2:-}" ]; then
     export MAGNOLIA_OPENCODE_V2=1
 fi
 
-# Subcommand dispatch: `magnolia doctor` / `magnolia memory …` run and exit.
+# Subcommand dispatch: `magnolia doctor` / `magnolia service` / `magnolia memory …` run and exit.
 if [ "${1:-}" = "doctor" ]; then
     shift
     cmd_doctor "${1:-}"
+    exit $?
+fi
+if [ "${1:-}" = "service" ]; then
+    shift
+    cmd_service "${1:-status}"
     exit $?
 fi
 if [ "${1:-}" = "memory" ]; then
@@ -1469,6 +1590,16 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
         OPENCODE_DB="$HOME/.local/share/opencode/opencode-v2.db"
         mkdir -p "$(dirname "$OPENCODE_DB")"
         export OPENCODE_DB
+    fi
+    if [ "${PRINT_ENV:-0}" != "1" ]; then
+        _ensure_v2_service_db "$OPENCODE_BIN" "$OPENCODE_DB"
+        _db_mismatch=""
+        if _db_mismatch="$(_find_service_db_mismatch "$OPENCODE_DB")"; then
+            _m_pid="${_db_mismatch%%$'\t'*}"
+            _m_db="${_db_mismatch#*$'\t'}"
+            echo "warning: OpenCode background service (PID $_m_pid) is using ${_m_db:-default opencode.db} instead of $OPENCODE_DB." >&2
+            echo "         Your Magnolia sessions live in $OPENCODE_DB — run: magnolia service restart" >&2
+        fi
     fi
     # Per-project v2 daemon port (base 8201). The old fixed 8012 let every v2
     # project reuse the first project's daemon env (2026-11-10 cross-project
