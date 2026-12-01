@@ -149,7 +149,10 @@ test_doctor_healthy_and_env_file() {
     fake_home="$(mktemp -d)"
     stub_dir="$(mktemp -d)"
 
-    mkdir -p "$fake_home/.config/magnolia"
+    mkdir -p "$fake_home/.config/magnolia" "$root/opencode_cc_mem/.magnolia"
+    cat > "$root/opencode_cc_mem/.magnolia/llm-setup.json" <<'EOF'
+{"main_model": "opencode-go/deepseek-v4.1-flash", "memory_model": "opencode-go/deepseek-v4.1-flash", "memory_provider": "opencode", "memory_enabled": true}
+EOF
     cat > "$fake_home/.config/magnolia/env" <<'EOF'
 # comment line
 DEEPSEEK_API_KEY="sk-from-file"
@@ -174,7 +177,9 @@ EOF
 
     if printf '%s\n' "$out" | grep -q "Magnolia packages import cleanly" && \
        printf '%s\n' "$out" | grep -q "OpenCode opencode 2.4.3" && \
-       printf '%s\n' "$out" | grep -q "Credential file loaded"; then
+       printf '%s\n' "$out" | grep -q "Credential file loaded" && \
+       printf '%s\n' "$out" | grep -q "Memory model: opencode-go/deepseek-v4.1-flash" && \
+       ! printf '%s\n' "$out" | grep -q "Memory is OFF"; then
         pass "doctor_reports_expected_checks"
     else
         fail "doctor_reports_expected_checks" "out=$out"
