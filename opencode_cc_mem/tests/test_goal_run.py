@@ -1,0 +1,470 @@
+"""G3: the goal backend over the front change path."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from router_runner.goal_backend import (
+    BackendError,
+    FrontChangeBackend,
+    _usage_from_receipt,
+)
+from router_runner.goal_driver import GoalDriver, Proposal, Usage
+from router_runner.goal_schema import load_goal
+from router_runner.testing.scratch_project import make_scratch_project
+
+GOAL_TEST = """\
+import importlib.util
+from pathlib import Path
+
+path = Path(__file__).resolve().parent.parent / "src" / "app.py"
+spec = importlib.util.spec_from_file_location("app", path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+raise SystemExit(0 if module.VALUE == 0 else 1)
+"""
+
+SCORE = """\
+import importlib.util
+from pathlib import Path
+
+path = Path(__file__).resolve().parent.parent / "src" / "app.py"
+spec = importlib.util.spec_from_file_location("app", path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+print(module.VALUE)
+"""
+
+
+def _project(tmp_path, value=3):
+    return make_scratch_project(
+        tmp_path,
+        "pilot",
+        {
+            "src/app.py": f"VALUE = {value}\n",
+            "other.py": "OTHER = 1\n",
+            "tests/goal_test.py": GOAL_TEST,
+            "tools/goal_score.py": SCORE,
+        },
+    )
+
+
+def _goal():
+    return {
+        "schema": 1,
+        "goal": "drive the score to zero",
+        "allowed": {
+            "targets": ["src/app.py"],
+            "read_only": ["tests/**", "tools/**"],
+            "forbid": [
+                "agent.json",
+                "opencode.json",
+                "GOAL.md",
+                ".magnolia/**",
+                "inbox/**",
+                "tests/**",
+                "tools/**",
+            ],
+        },
+        "goal_test": {
+            "argv": [sys.executable, "tests/goal_test.py"],
+            "timeout_seconds": 30,
+            "score_argv": [sys.executable, "tools/goal_score.py"],
+            "metric": {"name": "score", "direction": "min", "target": 0},
+        },
+        "goal_test_files": ["tests/**", "tools/goal_score.py"],
+        "budget": {
+            "max_rounds": 6,
+            "max_tokens": 200_000,
+            "max_cost_usd": 0.5,
+            "max_wall_minutes": 120,
+            "max_jobs": 18,
+        },
+        "proposer": {
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "agent": "project-reader",
+        },
+        "evaluator": {
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "agent": "project-reader",
+        },
+        "approval": "per_round",
+        "kill": {
+            "no_progress_rounds": 3,
+            "repeated_failures": 2,
+            "goal_test_failures": 2,
+        },
+    }
+
+
+def _proposal():
+    return {
+        "kind": "bounded_change",
+        "request": {
+            "title": "fix app",
+            "request": "set VALUE to 0",
+            "targets": ["src/app.py"],
+            "read_only": ["tests/goal_test.py", "tools/goal_score.py"],
+            "verify": [sys.executable, "-m", "pytest", "-q"],
+            "budget": {
+                "max_tokens": 50_000,
+                "max_wall_minutes": 20,
+                "max_cost_usd": 0.2,
+            },
+        },
+    }
+
+
+class FakeProposer:
+    def propose(self, goal, state, records):
+        return Proposal(_proposal())
+
+    def evaluate(self, goal, state, result):
+        from router_runner.goal_driver import Evaluation
+
+        return Evaluation(summary="no change yet")
+
+
+class FakeGateway:
+    """In-memory stand-in for the front. Records every call it receives."""
+
+    def __init__(self):
+        self.items: dict[str, dict] = {}
+        self.by_event: dict[str, dict] = {}
+        self.nonces: dict[str, str] = {}
+        self.log: list[tuple] = []
+        self.counter = 0
+
+    def _new(self, kind, of=None):
+        self.counter += 1
+        work_item = f"wi_{kind}_{self.counter}"
+        nonce = f"nonce{self.counter}"
+        self.items[work_item] = {
+            "kind": kind,
+            "of": of,
+            "state": "candidate",
+            "receipt": None,
+            "error": None,
+        }
+        self.nonces[work_item] = nonce
+        return {
+            "work_item": work_item,
+            "nonce": nonce,
+            "content_hash": f"hash{self.counter}",
+        }
+
+    def submit(self, lane, request_file, *, source_event_id, root):
+        self.log.append(("submit", source_event_id))
+        if source_event_id not in self.by_event:
+            self.by_event[source_event_id] = self._new("make")
+        return self.by_event[source_event_id]
+
+    def apply(self, lane, change_work_item, *, root):
+        self.log.append(("apply", change_work_item))
+        return self._new("apply", of=change_work_item)
+
+    def rollback(self, lane, apply_work_item, *, root):
+        self.log.append(("rollback", apply_work_item))
+        return self._new("rollback", of=apply_work_item)
+
+    def approve(self, lane, work_item, nonce, *, root):
+        self.log.append(("approve", work_item, nonce))
+        self.items[work_item]["state"] = "queued"
+        return {"state": "queued"}
+
+    def run(self, lane, work_item, *, root):
+        self.log.append(("run", work_item))
+        self.items[work_item]["state"] = "running"
+        return {"started": True}
+
+    def status(self, lane, work_item, *, root):
+        item = self.items[work_item]
+        return {
+            "state": item["state"],
+            "receipt": item["receipt"],
+            "error": item["error"],
+        }
+
+    def stop(self, lane, work_item, *, root):
+        self.log.append(("stop", work_item))
+        self.items[work_item]["state"] = "stopped"
+        return {"state": "stopped"}
+
+    def pending_nonce(self, lane, work_item, *, root):
+        return self.nonces.get(work_item)
+
+    # test helpers
+    def complete(self, work_item, *, usage=None, patch="patch-1"):
+        self.items[work_item]["state"] = "completed"
+        self.items[work_item]["receipt"] = {
+            "usage": usage or {},
+            "patch_sha256": patch,
+        }
+
+    def calls(self, verb):
+        return [entry for entry in self.log if entry[0] == verb]
+
+
+def _backend(project, gateway=None):
+    gateway = gateway or FakeGateway()
+    backend = FrontChangeBackend(
+        project,
+        gateway=gateway,
+        store_root=Path(project) / ".magnolia" / "goals" / "pilot",
+    )
+    return backend, gateway
+
+
+def _driver(project, backend):
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    return GoalDriver.create(
+        project, "pilot", goal_file, proposer=FakeProposer(), backend=backend
+    )
+
+
+def _to(driver, until):
+    for _ in range(40):
+        phase = driver.step()
+        if phase == until:
+            return phase
+    raise AssertionError(f"the driver did not reach {until}")
+
+
+# G3-1
+
+
+def test_the_approved_make_runs_through_the_change_executor(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    driver = _driver(project, backend)
+    driver.open()
+    try:
+        assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
+        driver.approve("make", driver.pending_nonce())
+        assert driver.step() == "approved_make"
+        assert driver.step() == "running_make"
+        runs = gateway.calls("run")
+        assert len(runs) == 1
+        started = runs[0][1]
+        approves = gateway.calls("approve")
+        assert approves[0][1] == started
+        assert gateway.items[started]["kind"] == "make"
+    finally:
+        driver.close()
+
+
+# G3-2
+
+
+def test_the_approved_apply_runs_after_the_make(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    driver = _driver(project, backend)
+    driver.open()
+    try:
+        assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
+        driver.approve("make", driver.pending_nonce())
+        assert driver.step() == "approved_make"
+        assert driver.step() == "running_make"
+        make_wi = gateway.calls("run")[-1][1]
+        gateway.complete(make_wi, patch="patch-abc")
+        assert driver.step() == "make_done"
+        assert driver.step() == "waiting_apply_approval"
+        assert gateway.calls("apply")[-1][1] == make_wi
+        apply_items = [
+            work_item
+            for work_item, item in gateway.items.items()
+            if item["kind"] == "apply"
+        ]
+        assert len(apply_items) == 1
+        assert gateway.items[apply_items[0]]["of"] == make_wi
+        assert driver._make_patch == "patch-abc"
+    finally:
+        driver.close()
+
+
+# G3-11
+
+
+def test_resume_during_a_job_does_not_duplicate_it(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    driver = _driver(project, backend)
+    driver.open()
+    try:
+        assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
+        driver.approve("make", driver.pending_nonce())
+        assert driver.step() == "approved_make"
+        assert driver.step() == "running_make"
+    finally:
+        driver.close()
+    fresh = GoalDriver(project, "pilot", proposer=FakeProposer(), backend=backend)
+    fresh.open()
+    try:
+        assert fresh.step() == "running_make"
+        assert len(gateway.calls("submit")) == 1
+        assert len(gateway.calls("run")) == 1
+        assert len(gateway.calls("approve")) == 1
+    finally:
+        fresh.close()
+
+
+# G3-14
+
+
+def test_stop_writes_a_stop_record_and_cancels_the_job(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    driver = _driver(project, backend)
+    driver.open()
+    try:
+        assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
+        driver.approve("make", driver.pending_nonce())
+        assert driver.step() == "approved_make"
+        assert driver.step() == "running_make"
+        running = gateway.calls("run")[-1][1]
+        driver.store.stop_path.write_text("stop\n", encoding="utf-8")
+        assert driver.step() == "stopped"
+        assert gateway.calls("stop")[-1][1] == running
+        record = json.loads(
+            (driver.store.round_dir(1) / "record.json").read_text(encoding="utf-8")
+        )
+        assert record["decision"] == "stop"
+    finally:
+        driver.close()
+
+
+# Backend unit tests
+
+
+def test_backend_maps_the_engine_states(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    goal = load_goal(goal_file, project)
+    approval = backend.create_make(goal, _proposal(), 1)
+    for engine_state, expected in (
+        ("candidate", "queued"),
+        ("queued", "queued"),
+        ("running", "running"),
+        ("waiting_job", "running"),
+        ("completed", "completed"),
+        ("failed", "failed"),
+        ("stopped", "failed"),
+    ):
+        gateway.items[approval.work_item]["state"] = engine_state
+        assert backend.status(approval.work_item).state == expected
+
+
+def test_backend_reads_usage_from_the_receipt(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    usage = _usage_from_receipt(
+        {
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "reasoning_tokens": 1,
+                "cache_read_tokens": 2,
+                "cache_write_tokens": 1,
+                "cost_usd": 0.004,
+            }
+        }
+    )
+    assert usage.tokens == 19
+    assert usage.cost_usd == 0.004
+    assert _usage_from_receipt(None) == Usage()
+
+
+def test_backend_reuses_the_work_item_after_a_restart(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    goal = load_goal(goal_file, project)
+    first = backend.create_make(goal, _proposal(), 1)
+    fresh = FrontChangeBackend(
+        project,
+        gateway=gateway,
+        store_root=Path(project) / ".magnolia" / "goals" / "pilot",
+    )
+    second = fresh.create_make(goal, _proposal(), 1)
+    assert second.work_item == first.work_item
+    assert second.nonce == first.nonce
+    assert len(gateway.calls("submit")) == 1
+
+
+def test_backend_fails_when_the_gateway_returns_no_nonce(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    goal = load_goal(goal_file, project)
+    original = gateway.submit
+
+    def no_nonce(lane, request_file, *, source_event_id, root):
+        answer = original(
+            lane, request_file, source_event_id=source_event_id, root=root
+        )
+        return {**answer, "nonce": None}
+
+    gateway.submit = no_nonce
+    with pytest.raises(BackendError, match="nonce"):
+        backend.create_make(goal, _proposal(), 1)
+
+
+def test_the_round_records_the_goal_test_and_the_receipt_usage(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    driver = _driver(project, backend)
+    driver.open()
+    try:
+        assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
+        driver.approve("make", driver.pending_nonce())
+        assert driver.step() == "approved_make"
+        assert driver.step() == "running_make"
+        make_wi = gateway.calls("run")[-1][1]
+        gateway.complete(
+            make_wi,
+            usage={"input_tokens": 100, "output_tokens": 50, "cost_usd": 0.01},
+        )
+        assert driver.step() == "make_done"
+        assert driver.step() == "waiting_apply_approval"
+        driver.approve("apply", driver.pending_nonce())
+        assert driver.step() == "approved_apply"
+        assert driver.step() == "running_apply"
+        Path(project, "src", "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+        apply_wi = [
+            work_item
+            for work_item, item in gateway.items.items()
+            if item["kind"] == "apply"
+        ][0]
+        gateway.complete(
+            apply_wi,
+            usage={"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.002},
+        )
+        assert driver.step() == "apply_done"
+        assert driver.step() == "evaluating"
+        assert driver.step() == "completed"
+        state = driver.store.load_state()
+        assert state["budget_used"]["tokens"] == 165
+        assert round(state["budget_used"]["cost_usd"], 6) == 0.012
+        goal_test = json.loads(
+            (driver.store.round_dir(1) / "goal-test.json").read_text(encoding="utf-8")
+        )
+        assert goal_test["exit"] == 0
+        record = json.loads(
+            (driver.store.round_dir(1) / "record.json").read_text(encoding="utf-8")
+        )
+        assert record["decision"] == "complete"
+        assert record["make"]["work_item"] == make_wi
+        assert record["apply"]["work_item"] == apply_wi
+        assert record["proposal_sha256"]
+    finally:
+        driver.close()
