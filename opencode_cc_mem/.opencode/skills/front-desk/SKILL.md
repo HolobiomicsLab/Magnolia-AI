@@ -1,9 +1,9 @@
 ---
 name: front-desk
 description: How the front session talks to Magnolia project lanes, starts read-only helpers, and relays change jobs. Use in a `magnolia front` session for any request about a project.
-version: 1.1
-last_verified: 2026-11-27
-tags: [front, router, lanes, relay, change-job, depth]
+version: 1.2
+last_verified: 2026-12-02
+tags: [front, router, lanes, relay, change-job, goal, depth]
 ---
 
 # Front desk protocol
@@ -19,6 +19,7 @@ deterministic tools. You never do the mechanics by hand.
 | A read-only investigation | 2 | the `project-reader` subagent |
 | Talk to a project (question, report, review) | 3 | `front say`, then `front wait` |
 | **A change to a project file** | 3b | `front change submit`, then the steps below |
+| **A goal: propose, run, check, repeat** | 3c | `front goal start`, then the goal commands below |
 
 **Depth 2 or talk?** If the human asks you to find out, check, inspect or read
 something, use the helper. If the human asks you to send a message to a lane
@@ -185,6 +186,49 @@ proves the patch. Tell the human this: the patch is checked, not applied.
    `receipt.status` is `rolled_back`, the files are byte for byte what they
    were before the apply. The gate `confirm-rollback` checked the restored
    hashes. Do not roll back a failed apply; there is nothing to restore.
+
+## Goal (depth 3c)
+
+Goal mode chains approved changes under a goal test, a budget and a kill
+ledger. The driver is deterministic; a human approves every make, apply and
+rollback.
+
+| The human wants | Command |
+|---|---|
+| Start a goal | `front goal start --lane P --goal FILE [--goal-id G] [--force]` |
+| See phase, round, budget, last decision, goal test, pending nonce | `front goal status --lane P --goal-id G` |
+| Approve one step | `front goal approve --lane P --goal-id G --round N --step make\|apply\|rollback --nonce N` |
+| Reject one step (the goal continues) | `front goal reject --lane P --goal-id G --round N [--step ...] --reason "..."` |
+| Resume after a crash | `front goal resume --lane P --goal-id G` |
+| Stop the goal and its job | `front goal stop --lane P --goal-id G` |
+| Read the round records and the kill ledger | `front goal log --lane P --goal-id G` |
+
+`goal start` refuses an existing store with exit 2. `--force` archives a
+**finished** store to `goals/<id>.bak-<timestamp>/` and refuses one that is
+still running (exit 3).
+
+`goal status` prints the pending nonce while the phase is
+`waiting_make_approval`, `waiting_apply_approval` or
+`waiting_rollback_approval`. Show that nonce to the human with the exact
+approval command.
+
+**You never approve a goal.** `goal approve` needs a terminal, exactly like
+`front change approve`. Give the human this command:
+
+```text
+cd <the folder that contains router_runner> && python3 -m router_runner.front goal approve --lane P --goal-id G --round N --step make --nonce N
+```
+
+Then, when the human says they approved, run `front goal status` again. The
+approval spawns one `goal_driver --once` run, so the phase moves by itself.
+
+`goal resume` is for a crash or a job that finished while the driver was
+down: run it, then `goal status`. If the job is still running, the one-shot
+run exits and you run `goal resume` again later.
+
+Exit codes: 0 pass; 1 the round, the goal test or the job failed; 2 usage or
+configuration error; 3 refused for safety (no approval, bad nonce, STOP,
+existing store); 5 internal error.
 
 ## Approval
 

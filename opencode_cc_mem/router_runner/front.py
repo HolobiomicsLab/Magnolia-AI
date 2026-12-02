@@ -1290,6 +1290,38 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--work-item", required=True)
         if name == "report":
             command.add_argument("--thread")
+
+    goal = sub.add_parser("goal", help="goal-mode human door")
+    goal_sub = goal.add_subparsers(dest="goal_command", required=True)
+
+    goal_start_cmd = goal_sub.add_parser("start", help="create the store and run Round 0")
+    goal_start_cmd.add_argument("--lane", required=True)
+    goal_start_cmd.add_argument("--goal", required=True, type=Path)
+    goal_start_cmd.add_argument("--goal-id")
+    goal_start_cmd.add_argument("--force", action="store_true")
+
+    goal_status_cmd = goal_sub.add_parser("status", help="the goal summary")
+    goal_status_cmd.add_argument("--lane", required=True)
+    goal_status_cmd.add_argument("--goal-id", required=True)
+
+    goal_approve_cmd = goal_sub.add_parser("approve", help="approve a step; needs a terminal")
+    goal_approve_cmd.add_argument("--lane", required=True)
+    goal_approve_cmd.add_argument("--goal-id", required=True)
+    goal_approve_cmd.add_argument("--round", required=True, type=int)
+    goal_approve_cmd.add_argument("--step", required=True, choices=("make", "apply", "rollback"))
+    goal_approve_cmd.add_argument("--nonce", required=True)
+
+    goal_reject_cmd = goal_sub.add_parser("reject", help="reject a step; the goal continues")
+    goal_reject_cmd.add_argument("--lane", required=True)
+    goal_reject_cmd.add_argument("--goal-id", required=True)
+    goal_reject_cmd.add_argument("--round", required=True, type=int)
+    goal_reject_cmd.add_argument("--step", choices=("make", "apply", "rollback"))
+    goal_reject_cmd.add_argument("--reason", default="")
+
+    for name in ("resume", "stop", "log"):
+        command = goal_sub.add_parser(name)
+        command.add_argument("--lane", required=True)
+        command.add_argument("--goal-id", required=True)
     return parser
 
 
@@ -1316,6 +1348,15 @@ def main(argv: list[str] | None = None) -> int:
             result = status(args.lane)
         elif args.command == "change":
             result = _change_command(args)
+        elif args.command == "goal":
+            from router_runner import front_goal
+
+            try:
+                result = front_goal.dispatch(args)
+            except front_goal.GoalFrontError as exc:
+                print(json.dumps({"error": str(exc), "code": exc.code}))
+                print(str(exc), file=sys.stderr)
+                return exc.code
         else:
             result = close(args.lane)
     except FrontError as exc:
