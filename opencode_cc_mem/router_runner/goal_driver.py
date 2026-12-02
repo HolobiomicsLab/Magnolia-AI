@@ -215,6 +215,10 @@ class GoalStore:
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def clear_decision(self, round_no: int, step: str) -> None:
+        """Drop a decision file so a new Work Item needs a new approval."""
+        self.decision_path(round_no, step).unlink(missing_ok=True)
+
     def load_state(self) -> dict[str, Any]:
         value = json.loads(self.state_path.read_text(encoding="utf-8"))
         return validate_state(value)
@@ -560,7 +564,9 @@ class GoalDriver:
         return state["phase"]
 
     def _step_waiting_make_approval(self, state: dict[str, Any]) -> str:
-        decision = self._consume_decision("make", state["round"])
+        decision = self._consume_decision(
+            "make", state["round"], self._pending_nonce(state)
+        )
         if decision is not None:
             verdict, reason = decision
             if verdict == "approved":
@@ -620,7 +626,9 @@ class GoalDriver:
         return state["phase"]
 
     def _step_waiting_apply_approval(self, state: dict[str, Any]) -> str:
-        decision = self._consume_decision("apply", state["round"])
+        decision = self._consume_decision(
+            "apply", state["round"], self._pending_nonce(state)
+        )
         if decision is not None:
             verdict, reason = decision
             if verdict == "approved":
@@ -726,7 +734,9 @@ class GoalDriver:
         return state["phase"]
 
     def _step_waiting_rollback_approval(self, state: dict[str, Any]) -> str:
-        decision = self._consume_decision("rollback", state["round"])
+        decision = self._consume_decision(
+            "rollback", state["round"], self._pending_nonce(state)
+        )
         if decision is not None:
             state["pending_approval"] = None
             verdict, reason = decision
@@ -1017,6 +1027,8 @@ class GoalDriver:
             state["phase"] = "proposing"
             return state["phase"]
         self._rollback = approval
+        self.store.clear_decision(state["round"], "rollback")
+        self._decision = None
         self._count_job(state)
         state["pending_approval"] = {
             "round": state["round"],
@@ -1029,7 +1041,13 @@ class GoalDriver:
         state["phase"] = "waiting_rollback_approval"
         return state["phase"]
 
-    def _consume_decision(self, step: str, round_no: int) -> tuple[str, str] | None:
+    def _pending_nonce(self, state: Mapping[str, Any]) -> str:
+        pending = state.get("pending_approval") or {}
+        return str(pending.get("nonce", ""))
+
+    def _consume_decision(
+        self, step: str, round_no: int, expected_nonce: str
+    ) -> tuple[str, str] | None:
         if self._decision is not None and self._decision[0] == step:
             _, verdict, reason = self._decision
             self._decision = None
@@ -1037,7 +1055,13 @@ class GoalDriver:
         value = self.store.read_decision(round_no, step)
         if value is None:
             return None
-        return str(value.get("verdict")), str(value.get("reason", ""))
+        verdict = str(value.get("verdict"))
+        if verdict == "approved" and str(value.get("nonce", "")) != expected_nonce:
+            # A stale approval for an earlier Work Item in this round (a
+            # rollback retry) must not approve the current one. G1: no job
+            # without an approval for that exact Work Item.
+            return None
+        return verdict, str(value.get("reason", ""))
 
     def _count_job(self, state: dict[str, Any]) -> None:
         state["budget_used"]["jobs"] += 1

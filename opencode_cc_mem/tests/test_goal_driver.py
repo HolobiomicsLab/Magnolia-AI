@@ -827,6 +827,71 @@ def test_rollback_verification_retries_on_a_mismatch(tmp_path):
         driver.close()
 
 
+def test_stale_rollback_approval_does_not_approve_a_retry(tmp_path):
+    driver, backend, _proposer, _project_dir = _create(
+        tmp_path,
+        apply_scores=[5],
+        goal_overrides={"kill": {"no_progress_rounds": 100, "repeated_failures": 100}},
+    )
+    backend.rollback_fail_once = True
+    driver.open()
+    try:
+        for _ in range(30):
+            phase = driver.step()
+            if phase == "waiting_make_approval":
+                driver.approve("make", driver.pending_nonce())
+            elif phase == "waiting_apply_approval":
+                driver.approve("apply", driver.pending_nonce())
+            elif phase == "waiting_rollback_approval":
+                first_nonce = driver.pending_nonce()
+                driver.approve("rollback", first_nonce)
+                break
+        for _ in range(30):
+            if driver.step() == "waiting_rollback_approval":
+                break
+        state = driver.store.load_state()
+        assert state["phase"] == "waiting_rollback_approval"
+        assert state["pending_approval"]["nonce"] != first_nonce
+        assert not driver.store.decision_path(state["round"], "rollback").is_file()
+        assert driver.step() == "waiting_rollback_approval"
+        rollbacks = [
+            item for item in backend.items.values() if item["step"] == "rollback"
+        ]
+        assert len(rollbacks) == 2
+        assert rollbacks[-1]["state"] == "queued"
+    finally:
+        driver.close()
+
+
+def test_stale_approved_decision_with_another_nonce_is_ignored(tmp_path):
+    driver, backend, _proposer, _project_dir = _create(tmp_path, apply_scores=[5])
+    driver.open()
+    try:
+        for _ in range(20):
+            phase = driver.step()
+            if phase == "waiting_make_approval":
+                driver.approve("make", driver.pending_nonce())
+            elif phase == "waiting_apply_approval":
+                driver.approve("apply", driver.pending_nonce())
+            elif phase == "waiting_rollback_approval":
+                break
+        state = driver.store.load_state()
+        assert state["phase"] == "waiting_rollback_approval"
+        driver.store.write_decision(
+            state["round"], "rollback", "approved", nonce="stale-nonce"
+        )
+        assert driver.step() == "waiting_rollback_approval"
+        rollbacks = [
+            item for item in backend.items.values() if item["step"] == "rollback"
+        ]
+        assert len(rollbacks) == 1
+        assert rollbacks[0]["state"] == "queued"
+        driver.approve("rollback", driver.pending_nonce())
+        assert driver.step() == "approved_rollback"
+    finally:
+        driver.close()
+
+
 def test_float_scores_compare_correctly(tmp_path):
     driver, _backend, _proposer, _project_dir = _create(
         tmp_path,
