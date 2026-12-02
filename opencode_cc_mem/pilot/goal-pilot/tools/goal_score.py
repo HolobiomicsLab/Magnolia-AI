@@ -32,6 +32,11 @@ def main() -> int:
     errors = re.search(r"(\d+) error", text)
     count = int(failed.group(1)) if failed else 0
     count += int(errors.group(1)) if errors else 0
+    if completed.returncode != 0 and count == 0:
+        # pytest failed without a test count (usage error, collection crash,
+        # missing path). A printed 0 would look like the perfect score.
+        sys.stderr.write(text)
+        return completed.returncode
     print(count)
     return 0
 

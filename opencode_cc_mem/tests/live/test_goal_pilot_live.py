@@ -13,15 +13,18 @@ runs the same loop with the real terminal door.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from tests.live.helpers import require_live
 
 require_live()
 
-from pilot.install import install  # noqa: E402
+from pilot.install import TEMPLATE, install  # noqa: E402
 from router_runner.goal_backend import FrontChangeBackend  # noqa: E402
 from router_runner.goal_driver import (  # noqa: E402
     Approval,
@@ -40,6 +43,26 @@ from router_runner.goal_schema import TERMINAL_PHASES  # noqa: E402
 LANE = "goal-pilot"
 PROJECT = install()
 GOAL_FILE = PROJECT / "goal.json"
+
+LANE_SOURCES = (
+    "src/textstats.py",
+    "tests/test_textstats.py",
+    "tools/goal_score.py",
+)
+
+
+@pytest.fixture(autouse=True)
+def _pristine_lane():
+    """Reset the lane sources before each test; keep the goal stores."""
+
+    for relative in LANE_SOURCES:
+        source = TEMPLATE / relative
+        target = PROJECT / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    yield
+
+
 POLL_SECONDS = 5.0
 DEADLINE_SECONDS = 30 * 60
 
@@ -118,9 +141,12 @@ def test_pilot_reaches_the_goal_test_within_the_budget(tmp_path, monkeypatch):
         state = driver.store.load_state()
         assert phase == "completed"
         assert state["goal_test"]["exit"] == 0
-        assert state["budget_used"]["jobs"] <= 18
-        assert state["budget_used"]["tokens"] <= 200_000
-        assert state["budget_used"]["cost_usd"] <= 0.5
+        budget = driver.goal.budget
+        assert state["budget_used"]["jobs"] <= budget.max_jobs
+        assert state["budget_used"]["tokens"] <= budget.max_tokens
+        assert state["budget_used"]["cost_usd"] <= budget.max_cost_usd
+        assert state["best_score"] == 0
+        assert state["best_round"] == state["round"]
         record = driver.store.round_dir(state["round"]) / "record.json"
         assert record.is_file()
     finally:
@@ -214,7 +240,7 @@ class _FailingBackend:
         return Usage()
 
 
-def test_pilot_kill_on_no_progress(tmp_path):
+def test_pilot_kill_on_repeated_failures(tmp_path):
     goal_id = _goal_id("pilot-kill")
     backend = _FailingBackend()
     driver = _driver(goal_id, backend=backend, proposer=_RepeatingProposer())
@@ -297,5 +323,59 @@ def test_pilot_rollback_on_regression(tmp_path):
         assert (PROJECT / "src" / "textstats.py").read_text(
             encoding="utf-8"
         ) == backend.original
+    finally:
+        driver.close()
+
+
+class _NoProgressBackend:
+    """Make and apply complete, but the file never changes."""
+
+    def __init__(self):
+        self.counter = 0
+
+    def _new(self, step):
+        self.counter += 1
+        return Approval(
+            f"wi_{step}_{self.counter}", f"n{self.counter}", f"h{self.counter}", step
+        )
+
+    def create_make(self, goal, proposal, round_no):
+        return self._new("make")
+
+    def create_apply(self, goal, make, patch_sha256, round_no):
+        return self._new("apply")
+
+    def create_rollback(self, goal, apply, round_no):
+        return self._new("rollback")
+
+    def approve_work_item(self, work_item, nonce=None):
+        return None
+
+    def start(self, work_item):
+        return None
+
+    def status(self, work_item):
+        return JobStatus("completed", "completed", f"patch-{self.counter}", None)
+
+    def stop(self, work_item):
+        return None
+
+    def usage(self, work_item):
+        return Usage()
+
+
+def test_pilot_kill_on_no_progress(tmp_path):
+    goal_id = _goal_id("pilot-no-progress")
+    backend = _NoProgressBackend()
+    driver = _driver(goal_id, backend=backend, proposer=_RepeatingProposer())
+    try:
+        phase = _drive(driver, backend)
+        assert phase == "killed"
+        ledger = [
+            json.loads(line)
+            for line in driver.store.kill_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert ledger[-1]["rule"] == "no_progress_rounds"
     finally:
         driver.close()

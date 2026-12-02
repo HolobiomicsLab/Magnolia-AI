@@ -503,8 +503,20 @@ class GoalDriver:
         self._write_round_goal_test(state["round"], result)
         state["goal_test"] = result
         if result["exit"] == 0:
+            metric = result["metric"]
+            if metric is not None:
+                state["best_score"] = metric["value"]
+                state["best_round"] = state["round"]
+            state["files_at_best"] = True
             state["phase"] = "completed"
             state["last_decision"] = "complete"
+            self.store.append_decision(
+                {
+                    "round": state["round"],
+                    "decision": "complete",
+                    "reason": "goal test passed",
+                }
+            )
             self._write_record(state, decision="complete")
             return state["phase"]
         metric = result["metric"]
@@ -706,8 +718,19 @@ class GoalDriver:
         self._write_round_goal_test(state["round"], result)
         state["goal_test"] = result
         if result["exit"] == 0:
+            metric = result["metric"]
+            if metric is not None:
+                self._record_score(state, metric["value"])
+            state["files_at_best"] = True
             state["phase"] = "completed"
             state["last_decision"] = "complete"
+            self.store.append_decision(
+                {
+                    "round": state["round"],
+                    "decision": "complete",
+                    "reason": "goal test passed",
+                }
+            )
             self._write_record(state, decision="complete")
             return state["phase"]
 

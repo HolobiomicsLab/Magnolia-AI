@@ -398,9 +398,36 @@ def test_goal_test_pass_completes(tmp_path):
         assert phases[-1] == "completed"
         assert "apply_done" in phases
         assert proposer.evaluate_calls == 0
-        assert driver.store.load_state()["phase"] == "completed"
+        state = driver.store.load_state()
+        assert state["phase"] == "completed"
+        assert state["best_score"] == 0
+        assert state["best_round"] == state["round"]
+        decisions = [
+            json.loads(line)
+            for line in driver.store.decisions_path.read_text(
+                encoding="utf-8"
+            ).splitlines()
+            if line.strip()
+        ]
+        assert decisions[-1]["decision"] == "complete"
     finally:
         driver.close()
+
+
+def test_a_passing_baseline_sets_best_score_and_complete(tmp_path):
+    driver, _backend, _proposer, _project_dir = _create(tmp_path, value=0)
+    driver.run(once=True)
+    state = driver.store.load_state()
+    assert state["phase"] == "completed"
+    assert state["best_score"] == 0
+    assert state["best_round"] == 0
+    assert state["files_at_best"] is True
+    decisions = [
+        json.loads(line)
+        for line in driver.store.decisions_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert decisions[-1]["decision"] == "complete"
 
 
 def test_goal_test_fail_continues(tmp_path):
