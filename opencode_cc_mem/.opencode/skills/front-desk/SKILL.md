@@ -227,14 +227,15 @@ down: run it, then `goal status`. If the job is still running, the one-shot
 run exits and you run `goal resume` again later.
 
 Exit codes: 0 pass; 1 the round, the goal test or the job failed; 2 usage or
-configuration error; 3 refused for safety (no approval, bad nonce, STOP,
-existing store); 5 internal error.
+configuration error (including an existing store without `--force`); 3 refused
+for safety (no approval, bad nonce, STOP, `--force` on a live store); 5
+internal error.
 
 ## Approval
 
-Approval is a human step. **Do not run `front approve` or
-`front change approve`.** They refuse without a terminal, and your shell has
-none.
+Approval is a human step. **Do not run `front approve`, `front change
+approve` or `front goal approve`.** They refuse without a terminal, and your
+shell has none.
 
 When `front say` returns `approval.required`:
 

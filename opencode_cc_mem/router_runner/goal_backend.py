@@ -442,4 +442,7 @@ def _default_store_root(project: Path) -> Path:
 
 
 def build_backend(project: str | Path) -> FrontChangeBackend:
-    return FrontChangeBackend(project)
+    # The spawn passes --root through this variable; a plain call uses the
+    # default code root.
+    root = os.environ.get("MAGNOLIA_GOAL_ROOT") or None
+    return FrontChangeBackend(project, root=root)

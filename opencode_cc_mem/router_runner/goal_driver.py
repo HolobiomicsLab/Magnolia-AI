@@ -1396,6 +1396,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--goal-id", required=True)
     parser.add_argument("--proposer", required=True, help="module:factory")
     parser.add_argument("--backend", required=True, help="module:factory")
+    parser.add_argument("--evaluator", help="module:factory")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     args = parser.parse_args(argv)
@@ -1403,7 +1404,14 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["MAGNOLIA_GOAL_ID"] = args.goal_id
     proposer = _load(args.proposer, project)
     backend = _load(args.backend, project)
-    driver = GoalDriver(project, args.goal_id, proposer=proposer, backend=backend)
+    evaluator = _load(args.evaluator, project) if args.evaluator else None
+    driver = GoalDriver(
+        project,
+        args.goal_id,
+        proposer=proposer,
+        evaluator=evaluator,
+        backend=backend,
+    )
     return driver.run(once=args.once, interval=args.interval)
 
 

@@ -32,7 +32,7 @@ from typing import Any, Mapping
 from router_runner import front
 from router_runner.goal_backend import FrontChangeBackend
 from router_runner.goal_driver import GoalDriver, GoalStore
-from router_runner.goal_propose import GoalProposer
+from router_runner.goal_propose import GoalEvaluator, GoalProposer
 from router_runner.goal_schema import TERMINAL_PHASES, GoalError, load_goal
 
 STEPS = ("make", "apply", "rollback")
@@ -93,14 +93,62 @@ def _proposer_for(project: Path, store: GoalStore, proposer: Any = None) -> Any:
     return GoalProposer(project, store_root=store.root)
 
 
-def _driver(project: Path, goal_id: str, *, proposer: Any, backend: Any):
+def _evaluator_for(project: Path, evaluator: Any = None) -> Any:
+    if evaluator is not None:
+        return evaluator
+    return GoalEvaluator(project)
+
+
+def _driver(
+    project: Path, goal_id: str, *, proposer: Any, backend: Any, evaluator: Any = None
+):
     return GoalDriver(
-        project, goal_id, proposer=proposer, evaluator=None, backend=backend
+        project,
+        goal_id,
+        proposer=proposer,
+        evaluator=evaluator,
+        backend=backend,
     )
 
 
 def _state(store: GoalStore) -> dict[str, Any]:
     return store.load_state()
+
+
+def _round_key(path: Path) -> int:
+    try:
+        return int(path.parent.name)
+    except ValueError:
+        return 0
+
+
+def _round_work_items(store: GoalStore, state: Mapping[str, Any]) -> list[str]:
+    """The Work Items of the current round that could still run."""
+
+    phase = state["phase"]
+    steps: list[str] = []
+    if phase.startswith(RUNNING):
+        steps.append(phase[len(RUNNING) :].split("_")[0])
+    elif phase.startswith("approved_"):
+        steps.append(phase[len("approved_") :])
+    elif phase.startswith(WAITING):
+        pending = state.get("pending_approval") or {}
+        step = pending.get("step")
+        if isinstance(step, str):
+            steps.append(step)
+    items: list[str] = []
+    for step in steps:
+        path = store.round_dir(state["round"]) / f"{step}-approval.json"
+        if not path.is_file():
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        work_item = value.get("work_item")
+        if isinstance(work_item, str) and work_item:
+            items.append(work_item)
+    return items
 
 
 # --------------------------------------------------------------------------
@@ -115,6 +163,7 @@ def goal_start(
     force: bool = False,
     root: str | Path | None = None,
     proposer: Any = None,
+    evaluator: Any = None,
     backend: Any = None,
 ) -> dict[str, Any]:
     project = _project(root, lane)
@@ -136,11 +185,20 @@ def goal_start(
         archived = store.root.with_name(f"{goal_id}.bak-{front._stamp()}")
         store.root.rename(archived)
     proposer = _proposer_for(project, store, proposer)
+    evaluator = _evaluator_for(project, evaluator)
     backend = _backend_for(project, store, backend, root)
-    driver = GoalDriver.create(
-        project, goal_id, goal_file, proposer=proposer, backend=backend
-    )
-    driver.run(once=True)
+    try:
+        driver = GoalDriver.create(
+            project,
+            goal_id,
+            goal_file,
+            proposer=proposer,
+            evaluator=evaluator,
+            backend=backend,
+        )
+        driver.run(once=True)
+    except GoalError as exc:
+        raise GoalFrontError(str(exc), 3) from exc
     state = _state(store)
     return {
         "goal_id": goal_id,
@@ -171,6 +229,7 @@ def goal_status(
         "best_round": state.get("best_round"),
         "last_decision": state.get("last_decision"),
         "goal_test": state.get("goal_test"),
+        "files_at_best": state.get("files_at_best"),
         "pending": None,
     }
     if state["phase"].startswith(WAITING) and pending is not None:
@@ -179,6 +238,7 @@ def goal_status(
             "step": pending.get("step"),
             "work_item": pending.get("work_item"),
             "nonce": pending.get("nonce"),
+            "content_hash": pending.get("content_hash"),
         }
     return answer
 
@@ -234,7 +294,7 @@ def goal_approve(
     except GoalError as exc:
         raise GoalFrontError(str(exc), 3) from exc
     if spawn and not store.stop_path.exists():
-        spawn_once(project, goal_id)
+        spawn_once(project, goal_id, root=root)
     return {
         "goal_id": goal_id,
         "round": round_no,
@@ -276,7 +336,7 @@ def goal_reject(
     except GoalError as exc:
         raise GoalFrontError(str(exc), 3) from exc
     if spawn and not store.stop_path.exists():
-        spawn_once(project, goal_id)
+        spawn_once(project, goal_id, root=root)
     return {"goal_id": goal_id, "round": round_no, "step": step, "rejected": True}
 
 
@@ -295,7 +355,7 @@ def goal_resume(
     store = _store(project, goal_id)
     if store.stop_path.exists():
         raise GoalFrontError("the goal is stopped; resume is refused", 3)
-    pid = spawn_once(project, goal_id) if spawn else None
+    pid = spawn_once(project, goal_id, root=root) if spawn else None
     return {"goal_id": goal_id, "started": spawn, "pid": pid}
 
 
@@ -312,15 +372,22 @@ def goal_stop(
     backend = _backend_for(project, store, backend, root)
     driver = _driver(project, goal_id, proposer=_NullAdapter(), backend=backend)
     driver.stop()  # writes STOP; it holds no driver lock
-    stopped = None
-    if state["phase"].startswith(RUNNING):
-        step = state["phase"][len(RUNNING) :].split("_")[0]
-        approval_path = store.round_dir(state["round"]) / f"{step}-approval.json"
-        if approval_path.is_file():
-            approval = json.loads(approval_path.read_text(encoding="utf-8"))
-            stopped = approval.get("work_item")
-            backend.stop(stopped)
-    return {"goal_id": goal_id, "stopped": True, "work_item": stopped}
+    stopped: list[str] = []
+    for work_item in _round_work_items(store, state):
+        try:
+            status = backend.status(work_item)
+        except Exception:
+            continue
+        if status.state in {"completed", "failed"}:
+            continue
+        try:
+            # A candidate cannot be stopped (the engine forbids it) and cannot
+            # run either; a queued or running item must be halted.
+            backend.stop(work_item)
+        except Exception:
+            continue
+        stopped.append(work_item)
+    return {"goal_id": goal_id, "stopped": True, "work_items": stopped}
 
 
 def goal_log(
@@ -329,7 +396,7 @@ def goal_log(
     project = _project(root, lane)
     store = _store(project, goal_id)
     records = []
-    for path in sorted(store.rounds.glob("*/record.json")):
+    for path in sorted(store.rounds.glob("*/record.json"), key=_round_key):
         try:
             records.append(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -363,6 +430,8 @@ def spawn_once(
         "MAGNOLIA_GOAL_ID": goal_id,
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    if root is not None:
+        environment["MAGNOLIA_GOAL_ROOT"] = str(root)
     with log.open("ab") as handle:
         process = subprocess.Popen(
             [
@@ -377,6 +446,8 @@ def spawn_once(
                 "router_runner.goal_propose:build_proposer",
                 "--backend",
                 "router_runner.goal_backend:build_backend",
+                "--evaluator",
+                "router_runner.goal_propose:build_evaluator",
                 "--once",
             ],
             cwd=str(front.CODE_ROOT),

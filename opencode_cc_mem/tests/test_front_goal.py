@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import sys
 from pathlib import Path
@@ -230,6 +231,8 @@ def test_goal_status_reports_phase_round_budget_last_decision_goal_test(tmp_path
     assert status["budget_used"]["jobs"] == 1
     assert status["goal_test"]["exit"] == 1
     assert "best_score" in status
+    assert status["files_at_best"] is True
+    assert status["pending"]["content_hash"]
 
 
 # G4-3 and G4-8
@@ -363,13 +366,38 @@ def test_goal_stop_stops_the_goal_without_the_driver_lock(tmp_path):
         backend=backend,
         spawn=False,
     )
-    GoalDriver(project, "pilot", proposer=FakeProposer(), backend=backend).run(
-        once=True
+    store = Path(project) / ".magnolia" / "goals" / "pilot"
+    driver = GoalDriver(project, "pilot", proposer=_proposer, backend=backend)
+    driver.open()  # hold both locks while `goal stop` runs
+    try:
+        for _ in range(6):
+            if driver.step() == "running_make":
+                break
+        answer = front_goal.goal_stop("pilot", "pilot", root=tmp_path, backend=backend)
+        assert (store / "STOP").is_file()
+        assert answer["work_items"]
+        assert answer["work_items"][0] in backend.stopped
+    finally:
+        driver.close()
+
+
+def test_goal_stop_stops_a_queued_work_item(tmp_path):
+    _project_dir, _goal_file_path, backend, _proposer, _answer = _started(tmp_path)
+    status = front_goal.goal_status("pilot", "pilot", root=tmp_path)
+    front_goal.goal_approve(
+        "pilot",
+        "pilot",
+        1,
+        "make",
+        status["pending"]["nonce"],
+        root=tmp_path,
+        require_terminal=False,
+        backend=backend,
+        spawn=False,
     )
     answer = front_goal.goal_stop("pilot", "pilot", root=tmp_path, backend=backend)
-    store = Path(project) / ".magnolia" / "goals" / "pilot"
-    assert (store / "STOP").is_file()
-    assert answer["work_item"] in backend.stopped
+    assert answer["work_items"] == [status["pending"]["work_item"]]
+    assert backend.stopped == [status["pending"]["work_item"]]
 
 
 # G4-7
@@ -519,3 +547,113 @@ def test_approve_after_stop_is_refused(tmp_path):
             spawn=False,
         )
     assert error.value.code == 3
+
+
+def test_goal_resume_spawns_and_refuses_under_stop(tmp_path, monkeypatch):
+    project, _goal_file_path, _backend, _proposer, _answer = _started(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        front_goal,
+        "spawn_once",
+        lambda project_dir, goal_id, **kw: calls.append((goal_id, kw.get("root"))),
+    )
+    answer = front_goal.goal_resume("pilot", "pilot", root=tmp_path)
+    assert answer["started"] is True
+    assert calls and calls[0][0] == "pilot"
+    store = Path(project) / ".magnolia" / "goals" / "pilot"
+    (store / "STOP").write_text("stop\n", encoding="utf-8")
+    with pytest.raises(front_goal.GoalFrontError, match="stopped") as error:
+        front_goal.goal_resume("pilot", "pilot", root=tmp_path)
+    assert error.value.code == 3
+
+
+def test_goal_reject_with_a_step_and_under_stop(tmp_path, monkeypatch):
+    project, _goal_file_path, backend, _proposer, _answer = _started(tmp_path)
+    front_goal.goal_reject(
+        "pilot",
+        "pilot",
+        1,
+        step="make",
+        reason="no",
+        root=tmp_path,
+        backend=backend,
+        spawn=False,
+    )
+    store = Path(project) / ".magnolia" / "goals" / "pilot"
+    decision = json.loads(
+        (store / "rounds" / "1" / "make-decision.json").read_text(encoding="utf-8")
+    )
+    assert decision["verdict"] == "rejected"
+    (store / "STOP").write_text("stop\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(front_goal, "spawn_once", lambda *a, **k: calls.append(a))
+    front_goal.goal_reject(
+        "pilot",
+        "pilot",
+        1,
+        step="make",
+        reason="again",
+        root=tmp_path,
+        backend=backend,
+        spawn=True,
+    )
+    assert calls == []
+
+
+def test_goal_start_refuses_when_another_goal_is_active(tmp_path):
+    project, goal_file, backend, proposer, _answer = _started(tmp_path)
+    active = Path(project) / ".magnolia" / "goals" / "active.lock"
+    handle = active.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(front_goal.GoalFrontError) as error:
+            front_goal.goal_start(
+                "pilot",
+                goal_file,
+                goal_id="second",
+                root=tmp_path,
+                proposer=proposer,
+                backend=backend,
+            )
+        assert error.value.code == 3
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+def test_the_evaluator_is_wired_into_the_driver(tmp_path):
+    from router_runner.goal_propose import GoalEvaluator
+
+    project, _goal_file_path, backend, proposer, _answer = _started(tmp_path)
+    built = front_goal._evaluator_for(project)
+    assert isinstance(built, GoalEvaluator)
+    sentinel = object()
+    driver = front_goal._driver(
+        project,
+        "pilot",
+        proposer=proposer,
+        backend=backend,
+        evaluator=sentinel,
+    )
+    assert driver.evaluator is sentinel
+
+
+def test_spawn_once_passes_the_evaluator_and_the_root(tmp_path, monkeypatch):
+    project = _project(tmp_path)
+    captured = {}
+
+    class Dummy:
+        pid = 4242
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        return Dummy()
+
+    monkeypatch.setattr(front_goal.subprocess, "Popen", fake_popen)
+    pid = front_goal.spawn_once(project, "pilot", root=tmp_path)
+    assert pid == 4242
+    assert "--evaluator" in captured["argv"]
+    assert "router_runner.goal_propose:build_evaluator" in captured["argv"]
+    assert captured["env"]["MAGNOLIA_GOAL_ROOT"] == str(tmp_path)
+    assert captured["env"]["MAGNOLIA_GOAL_ID"] == "pilot"
