@@ -58,9 +58,10 @@ PROPOSAL_SYSTEM_PROMPT = (
     'GOAL.md. Never propose a new file. "verify" is an argv array with no '
     "shell syntax.\n"
     '"verify" runs in a temporary copy that holds only the target files, so it '
-    "cannot run the project's tests: use a syntax check of the target, for "
-    'example ["python", "-m", "py_compile", "src/app.py"], or ["python", "-c", '
-    '"pass"]. The goal test verifies the real project after the apply.\n'
+    "cannot run the project's tests. Use a syntax check of the target, for "
+    'example ["python", "-m", "py_compile", "src/app.py"]. Never use "-c": a '
+    "-c script with a semicolon or a newline is refused. The goal test "
+    "verifies the real project after the apply.\n"
     '"read_only" is a list of concrete existing files or directories, never a '
     'glob: write "tests/test_textstats.py", not "tests/**".\n'
     "A change job needs room to read files and edit: use max_tokens 100000, "
