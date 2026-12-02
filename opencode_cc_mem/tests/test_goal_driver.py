@@ -1394,3 +1394,59 @@ def test_make_patch_is_passed_to_apply(tmp_path):
         assert apply["patch_sha256"] == make["patch_sha256"]
     finally:
         driver.close()
+
+
+def test_stop_from_sentinel_halts_the_running_job(tmp_path):
+    driver, backend, _proposer, _project_dir = _create(
+        tmp_path, apply_scores=[0], auto_complete=False
+    )
+    driver.open()
+    try:
+        for _ in range(20):
+            phase = driver.step()
+            if phase == "waiting_make_approval":
+                driver.approve("make", driver.pending_nonce())
+            elif phase == "running_make":
+                break
+        assert phase == "running_make"
+        work_item = driver._active_work_item
+        assert work_item is not None
+        driver.store.stop_path.write_text("stop\n", encoding="utf-8")
+        assert driver.step() == "stopped"
+        assert backend.items[work_item]["state"] == "failed"
+        assert backend.items[work_item]["outcome"] == "stopped"
+    finally:
+        driver.close()
+
+
+def test_a_rejected_rollback_survives_a_fresh_driver(tmp_path):
+    driver, backend, proposer, project = _create(
+        tmp_path,
+        apply_scores=[5],
+        goal_overrides={"kill": {"no_progress_rounds": 100}},
+    )
+    driver.open()
+    try:
+        for _ in range(30):
+            phase = driver.step()
+            if phase == "waiting_make_approval":
+                driver.approve("make", driver.pending_nonce())
+            elif phase == "waiting_apply_approval":
+                driver.approve("apply", driver.pending_nonce())
+            elif phase == "waiting_rollback_approval":
+                driver.reject("rollback", "keep the score")
+                break
+        assert driver.step() == "recorded"
+    finally:
+        driver.close()
+
+    fresh = GoalDriver(project, "pilot", proposer=proposer, backend=backend)
+    fresh.open()
+    try:
+        assert fresh.step() == "proposing"
+        record = json.loads(
+            (fresh.store.round_dir(1) / "record.json").read_text(encoding="utf-8")
+        )
+        assert record["decision"] == "rejected"
+    finally:
+        fresh.close()

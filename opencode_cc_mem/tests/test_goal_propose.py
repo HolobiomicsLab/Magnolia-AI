@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from router_runner.goal_driver import (
+    AdapterError,
     Approval,
     Evaluation,
     GoalDriver,
@@ -20,9 +21,11 @@ from router_runner.goal_driver import (
 from router_runner.goal_propose import (
     GoalEvaluator,
     GoalProposer,
+    latest_goal_test_output,
     memory_entries,
     parse_evaluation,
     parse_proposal,
+    read_run_events,
     render_proposal_prompt,
 )
 from router_runner.goal_schema import TERMINAL_PHASES, GoalError, load_goal
@@ -316,6 +319,19 @@ def test_proposal_budget_must_fit_the_remaining_budget(tmp_path):
                 ),
                 state,
             )
+        state["budget_used"]["cost_usd"] = 0.0
+        state["budget_used"]["wall_minutes"] = 119.5
+        with pytest.raises(GoalError, match="remaining goal budget"):
+            driver.triage_proposal(
+                _proposal(
+                    budget={
+                        "max_tokens": 1000,
+                        "max_wall_minutes": 20,
+                        "max_cost_usd": 0.1,
+                    }
+                ),
+                state,
+            )
     finally:
         driver.close()
 
@@ -478,6 +494,8 @@ def test_proposer_context_includes_read_only_memory(tmp_path):
         assert "UNIQUE-MEMORY-TOKEN" in prompt
         assert "A prior lesson" in prompt
         assert "read-only" in prompt.lower()
+        assert "bounded_change" in prompt
+        assert "max_tokens" in prompt
         assert GoalProposer(project).agent == "project-reader"
         # The memory read leaves the entry byte-identical.
         assert "UNIQUE-MEMORY-TOKEN" in entry.read_text(encoding="utf-8")
@@ -514,5 +532,161 @@ def test_evaluation_schema_is_strict_and_advisory(tmp_path):
         assert evaluation.summary == "one step left"
         assert evaluation.usage.tokens == 10
         assert "score" in seen["prompt"]
+    finally:
+        driver.close()
+
+
+# Review fixes (2026-12-02): the real event stream, the prompt rules, the
+# exit-code-only goal, the Round 0 output, and the usage on a parse failure.
+
+
+def test_read_run_events_sums_multi_step_usage():
+    stream = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "text",
+                    "sessionID": "s1",
+                    "part": {"type": "text", "messageID": "m1", "text": '{"kind":'},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "text",
+                    "sessionID": "s1",
+                    "part": {
+                        "type": "text",
+                        "messageID": "m1",
+                        "text": '"bounded_change"}',
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "step-finish",
+                    "part": {
+                        "type": "step-finish",
+                        "cost": 0.001,
+                        "tokens": {
+                            "input": 10,
+                            "output": 5,
+                            "reasoning": 1,
+                            "cache": {"read": 2, "write": 0},
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "step-finish",
+                    "part": {
+                        "type": "step-finish",
+                        "cost": 0.002,
+                        "tokens": {
+                            "input": 4,
+                            "output": 3,
+                            "reasoning": 0,
+                            "cache": {"read": 0, "write": 1},
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    text, usage = read_run_events(stream)
+    assert json.loads(text) == {"kind": "bounded_change"}
+    assert usage.tokens == 26
+    assert usage.cost_usd == 0.003
+
+
+def test_read_run_events_fails_closed_on_an_error_event():
+    stream = json.dumps({"type": "error", "error": {"message": "boom"}})
+    with pytest.raises(GoalError, match="reported an error"):
+        read_run_events(stream)
+
+
+def test_read_run_events_fails_closed_on_text_without_usage():
+    stream = json.dumps(
+        {
+            "type": "text",
+            "part": {"type": "text", "messageID": "m1", "text": "hello"},
+        }
+    )
+    with pytest.raises(GoalError, match="no usage events"):
+        read_run_events(stream)
+
+
+def test_proposer_prompt_handles_an_exit_code_only_goal(tmp_path):
+    project = _project(tmp_path)
+    value = _goal()
+    del value["goal_test"]["metric"]
+    del value["goal_test"]["score_argv"]
+    goal_file = project / "goal.json"
+    goal_file.write_text(json.dumps(value), encoding="utf-8")
+    goal = load_goal(goal_file, project)
+    prompt = render_proposal_prompt(
+        goal, {"round": 1, "budget_used": {}, "phase": "proposing"}, []
+    )
+    assert "exit code" in prompt
+
+
+def test_proposer_prompt_carries_the_latest_goal_test_output(tmp_path):
+    driver, _project_dir = _driver(tmp_path)
+    driver.open()
+    try:
+        round_dir = driver.store.round_dir(0)
+        round_dir.mkdir(parents=True, exist_ok=True)
+        (round_dir / "goal-test.stdout.log").write_text(
+            "FAILED tests/test_app.py::test_value\n", encoding="utf-8"
+        )
+        state = driver.store.load_state()
+        state["goal_test"] = {
+            "attempts": 1,
+            "exit": 1,
+            "metric": None,
+            "stdout": "rounds/0/goal-test.stdout.log",
+            "stderr": "rounds/0/goal-test.stderr.log",
+        }
+        logs = latest_goal_test_output(driver.store.root, state)
+        assert "FAILED tests/test_app.py::test_value" in logs
+        prompt = render_proposal_prompt(driver.goal, state, [], "", logs)
+        assert "FAILED tests/test_app.py::test_value" in prompt
+        assert "last exit 1" in prompt
+    finally:
+        driver.close()
+
+
+def test_usage_is_charged_when_the_proposal_does_not_parse(tmp_path):
+    project = _project(tmp_path)
+    goal_file = project / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    goal = load_goal(goal_file, project)
+    spent = Usage(tokens=123, cost_usd=0.01, wall_minutes=1.0)
+    proposer = GoalProposer(project, runner=lambda *args: ("not json", spent))
+    with pytest.raises(AdapterError) as info:
+        proposer.propose(
+            goal, {"round": 1, "budget_used": {}, "phase": "proposing"}, []
+        )
+    assert info.value.usage is not None
+    assert info.value.usage.tokens == 123
+
+    class FailingProposer:
+        def propose(self, goal, state, records):
+            raise AdapterError("the model returned invalid JSON", spent)
+
+        def evaluate(self, goal, state, result):
+            return Evaluation()
+
+    driver, _project_dir = _driver(tmp_path, proposer=FailingProposer())
+    driver.open()
+    try:
+        for _ in range(20):
+            if driver.step() == "proposing":
+                break
+        driver.step()
+        after = driver.store.load_state()
+        assert after["budget_used"]["tokens"] == 123
+        assert after["budget_used"]["cost_usd"] == 0.01
+        assert after["counters"]["repeated_failures"] == 1
     finally:
         driver.close()

@@ -289,6 +289,17 @@ class ScoreError(GoalError):
     """The score command's output is not a usable number."""
 
 
+class AdapterError(GoalError):
+    """An adapter failure that may still have spent tokens.
+
+    The usage is charged to the goal budget even when the round fails.
+    """
+
+    def __init__(self, message: str, usage: "Usage | None" = None):
+        super().__init__(message)
+        self.usage = usage
+
+
 class GoalDriver:
     def __init__(
         self,
@@ -318,7 +329,6 @@ class GoalDriver:
         self._make_patch: str | None = None
         self._apply: Approval | None = None
         self._rollback: Approval | None = None
-        self._rejected_rollback = False
 
     @classmethod
     def create(
@@ -415,6 +425,13 @@ class GoalDriver:
     # -- the state machine --------------------------------------------
 
     def _stop_from_sentinel(self, state: dict[str, Any]) -> str:
+        # A file-only STOP must also halt a job started by this driver.
+        if self._active_work_item is not None:
+            try:
+                self.backend.stop(self._active_work_item)
+            except Exception:
+                pass
+            self._active_work_item = None
         state["pending_approval"] = None
         state["phase"] = "stopped"
         state["last_decision"] = "stop"
@@ -519,6 +536,7 @@ class GoalDriver:
         try:
             proposal = self.proposer.propose(self.goal, state, self.store.records())
         except Exception as exc:  # adapter failure is a failed round
+            self._charge_adapter_failure(state, exc)
             return self._fail_round(state, f"proposer failed: {exc}")
         self._add_usage(state, proposal.usage)
         try:
@@ -692,7 +710,8 @@ class GoalDriver:
             return state["phase"]
         try:
             evaluation = self.evaluator.evaluate(self.goal, state, result)
-        except Exception:
+        except Exception as exc:
+            self._charge_adapter_failure(state, exc)
             evaluation = None
         if evaluation is not None:
             self._add_usage(state, evaluation.usage)
@@ -750,7 +769,6 @@ class GoalDriver:
                     state["best_round"] = state["round"]
                 state["files_at_best"] = True
                 state["last_decision"] = "rejected"
-                self._rejected_rollback = True
                 self.store.append_decision(
                     {
                         "round": state["round"],
@@ -814,9 +832,8 @@ class GoalDriver:
         return state["phase"]
 
     def _step_recorded(self, state: dict[str, Any]) -> str:
-        if self._rejected_rollback:
+        if state.get("last_decision") == "rejected":
             self._write_record(state, decision="rejected")
-            self._rejected_rollback = False
         else:
             self._write_record(state, decision="continue")
             self.store.append_decision(
@@ -859,10 +876,15 @@ class GoalDriver:
         used = state.get("budget_used") or {}
         remaining = {
             "max_tokens": self.goal.budget.max_tokens - int(used.get("tokens", 0)),
-            "max_wall_minutes": self.goal.budget.max_wall_minutes
-            - float(used.get("wall_minutes", 0.0)),
-            "max_cost_usd": self.goal.budget.max_cost_usd
-            - float(used.get("cost_usd", 0.0)),
+            "max_wall_minutes": round(
+                self.goal.budget.max_wall_minutes
+                - float(used.get("wall_minutes", 0.0)),
+                6,
+            ),
+            "max_cost_usd": round(
+                self.goal.budget.max_cost_usd - float(used.get("cost_usd", 0.0)),
+                6,
+            ),
         }
         for name, value in (
             ("max_tokens", change.max_tokens),
@@ -1029,9 +1051,9 @@ class GoalDriver:
         if self._kill_check(state):
             return state["phase"]
         self._write_record(state, decision="continue")
+        state["round"] += 1
         if state["round"] > self.goal.budget.max_rounds:
             return self._stop_for_budget(state, "round cap")
-        state["round"] += 1
         state["phase"] = "proposing"
         return state["phase"]
 
@@ -1091,6 +1113,15 @@ class GoalDriver:
             # without an approval for that exact Work Item.
             return None
         return verdict, str(value.get("reason", ""))
+
+    def _charge_adapter_failure(
+        self, state: dict[str, Any], exc: BaseException
+    ) -> None:
+        """Charge a failed adapter call's usage: tokens are spent either way."""
+
+        usage = getattr(exc, "usage", None)
+        if isinstance(usage, Usage):
+            self._add_usage(state, usage)
 
     def _count_job(self, state: dict[str, Any]) -> None:
         state["budget_used"]["jobs"] += 1
@@ -1355,6 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     args = parser.parse_args(argv)
     project = args.project_dir.resolve()
+    os.environ["MAGNOLIA_GOAL_ID"] = args.goal_id
     proposer = _load(args.proposer, project)
     backend = _load(args.backend, project)
     driver = GoalDriver(project, args.goal_id, proposer=proposer, backend=backend)

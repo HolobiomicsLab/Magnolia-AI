@@ -20,7 +20,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from router_runner.goal_driver import Evaluation, Proposal, Usage
+from campaign_runner.workers import parse_run_events
+
+from router_runner.goal_driver import (
+    AdapterError,
+    Evaluation,
+    Proposal,
+    Usage,
+)
 from router_runner.goal_schema import Goal, GoalError
 
 READ_ONLY_AGENT = "project-reader"
@@ -30,6 +37,7 @@ MEMORY_CHARS = 6000
 MEMORY_ENTRIES = 8
 RECORD_LIMIT = 3
 RECORD_CHARS = 2500
+LOG_CHARS = 2500
 PROPOSAL_KEYS = frozenset({"kind", "request"})
 EVALUATION_KEYS = frozenset({"summary"})
 PILOT_KIND = "bounded_change"
@@ -86,6 +94,10 @@ def memory_entries(
     blocks: list[str] = []
     used = 0
     for path in reversed(files[-entries:]):
+        if path.is_symlink():
+            # A symlink could pull a file from outside the project into the
+            # prompt; only real entry files are read.
+            continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -130,6 +142,7 @@ def render_proposal_prompt(
     state: Mapping[str, Any],
     records: list[Mapping[str, Any]],
     memory: str = "",
+    logs: str = "",
 ) -> str:
     """The full proposer prompt. Deterministic: same inputs, same text."""
 
@@ -138,13 +151,24 @@ def render_proposal_prompt(
     remaining_wall = goal.budget.max_wall_minutes - float(used.get("wall_minutes", 0.0))
     remaining_cost = goal.budget.max_cost_usd - float(used.get("cost_usd", 0.0))
     metric = goal.goal_test.metric
+    if metric is None:
+        metric_line = "metric: none (the goal-test exit code decides)"
+    else:
+        metric_line = (
+            f"metric: {metric.name}; direction: {metric.direction}; "
+            f"target: {metric.target}"
+        )
     parts = [
+        PROPOSAL_SYSTEM_PROMPT,
+        "",
         "GOAL",
         goal.goal,
         "",
         "ROUND",
         f"round {state.get('round')} of at most {goal.budget.max_rounds}; "
         f"best score {state.get('best_score')}; "
+        f"best round {state.get('best_round')}; "
+        f"files at best {state.get('files_at_best')}; "
         f"phase {state.get('phase')}",
         "",
         "ALLOWED TARGETS (existing files you may edit)",
@@ -158,8 +182,15 @@ def render_proposal_prompt(
         "",
         "GOAL TEST",
         f"command: {' '.join(goal.goal_test.argv)}",
-        f"metric: {metric.name}; direction: {metric.direction}; "
-        f"target: {metric.target}",
+        metric_line,
+    ]
+    goal_test = state.get("goal_test") or {}
+    if goal_test:
+        parts += [
+            f"last exit {goal_test.get('exit')}; "
+            f"attempts {goal_test.get('attempts')}",
+        ]
+    parts += [
         "",
         "REMAINING BUDGET",
         f"tokens {max(0, remaining_tokens)}; "
@@ -169,6 +200,8 @@ def render_proposal_prompt(
     recent = _recent_records(records)
     if recent:
         parts += ["", "PREVIOUS ROUNDS (oldest first)", recent]
+    if logs:
+        parts += ["", "LATEST GOAL-TEST OUTPUT (tail)", logs]
     if memory:
         parts += [
             "",
@@ -193,6 +226,8 @@ def render_evaluation_prompt(
 
     metric = result.get("metric")
     parts = [
+        EVALUATION_SYSTEM_PROMPT,
+        "",
         "GOAL",
         goal.goal,
         "",
@@ -210,6 +245,44 @@ def render_evaluation_prompt(
         'One JSON object with exactly the key "summary". No prose.',
     ]
     return "\n".join(parts)
+
+
+def latest_goal_test_output(
+    store_root: str | Path | None,
+    state: Mapping[str, Any],
+    *,
+    limit: int = LOG_CHARS,
+) -> str:
+    """A bounded tail of the latest goal-test stdout and stderr logs.
+
+    Round 1's proposer cannot run the tests and cannot read `.magnolia/**`, so
+    the failure output is its only view of what broke.
+    """
+
+    if store_root is None:
+        return ""
+    root = Path(store_root)
+    goal_test = state.get("goal_test") or {}
+    blocks: list[str] = []
+    for key in ("stdout", "stderr"):
+        relative = goal_test.get(key)
+        if not isinstance(relative, str) or not relative:
+            continue
+        path = (root / relative).resolve()
+        try:
+            path.relative_to(root.resolve())
+        except ValueError:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+        if len(text) > limit:
+            text = "..." + text[-limit:]
+        blocks.append(f"[{key}]\n{text}")
+    return "\n".join(blocks)
 
 
 def _recent_records(records: list[Mapping[str, Any]]) -> str:
@@ -240,6 +313,9 @@ def parse_proposal(text: str) -> Mapping[str, Any]:
     missing = sorted(PROPOSAL_KEYS - set(value))
     if missing:
         raise GoalError("the proposal is missing field(s): " + ", ".join(missing))
+    kind = value.get("kind")
+    if not isinstance(kind, str) or not kind.strip():
+        raise GoalError("proposal.kind must be a non-empty string")
     if not isinstance(value.get("request"), Mapping):
         raise GoalError("proposal.request must be a JSON object")
     return value
@@ -317,7 +393,9 @@ def run_read_only_agent(
         "MAGNOLIA_OPENCODE_V2_BIN",
         os.path.expanduser("~/.local/share/magnolia-v2/bin/opencode"),
     )
-    database = os.path.expanduser("~/.local/share/opencode/opencode-v2.db")
+    database = os.environ.get(
+        "OPENCODE_DB", os.path.expanduser("~/.local/share/opencode/opencode-v2.db")
+    )
     started = time.monotonic()
     # --standalone gives this one-shot call its own private server (see
     # evaluator.py); without it a shared background service may keep the
@@ -349,66 +427,63 @@ def run_read_only_agent(
             f"the {agent} run failed with exit {completed.returncode}: "
             f"{(completed.stderr or '').strip()[:400]}"
         )
-    text, usage = _read_json_events(completed.stdout)
+    text, usage = read_run_events(completed.stdout)
     return text, Usage(
-        tokens=usage[0],
-        cost_usd=usage[1],
+        tokens=usage.tokens,
+        cost_usd=usage.cost_usd,
         wall_minutes=elapsed,
     )
 
 
-def _read_json_events(stdout: str) -> tuple[str, tuple[int, float]]:
-    """The last assistant text plus the usage the CLI reports.
+def read_run_events(stdout: str) -> tuple[str, Usage]:
+    """The final text and the summed usage from one `--format json` stream.
 
-    `opencode run --format json` streams one JSON object per line. The last
-    assistant message carries the text; the last object that has a `cost` or a
-    `tokens` block carries the usage. A format change gives zeros, never a
-    crash: the wall time is always measured.
+    The parser is `campaign_runner.workers.parse_run_events`, the one the
+    campaign worker already uses; a second parser would drift. A run that
+    reports an error fails closed. A run that returns text without any usage
+    event also fails closed: a silent zero would let a token or dollar cap
+    stop firing while the wall clock keeps spending.
     """
 
-    text = ""
-    tokens = 0
-    cost = 0.0
-    for line in (stdout or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        for node in _walk(value):
-            chunk = _assistant_text(node)
-            if chunk:
-                text = chunk
-            if isinstance(node.get("cost"), (int, float)):
-                cost = float(node["cost"])
-            block = node.get("tokens")
-            if isinstance(block, Mapping) and isinstance(block.get("input"), int):
-                tokens = int(block["input"]) + int(block.get("output", 0) or 0)
-    return text, (tokens, cost)
+    parsed = parse_run_events(stdout or "")
+    if parsed.errors:
+        error = parsed.errors[-1]
+        message = error.get("message") or json.dumps(error, sort_keys=True)
+        raise GoalError(f"the run reported an error: {message}")
+    text = parsed.final_text.strip()
+    tokens = int(
+        sum(
+            float(parsed.usage.get(key, 0.0))
+            for key in (
+                "input_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+            )
+        )
+    )
+    cost = float(parsed.usage.get("cost_usd", 0.0))
+    if text and tokens == 0:
+        raise GoalError(
+            "the run returned text with no usage events; "
+            "the budget cannot be checked"
+        )
+    return text, Usage(tokens=tokens, cost_usd=cost)
 
 
-def _walk(value: Any):
-    if isinstance(value, Mapping):
-        yield value
-        for item in value.values():
-            yield from _walk(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _walk(item)
+def _store_root(project: Path) -> Path | None:
+    """The goal store of the current run, from `MAGNOLIA_GOAL_ID`.
 
+    The driver CLI sets the variable before it loads the adapters. Without it
+    the prompt simply carries no goal-test log excerpt.
+    """
 
-def _assistant_text(node: Mapping[str, Any]) -> str:
-    content = node.get("content")
-    if not isinstance(content, list):
-        return ""
-    chunks = [
-        item.get("text", "")
-        for item in content
-        if isinstance(item, Mapping) and item.get("type") == "text"
-    ]
-    return "".join(chunk for chunk in chunks if isinstance(chunk, str))
+    goal_id = os.environ.get("MAGNOLIA_GOAL_ID", "").strip()
+    if not goal_id:
+        return None
+    root = Path(project) / ".magnolia" / "goals" / goal_id
+    return root if root.is_dir() else None
 
 
 # --------------------------------------------------------------------------
@@ -426,6 +501,7 @@ class GoalProposer:
         agent: str = READ_ONLY_AGENT,
         runner: Runner | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        store_root: str | Path | None = None,
     ):
         if agent != READ_ONLY_AGENT:
             raise GoalError(f"the proposer agent must be {READ_ONLY_AGENT}")
@@ -434,6 +510,9 @@ class GoalProposer:
         self.agent = agent
         self.runner = runner or run_read_only_agent
         self.timeout = timeout
+        self.store_root = (
+            Path(store_root) if store_root is not None else _store_root(self.project)
+        )
 
     def propose(
         self,
@@ -442,7 +521,11 @@ class GoalProposer:
         records: list[Mapping[str, Any]],
     ) -> Proposal:
         prompt = render_proposal_prompt(
-            goal, state, records, memory_entries(self.project)
+            goal,
+            state,
+            records,
+            memory_entries(self.project),
+            latest_goal_test_output(self.store_root, state),
         )
         text, usage = self.runner(
             self.project,
@@ -451,7 +534,12 @@ class GoalProposer:
             prompt,
             self.timeout,
         )
-        return Proposal(request=parse_proposal(text), usage=usage)
+        try:
+            request = parse_proposal(text)
+        except GoalError as exc:
+            # The tokens were spent; carry them so the driver charges them.
+            raise AdapterError(str(exc), usage) from exc
+        return Proposal(request=request, usage=usage)
 
 
 class GoalEvaluator:
@@ -488,7 +576,11 @@ class GoalEvaluator:
             prompt,
             self.timeout,
         )
-        return Evaluation(summary=parse_evaluation(text), usage=usage)
+        try:
+            summary = parse_evaluation(text)
+        except GoalError as exc:
+            raise AdapterError(str(exc), usage) from exc
+        return Evaluation(summary=summary, usage=usage)
 
 
 def build_proposer(project: str | Path) -> GoalProposer:
