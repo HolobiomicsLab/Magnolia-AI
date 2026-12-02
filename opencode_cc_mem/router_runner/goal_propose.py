@@ -57,6 +57,10 @@ PROPOSAL_SYSTEM_PROMPT = (
     "target tests, tools, .magnolia, inbox, agent.json, opencode.json or "
     'GOAL.md. Never propose a new file. "verify" is an argv array with no '
     "shell syntax.\n"
+    '"verify" runs in a temporary copy that holds only the target files, so it '
+    "cannot run the project's tests: use a syntax check of the target, for "
+    'example ["python", "-m", "py_compile", "src/app.py"], or ["python", "-c", '
+    '"pass"]. The goal test verifies the real project after the apply.\n'
     '"read_only" is a list of concrete existing files or directories, never a '
     'glob: write "tests/test_textstats.py", not "tests/**".\n'
     "A change job needs room to read files and edit: use max_tokens 100000, "
@@ -188,6 +192,11 @@ def render_proposal_prompt(
         "GOAL TEST",
         f"command: {' '.join(goal.goal_test.argv)}",
         metric_line,
+        "",
+        "CHANGE CHECK (the request's verify)",
+        "It runs in a temporary copy that holds only the target files. It cannot "
+        "run the project's tests; the goal test does that after the apply.",
+        f'example: ["python", "-m", "py_compile", "{goal.targets[0] if goal.targets else "src/app.py"}"]',
     ]
     goal_test = state.get("goal_test") or {}
     if goal_test:

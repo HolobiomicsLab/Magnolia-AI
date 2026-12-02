@@ -709,3 +709,5 @@ def test_proposer_prompt_states_the_read_only_and_budget_rules(tmp_path):
     assert "100000" in prompt
     assert "GOAL READ-ONLY GLOBS" in prompt
     assert "goal caps" in prompt
+    assert "py_compile" in prompt
+    assert "temporary copy" in prompt
