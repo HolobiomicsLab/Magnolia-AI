@@ -719,6 +719,7 @@ class GoalDriver:
         metric = result["metric"]
         if metric is None:
             state["counters"]["no_progress_rounds"] += 1
+            state["last_decision"] = "continue"
             state["phase"] = "recorded"
             return state["phase"]
 
@@ -749,6 +750,7 @@ class GoalDriver:
             return state["phase"]
 
         self._record_score(state, score)
+        state["last_decision"] = "continue"
         state["phase"] = "recorded"
         return state["phase"]
 
@@ -828,6 +830,8 @@ class GoalDriver:
         return state["phase"]
 
     def _step_rollback_done(self, state: dict[str, Any]) -> str:
+        # A rollback that restored the best score is not a rejected round.
+        state["last_decision"] = "continue"
         state["phase"] = "recorded"
         return state["phase"]
 
@@ -835,6 +839,7 @@ class GoalDriver:
         if state.get("last_decision") == "rejected":
             self._write_record(state, decision="rejected")
         else:
+            state["last_decision"] = "continue"
             self._write_record(state, decision="continue")
             self.store.append_decision(
                 {"round": state["round"], "decision": "continue", "reason": "recorded"}

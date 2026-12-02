@@ -1450,3 +1450,34 @@ def test_a_rejected_rollback_survives_a_fresh_driver(tmp_path):
         assert record["decision"] == "rejected"
     finally:
         fresh.close()
+
+
+def test_a_later_round_is_not_marked_rejected(tmp_path):
+    driver, _backend, _proposer, _project_dir = _create(
+        tmp_path,
+        apply_scores=[5, 5],
+        goal_overrides={"kill": {"no_progress_rounds": 100, "repeated_failures": 100}},
+    )
+    driver.open()
+    try:
+        for _ in range(60):
+            phase = driver.step()
+            if phase == "waiting_make_approval":
+                driver.approve("make", driver.pending_nonce())
+            elif phase == "waiting_apply_approval":
+                driver.approve("apply", driver.pending_nonce())
+            elif phase == "waiting_rollback_approval":
+                driver.reject("rollback", "keep the score")
+            if (driver.store.round_dir(2) / "record.json").is_file():
+                break
+        first = json.loads(
+            (driver.store.round_dir(1) / "record.json").read_text(encoding="utf-8")
+        )
+        second = json.loads(
+            (driver.store.round_dir(2) / "record.json").read_text(encoding="utf-8")
+        )
+        assert first["decision"] == "rejected"
+        assert second["decision"] == "continue"
+        assert driver.store.load_state()["last_decision"] == "continue"
+    finally:
+        driver.close()
