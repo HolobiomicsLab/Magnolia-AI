@@ -12,9 +12,10 @@ import pytest
 from router_runner.goal_backend import (
     BackendError,
     FrontChangeBackend,
+    _receipt_error,
     _usage_from_receipt,
 )
-from router_runner.goal_driver import GoalDriver, Proposal, Usage
+from router_runner.goal_driver import Approval, GoalDriver, Proposal, Usage
 from router_runner.goal_schema import load_goal
 from router_runner.testing.scratch_project import make_scratch_project
 
@@ -166,7 +167,10 @@ class FakeGateway:
 
     def apply(self, lane, change_work_item, *, root):
         self.log.append(("apply", change_work_item))
-        return self._new("apply", of=change_work_item)
+        answer = self._new("apply", of=change_work_item)
+        receipt = self.items[change_work_item].get("receipt") or {}
+        answer["patch_sha256"] = receipt.get("patch_sha256")
+        return answer
 
     def rollback(self, lane, apply_work_item, *, root):
         self.log.append(("rollback", apply_work_item))
@@ -183,11 +187,15 @@ class FakeGateway:
         return {"started": True}
 
     def status(self, lane, work_item, *, root):
-        item = self.items[work_item]
+        item = self.items.get(work_item)
+        if item is None:
+            raise BackendError(f"unknown Work Item: {work_item}")
+        receipt = item["receipt"]
         return {
             "state": item["state"],
-            "receipt": item["receipt"],
-            "error": item["error"],
+            "receipt": receipt,
+            "error": _receipt_error(receipt) if receipt else None,
+            "wall_minutes": item.get("wall_minutes", 0.0),
         }
 
     def stop(self, lane, work_item, *, root):
@@ -228,6 +236,15 @@ def _driver(project, backend):
     )
 
 
+def _approve_work(driver, backend):
+    """The human door: approve the engine Work Item of the pending step."""
+
+    pending = driver.store.load_state().get("pending_approval") or {}
+    work_item = pending.get("work_item")
+    if work_item:
+        backend.approve_work_item(work_item)
+
+
 def _to(driver, until):
     for _ in range(40):
         phase = driver.step()
@@ -247,6 +264,7 @@ def test_the_approved_make_runs_through_the_change_executor(tmp_path):
     try:
         assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
         driver.approve("make", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_make"
         assert driver.step() == "running_make"
         runs = gateway.calls("run")
@@ -270,6 +288,7 @@ def test_the_approved_apply_runs_after_the_make(tmp_path):
     try:
         assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
         driver.approve("make", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_make"
         assert driver.step() == "running_make"
         make_wi = gateway.calls("run")[-1][1]
@@ -300,6 +319,7 @@ def test_resume_during_a_job_does_not_duplicate_it(tmp_path):
     try:
         assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
         driver.approve("make", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_make"
         assert driver.step() == "running_make"
     finally:
@@ -326,6 +346,7 @@ def test_stop_writes_a_stop_record_and_cancels_the_job(tmp_path):
     try:
         assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
         driver.approve("make", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_make"
         assert driver.step() == "running_make"
         running = gateway.calls("run")[-1][1]
@@ -428,6 +449,7 @@ def test_the_round_records_the_goal_test_and_the_receipt_usage(tmp_path):
     try:
         assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
         driver.approve("make", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_make"
         assert driver.step() == "running_make"
         make_wi = gateway.calls("run")[-1][1]
@@ -438,6 +460,7 @@ def test_the_round_records_the_goal_test_and_the_receipt_usage(tmp_path):
         assert driver.step() == "make_done"
         assert driver.step() == "waiting_apply_approval"
         driver.approve("apply", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_apply"
         assert driver.step() == "running_apply"
         Path(project, "src", "app.py").write_text("VALUE = 0\n", encoding="utf-8")
@@ -589,6 +612,7 @@ def test_the_backend_runs_a_real_make_through_the_engine(tmp_path, monkeypatch):
     try:
         assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
         driver.approve("make", driver.pending_nonce())
+        _approve_work(driver, backend)
         assert driver.step() == "approved_make"
         assert driver.step() == "running_make"
 
@@ -620,3 +644,66 @@ def test_the_backend_runs_a_real_make_through_the_engine(tmp_path, monkeypatch):
         ) == "def status():\n    return 'wrong'\n"
     finally:
         driver.close()
+
+
+def _goal_object(project):
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    return load_goal(goal_file, project)
+
+
+def test_start_refuses_a_candidate_and_is_idempotent_when_running(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal = _goal_object(project)
+    approval = backend.create_make(goal, _proposal(), 1)
+    with pytest.raises(BackendError, match="approve it first"):
+        backend.start(approval.work_item)
+    assert gateway.calls("run") == []
+    backend.approve_work_item(approval.work_item)
+    backend.start(approval.work_item)
+    assert len(gateway.calls("run")) == 1
+    backend.start(approval.work_item)
+    assert len(gateway.calls("run")) == 1
+
+
+def test_rollback_retry_creates_a_fresh_work_item(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal = _goal_object(project)
+    apply = Approval("wi_apply", "nonce-apply", "hash-apply", "apply")
+    first = backend.create_rollback(goal, apply, 1)
+    gateway.complete(first.work_item)
+    second = backend.create_rollback(goal, apply, 1)
+    assert second.work_item != first.work_item
+    assert len(gateway.calls("rollback")) == 2
+
+
+def test_create_apply_refuses_a_different_patch(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal = _goal_object(project)
+    make = backend.create_make(goal, _proposal(), 1)
+    gateway.complete(make.work_item, patch="patch-real")
+    with pytest.raises(BackendError, match="different patch"):
+        backend.create_apply(goal, make, "patch-other", 1)
+
+
+def test_status_reports_the_receipt_reason_and_unknown_items(tmp_path):
+    project = _project(tmp_path)
+    backend, gateway = _backend(project)
+    goal = _goal_object(project)
+    approval = backend.create_make(goal, _proposal(), 1)
+    gateway.items[approval.work_item]["state"] = "failed"
+    gateway.items[approval.work_item]["receipt"] = {
+        "status": "failed",
+        "reason": "the gate refused the patch",
+        "errors": ["bad hunk"],
+    }
+    status = backend.status(approval.work_item)
+    assert status.state == "failed"
+    assert status.error == "the gate refused the patch"
+    assert _receipt_error({"errors": ["a", "b"]}) == "a; b"
+    assert _receipt_error(None) is None
+    with pytest.raises(BackendError, match="unknown"):
+        backend.status("wi_missing")

@@ -1,15 +1,18 @@
 """G3: the goal backend over the existing front/task-pack change path.
 
-The driver never runs a job. It asks a ``GoalBackend`` to create, approve and
-start a Work Item, then polls it. This module implements that contract with
-the depth-3b front (``router_runner.front``):
+The driver never runs a job, and it never approves one. The human door (G4)
+approves the Work Item; the driver only starts an already-approved item:
 
 - make  -> ``change submit`` of the bounded-change request;
 - apply -> ``change apply`` of the completed make;
-- rollback -> ``change rollback`` of the completed apply.
+- rollback -> ``change rollback`` of the completed apply;
+- start -> ``change run`` (the item must be ``queued`` already);
+- status -> the engine Work Item state, mapped;
+- usage -> tokens and cost from the receipt, wall time from the assignment rows;
+- stop -> ``change stop`` (halts the campaign and the executor).
 
-The front's nonce is the same one the human approves in the goal door, so a
-restart can re-read it from the engine when the in-memory map is empty.
+The front nonce is the same one the goal door shows. A restart re-reads a
+pending nonce, but only a human approves with it.
 
 The gateway is injectable: the tests use an in-memory fake, so no model runs
 and no quota is spent.
@@ -32,18 +35,30 @@ class BackendError(GoalError):
     """A Work Item could not be created, started or read."""
 
 
+TERMINAL_STATES = frozenset({"completed", "failed", "stopped", "ignored"})
 STATUS_MAP = {
     "candidate": "queued",
     "authorized": "queued",
     "queued": "queued",
     "running": "running",
-    "waiting_human": "running",
     "waiting_job": "running",
+    # A bounded-change campaign does not pause for a human in the pilot: a
+    # Work Item that does is a failed round, not an endless poll.
+    "waiting_human": "failed",
     "completed": "completed",
     "failed": "failed",
     "stopped": "failed",
     "ignored": "failed",
 }
+
+
+def _front(call, *args, **kwargs):
+    """Call a front function; a FrontError becomes a BackendError."""
+
+    try:
+        return call(*args, **kwargs)
+    except front.FrontError as exc:
+        raise BackendError(str(exc)) from exc
 
 
 class Gateway(Protocol):
@@ -78,20 +93,26 @@ class FrontGateway:
     """The real gateway. Every method delegates to ``router_runner.front``."""
 
     def submit(self, lane, request_file, *, source_event_id, root):
-        return front.change_submit(
-            lane, request_file, source_event_id=source_event_id, root=root
+        return _front(
+            front.change_submit,
+            lane,
+            request_file,
+            source_event_id=source_event_id,
+            root=root,
         )
 
     def approve(self, lane, work_item, nonce, *, root):
-        return front.change_approve(lane, work_item, nonce, root=root)
+        return _front(front.change_approve, lane, work_item, nonce, root=root)
 
     def run(self, lane, work_item, *, root):
-        return front.change_run(lane, work_item, root=root)
+        return _front(front.change_run, lane, work_item, root=root)
 
     def status(self, lane, work_item, *, root):
         engine, _project = front.open_agentd(root, lane)
         try:
             item = engine.store.get("work_items", "work_item_id", work_item)
+            if item is None:
+                raise BackendError(f"unknown Work Item: {work_item}")
             effect = engine.store.find_one(
                 "effects", "work_item_id = ? AND kind = ?", (work_item, "campaign_run")
             )
@@ -104,32 +125,70 @@ class FrontGateway:
             return {
                 "state": item["state"],
                 "receipt": receipt,
-                "error": item.get("state_reason") or item.get("error"),
+                "error": _receipt_error(receipt),
                 "wall_minutes": _attempt_minutes(engine, work_item),
             }
         finally:
             engine.store.close()
 
     def stop(self, lane, work_item, *, root):
-        engine, _project = front.open_agentd(root, lane)
         try:
-            return engine.stop(work_item, by="goal")
-        finally:
-            engine.store.close()
+            return front.change_stop(lane, work_item, root=root)
+        except front.FrontError as exc:
+            # Already terminal: there is nothing left to halt.
+            answer = self.status(lane, work_item, root=root)
+            if answer.get("state") in TERMINAL_STATES:
+                return {"work_item": answer.get("state"), "campaign": None}
+            raise BackendError(str(exc)) from exc
 
     def apply(self, lane, change_work_item, *, root):
-        return front.change_apply(lane, change_work_item, root=root)
+        return _front(front.change_apply, lane, change_work_item, root=root)
 
     def rollback(self, lane, apply_work_item, *, root):
-        return front.change_rollback(lane, apply_work_item, root=root)
+        return _front(front.change_rollback, lane, apply_work_item, root=root)
 
     def pending_nonce(self, lane, work_item, *, root):
         engine, _project = front.open_agentd(root, lane)
         try:
-            row = engine.store.find_one("approvals", "work_item_id = ?", (work_item,))
+            row = engine.store.find_one(
+                "approvals",
+                "work_item_id = ? AND state = ?",
+                (work_item, "pending"),
+            )
             return row["nonce"] if row else None
         finally:
             engine.store.close()
+
+
+def _receipt_error(receipt: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(receipt, Mapping):
+        return None
+    reason = receipt.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    errors = receipt.get("errors")
+    if isinstance(errors, list) and errors:
+        return "; ".join(str(item) for item in errors)
+    return None
+
+
+def _attempt_minutes(engine: Any, work_item: str) -> float:
+    """The wall minutes of the finished attempts, from the engine rows."""
+
+    total = 0.0
+    for row in engine.store.all("assignments", "work_item_id = ?", (work_item,)):
+        start = row.get("created_at")
+        end = row.get("ended_at")
+        if not start or not end:
+            continue
+        try:
+            seconds = (
+                datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            ).total_seconds()
+        except ValueError:
+            continue
+        total += max(0.0, seconds / 60.0)
+    return round(total, 6)
 
 
 def _usage_from_receipt(receipt: Mapping[str, Any] | None) -> Usage:
@@ -156,25 +215,6 @@ def _usage_from_receipt(receipt: Mapping[str, Any] | None) -> Usage:
     return Usage(tokens=tokens, cost_usd=cost)
 
 
-def _attempt_minutes(engine: Any, work_item: str) -> float:
-    """The wall minutes of the finished attempts, from the engine rows."""
-
-    total = 0.0
-    for row in engine.store.all("assignments", "work_item_id = ?", (work_item,)):
-        start = row.get("created_at")
-        end = row.get("ended_at")
-        if not start or not end:
-            continue
-        try:
-            seconds = (
-                datetime.fromisoformat(end) - datetime.fromisoformat(start)
-            ).total_seconds()
-        except ValueError:
-            continue
-        total += max(0.0, seconds / 60.0)
-    return round(total, 6)
-
-
 class FrontChangeBackend:
     """GoalBackend over the front. Idempotent per (round, step)."""
 
@@ -198,6 +238,32 @@ class FrontChangeBackend:
         )
         self._nonces: dict[str, str] = {}
 
+    # -- the human door -------------------------------------------------
+
+    def approve_work_item(self, work_item: str, nonce: str | None = None) -> None:
+        """Approve one Work Item with the front nonce.
+
+        This is the human action. The driver must never call it as part of
+        ``start``: G1 says no job without an approval, and the engine's
+        ``queued`` state is the barrier that enforces it.
+        """
+
+        answer = self.gateway.status(self.lane, work_item, root=self.root)
+        state = str(answer.get("state"))
+        if state in {"queued", "running", "completed"}:
+            return  # already approved (or finished): idempotent
+        if state != "candidate":
+            raise BackendError(f"the Work Item is {state}; it cannot be approved")
+        token = (
+            nonce
+            or self._nonces.get(work_item)
+            or self.gateway.pending_nonce(self.lane, work_item, root=self.root)
+        )
+        if not token:
+            raise BackendError(f"no pending approval for {work_item}")
+        self.gateway.approve(self.lane, work_item, token, root=self.root)
+        self._nonces[work_item] = token
+
     # -- creation -------------------------------------------------------
 
     def _item_map(self) -> dict[str, dict[str, Any]]:
@@ -219,9 +285,18 @@ class FrontChangeBackend:
             "nonce": answer.get("nonce"),
             "content_hash": answer.get("content_hash"),
         }
-        path.write_text(
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(
             json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        temporary.replace(path)
+
+    def _terminal(self, work_item: str) -> bool:
+        try:
+            answer = self.gateway.status(self.lane, work_item, root=self.root)
+        except Exception:
+            return True  # unknown: never reuse it
+        return str(answer.get("state")) in TERMINAL_STATES
 
     def _stored_approval(self, round_no: int, step: str) -> Approval | None:
         stored = self._item_map().get(f"{round_no}:{step}")
@@ -230,6 +305,9 @@ class FrontChangeBackend:
         work_item = stored.get("work_item")
         nonce = stored.get("nonce")
         if not isinstance(work_item, str) or not isinstance(nonce, str):
+            return None
+        if self._terminal(work_item):
+            # A retried step (a rollback after a mismatch) needs a new item.
             return None
         self._nonces[work_item] = nonce
         return Approval(
@@ -297,6 +375,11 @@ class FrontChangeBackend:
         if stored is not None:
             return stored
         answer = self.gateway.apply(self.lane, make.work_item, root=self.root)
+        returned = answer.get("patch_sha256")
+        if patch_sha256 and returned and patch_sha256 != returned:
+            raise BackendError(
+                "the apply covers a different patch: " f"{returned} != {patch_sha256}"
+            )
         return self._approval(round_no, "apply", answer)
 
     def create_rollback(self, goal: Goal, apply: Approval, round_no: int) -> Approval:
@@ -308,21 +391,17 @@ class FrontChangeBackend:
 
     # -- the job --------------------------------------------------------
 
-    def _nonce(self, work_item: str) -> str:
-        nonce = self._nonces.get(work_item)
-        if nonce:
-            return nonce
-        nonce = self.gateway.pending_nonce(self.lane, work_item, root=self.root)
-        if not nonce:
-            raise BackendError(
-                f"no approval nonce for {work_item}; it may be approved already"
-            )
-        self._nonces[work_item] = nonce
-        return nonce
-
     def start(self, work_item: str) -> None:
-        nonce = self._nonce(work_item)
-        self.gateway.approve(self.lane, work_item, nonce, root=self.root)
+        """Start an already-approved Work Item. It never approves one."""
+
+        answer = self.gateway.status(self.lane, work_item, root=self.root)
+        state = str(answer.get("state"))
+        if state in {"running", "completed"}:
+            return
+        if state in {"candidate", "authorized"}:
+            raise BackendError(
+                "the Work Item is not queued; the human must approve it first"
+            )
         self.gateway.run(self.lane, work_item, root=self.root)
 
     def status(self, work_item: str) -> JobStatus:

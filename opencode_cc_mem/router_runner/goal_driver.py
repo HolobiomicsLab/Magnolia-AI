@@ -601,7 +601,10 @@ class GoalDriver:
     def _step_approved_make(self, state: dict[str, Any]) -> str:
         if self._make is None:
             return self._fail_round(state, "make approval missing")
-        self.backend.start(self._make.work_item)
+        try:
+            self.backend.start(self._make.work_item)
+        except Exception as exc:
+            return self._fail_round(state, f"make start failed: {exc}")
         self._active_work_item = self._make.work_item
         state["pending_approval"] = None
         state["phase"] = "running_make"
@@ -663,7 +666,10 @@ class GoalDriver:
     def _step_approved_apply(self, state: dict[str, Any]) -> str:
         if self._apply is None:
             return self._fail_round(state, "apply approval missing")
-        self.backend.start(self._apply.work_item)
+        try:
+            self.backend.start(self._apply.work_item)
+        except Exception as exc:
+            return self._fail_round(state, f"apply start failed: {exc}")
         self._active_work_item = self._apply.work_item
         state["pending_approval"] = None
         state["phase"] = "running_apply"
@@ -784,7 +790,10 @@ class GoalDriver:
     def _step_approved_rollback(self, state: dict[str, Any]) -> str:
         if self._rollback is None:
             return self._fail_round(state, "rollback approval missing")
-        self.backend.start(self._rollback.work_item)
+        try:
+            self.backend.start(self._rollback.work_item)
+        except Exception as exc:
+            return self._fail_round(state, f"rollback start failed: {exc}")
         self._active_work_item = self._rollback.work_item
         state["pending_approval"] = None
         state["phase"] = "running_rollback"
