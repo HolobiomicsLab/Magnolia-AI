@@ -522,7 +522,7 @@ class GoalDriver:
             return self._fail_round(state, f"proposer failed: {exc}")
         self._add_usage(state, proposal.usage)
         try:
-            self._validate_proposal(proposal.request)
+            self._validate_proposal(proposal.request, state)
         except GoalError as exc:
             return self._fail_round(state, str(exc))
         digest = hashlib.sha256(
@@ -834,7 +834,9 @@ class GoalDriver:
 
     # -- helpers -------------------------------------------------------
 
-    def _validate_proposal(self, request: Mapping[str, Any]) -> ChangeRequest:
+    def _validate_proposal(
+        self, request: Mapping[str, Any], state: Mapping[str, Any]
+    ) -> ChangeRequest:
         if not isinstance(request, Mapping):
             raise GoalError("proposal must be an object")
         if request.get("kind") != "bounded_change":
@@ -854,7 +856,34 @@ class GoalDriver:
             raise GoalError(
                 "proposal targets outside the goal scope: " + ", ".join(outside)
             )
+        used = state.get("budget_used") or {}
+        remaining = {
+            "max_tokens": self.goal.budget.max_tokens - int(used.get("tokens", 0)),
+            "max_wall_minutes": self.goal.budget.max_wall_minutes
+            - float(used.get("wall_minutes", 0.0)),
+            "max_cost_usd": self.goal.budget.max_cost_usd
+            - float(used.get("cost_usd", 0.0)),
+        }
+        for name, value in (
+            ("max_tokens", change.max_tokens),
+            ("max_wall_minutes", change.max_wall_minutes),
+            ("max_cost_usd", change.max_cost_usd),
+        ):
+            if value > remaining[name]:
+                raise GoalError(
+                    f"proposal {name}={value} exceeds the remaining goal budget "
+                    f"{remaining[name]}"
+                )
         return change
+
+    def triage_proposal(
+        self, request: Mapping[str, Any], state: Mapping[str, Any] | None = None
+    ) -> ChangeRequest:
+        """The public triage: the same rules the driver applies every round."""
+
+        return self._validate_proposal(
+            request, state if state is not None else self.store.load_state()
+        )
 
     def _goal_test(self, round_no: int) -> dict[str, Any] | None:
         attempts = 0
