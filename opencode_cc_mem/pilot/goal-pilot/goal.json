@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "goal": "Make all tests in tests/ pass by fixing src/textstats.py. Do not edit the tests.",
+  "allowed": {
+    "targets": ["src/textstats.py"],
+    "read_only": ["tests/**", "tools/**"],
+    "forbid": [
+      "agent.json",
+      "opencode.json",
+      "GOAL.md",
+      ".magnolia/**",
+      "inbox/**",
+      "tests/**",
+      "tools/**"
+    ]
+  },
+  "goal_test": {
+    "argv": [
+      "/home/tjiang/repos/project_magnolia/.venv/bin/python3",
+      "-m",
+      "pytest",
+      "tests/",
+      "-q",
+      "-p",
+      "no:cacheprovider"
+    ],
+    "timeout_seconds": 120,
+    "score_argv": [
+      "/home/tjiang/repos/project_magnolia/.venv/bin/python3",
+      "tools/goal_score.py"
+    ],
+    "metric": {
+      "name": "failed_tests",
+      "direction": "min",
+      "target": 0
+    }
+  },
+  "goal_test_files": ["tests/**", "tools/goal_score.py"],
+  "budget": {
+    "max_rounds": 6,
+    "max_tokens": 200000,
+    "max_cost_usd": 0.5,
+    "max_wall_minutes": 120,
+    "max_jobs": 18
+  },
+  "proposer": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "agent": "project-reader"
+  },
+  "evaluator": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "agent": "project-reader"
+  },
+  "approval": "per_round",
+  "kill": {
+    "no_progress_rounds": 3,
+    "repeated_failures": 2,
+    "goal_test_failures": 2
+  }
+}
