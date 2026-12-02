@@ -56,7 +56,12 @@ PROPOSAL_SYSTEM_PROMPT = (
     "Rules: every target is an existing file inside the allowed set. Never "
     "target tests, tools, .magnolia, inbox, agent.json, opencode.json or "
     'GOAL.md. Never propose a new file. "verify" is an argv array with no '
-    "shell syntax. Keep the budget inside the remaining goal budget."
+    "shell syntax.\n"
+    '"read_only" is a list of concrete existing files or directories, never a '
+    'glob: write "tests/test_textstats.py", not "tests/**".\n'
+    "A change job needs room to read files and edit: use max_tokens 100000, "
+    "max_wall_minutes 20 and max_cost_usd 0.2 unless you have a strong reason "
+    "to ask for less. Keep the job budget inside the remaining goal budget."
 )
 
 EVALUATION_SYSTEM_PROMPT = (
@@ -174,7 +179,7 @@ def render_proposal_prompt(
         "ALLOWED TARGETS (existing files you may edit)",
         "\n".join(f"- {item}" for item in goal.targets),
         "",
-        "READ-ONLY PATHS",
+        "GOAL READ-ONLY GLOBS (scope only; the request must name concrete files)",
         "\n".join(f"- {item}" for item in goal.read_only) or "- none",
         "",
         "FORBIDDEN",
@@ -193,7 +198,10 @@ def render_proposal_prompt(
     parts += [
         "",
         "REMAINING BUDGET",
-        f"tokens {max(0, remaining_tokens)}; "
+        f"goal caps: tokens {goal.budget.max_tokens}, "
+        f"wall minutes {goal.budget.max_wall_minutes}, "
+        f"cost usd {goal.budget.max_cost_usd}",
+        f"remaining: tokens {max(0, remaining_tokens)}; "
         f"wall minutes {max(0.0, remaining_wall):.1f}; "
         f"cost usd {max(0.0, remaining_cost):.3f}",
     ]

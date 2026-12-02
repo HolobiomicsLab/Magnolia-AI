@@ -243,6 +243,12 @@ def _approve_and_run(driver, stop_at):
 # G2-1
 
 
+def _goal_object_for_prompt(project):
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal()), encoding="utf-8")
+    return load_goal(goal_file, project)
+
+
 def test_proposal_schema_rejects_unknown_fields():
     with pytest.raises(GoalError, match="unknown"):
         parse_proposal(json.dumps({**_proposal(), "agent": "build"}))
@@ -690,3 +696,16 @@ def test_usage_is_charged_when_the_proposal_does_not_parse(tmp_path):
         assert after["counters"]["repeated_failures"] == 1
     finally:
         driver.close()
+
+
+def test_proposer_prompt_states_the_read_only_and_budget_rules(tmp_path):
+    project = _project(tmp_path)
+    goal = _goal_object_for_prompt(project)
+    prompt = render_proposal_prompt(
+        goal, {"round": 1, "budget_used": {}, "phase": "proposing"}, []
+    )
+    assert "never a glob" in prompt
+    assert "tests/test_textstats.py" in prompt
+    assert "100000" in prompt
+    assert "GOAL READ-ONLY GLOBS" in prompt
+    assert "goal caps" in prompt

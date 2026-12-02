@@ -2,8 +2,13 @@
   "schema": 1,
   "goal": "Make all tests in tests/ pass by fixing src/textstats.py. Do not edit the tests.",
   "allowed": {
-    "targets": ["src/textstats.py"],
-    "read_only": ["tests/**", "tools/**"],
+    "targets": [
+      "src/textstats.py"
+    ],
+    "read_only": [
+      "tests/**",
+      "tools/**"
+    ],
     "forbid": [
       "agent.json",
       "opencode.json",
@@ -35,10 +40,13 @@
       "target": 0
     }
   },
-  "goal_test_files": ["tests/**", "tools/goal_score.py"],
+  "goal_test_files": [
+    "tests/**",
+    "tools/goal_score.py"
+  ],
   "budget": {
     "max_rounds": 6,
-    "max_tokens": 200000,
+    "max_tokens": 600000,
     "max_cost_usd": 0.5,
     "max_wall_minutes": 120,
     "max_jobs": 18
