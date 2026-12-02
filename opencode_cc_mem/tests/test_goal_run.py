@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -466,5 +467,156 @@ def test_the_round_records_the_goal_test_and_the_receipt_usage(tmp_path):
         assert record["make"]["work_item"] == make_wi
         assert record["apply"]["work_item"] == apply_wi
         assert record["proposal_sha256"]
+    finally:
+        driver.close()
+
+
+GOAL_TEST_X = """\
+from pathlib import Path
+
+text = Path("analysis/x.py").read_text(encoding="utf-8")
+raise SystemExit(0 if "return 'right'" in text else 1)
+"""
+
+SCORE_X = """\
+print(3)
+"""
+
+
+def _goal_x():
+    return {
+        "schema": 1,
+        "goal": "make status return right",
+        "allowed": {
+            "targets": ["analysis/x.py"],
+            "read_only": ["tests/**", "tools/**"],
+            "forbid": [
+                "agent.json",
+                "opencode.json",
+                "GOAL.md",
+                ".magnolia/**",
+                "inbox/**",
+                "tests/**",
+                "tools/**",
+            ],
+        },
+        "goal_test": {
+            "argv": [sys.executable, "tests/goal_test_x.py"],
+            "timeout_seconds": 30,
+            "score_argv": [sys.executable, "tools/goal_score.py"],
+            "metric": {"name": "score", "direction": "min", "target": 0},
+        },
+        "goal_test_files": ["tests/**", "tools/goal_score.py"],
+        "budget": {
+            "max_rounds": 6,
+            "max_tokens": 200_000,
+            "max_cost_usd": 0.5,
+            "max_wall_minutes": 120,
+            "max_jobs": 18,
+        },
+        "proposer": {
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "agent": "project-reader",
+        },
+        "evaluator": {
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "agent": "project-reader",
+        },
+        "approval": "per_round",
+        "kill": {
+            "no_progress_rounds": 3,
+            "repeated_failures": 2,
+            "goal_test_failures": 2,
+        },
+    }
+
+
+class ProposerX:
+    def propose(self, goal, state, records):
+        return Proposal(
+            {
+                "kind": "bounded_change",
+                "request": {
+                    "title": "make status right",
+                    "request": "change the return value",
+                    "targets": ["analysis/x.py"],
+                    "read_only": ["tests/goal_test_x.py", "tools/goal_score.py"],
+                    "verify": [sys.executable, "-c", "pass"],
+                    "budget": {
+                        "max_tokens": 50_000,
+                        "max_wall_minutes": 20,
+                        "max_cost_usd": 0.2,
+                    },
+                },
+            }
+        )
+
+    def evaluate(self, goal, state, result):
+        from router_runner.goal_driver import Evaluation
+
+        return Evaluation()
+
+
+def test_the_backend_runs_a_real_make_through_the_engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_TESTING", "1")
+    monkeypatch.setenv(
+        "MAGNOLIA_OPENCODE_V2_BIN", "/nonexistent/opencode-for-tests-only"
+    )
+    monkeypatch.setenv("MAGNOLIA_CHANGE_WORKER_FACTORY", "tests.change_worker:patch")
+    monkeypatch.delenv("MAGNOLIA_CHANGE_PACK", raising=False)
+    monkeypatch.delenv("MAGNOLIA_OPENCODE_SERVER", raising=False)
+
+    project = make_scratch_project(
+        tmp_path,
+        "pilot",
+        {
+            "analysis/x.py": "def status():\n    return 'wrong'\n",
+            "tests/goal_test_x.py": GOAL_TEST_X,
+            "tools/goal_score.py": SCORE_X,
+        },
+    )
+    goal_file = Path(project) / "goal.json"
+    goal_file.write_text(json.dumps(_goal_x()), encoding="utf-8")
+    backend = FrontChangeBackend(
+        project,
+        root=tmp_path,
+        store_root=Path(project) / ".magnolia" / "goals" / "pilot",
+    )
+    driver = GoalDriver.create(
+        project, "pilot", goal_file, proposer=ProposerX(), backend=backend
+    )
+    driver.open()
+    try:
+        assert _to(driver, "waiting_make_approval") == "waiting_make_approval"
+        driver.approve("make", driver.pending_nonce())
+        assert driver.step() == "approved_make"
+        assert driver.step() == "running_make"
+
+        deadline = time.monotonic() + 90
+        phase = "running_make"
+        while time.monotonic() < deadline and phase == "running_make":
+            time.sleep(0.2)
+            phase = driver.step()
+        assert phase == "make_done", phase
+
+        state = driver.store.load_state()
+        assert state["budget_used"]["jobs"] == 1
+        work_items = json.loads(
+            (
+                Path(project)
+                / ".magnolia"
+                / "goals"
+                / "pilot"
+                / "backend"
+                / "work-items.json"
+            ).read_text(encoding="utf-8")
+        )
+        assert "1:make" in work_items
+        usage = backend.usage(work_items["1:make"]["work_item"])
+        assert usage.wall_minutes > 0
+        # The make ran on the campaign copy, not the real file.
+        assert (Path(project) / "analysis" / "x.py").read_text(
+            encoding="utf-8"
+        ) == "def status():\n    return 'wrong'\n"
     finally:
         driver.close()

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 
@@ -104,6 +105,7 @@ class FrontGateway:
                 "state": item["state"],
                 "receipt": receipt,
                 "error": item.get("state_reason") or item.get("error"),
+                "wall_minutes": _attempt_minutes(engine, work_item),
             }
         finally:
             engine.store.close()
@@ -152,6 +154,25 @@ def _usage_from_receipt(receipt: Mapping[str, Any] | None) -> Usage:
     )
     cost = float(usage.get("cost_usd", 0.0) or 0.0)
     return Usage(tokens=tokens, cost_usd=cost)
+
+
+def _attempt_minutes(engine: Any, work_item: str) -> float:
+    """The wall minutes of the finished attempts, from the engine rows."""
+
+    total = 0.0
+    for row in engine.store.all("assignments", "work_item_id = ?", (work_item,)):
+        start = row.get("created_at")
+        end = row.get("ended_at")
+        if not start or not end:
+            continue
+        try:
+            seconds = (
+                datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            ).total_seconds()
+        except ValueError:
+            continue
+        total += max(0.0, seconds / 60.0)
+    return round(total, 6)
 
 
 class FrontChangeBackend:
@@ -321,9 +342,15 @@ class FrontChangeBackend:
 
     def usage(self, work_item: str) -> Usage:
         answer = self.gateway.status(self.lane, work_item, root=self.root)
-        return _usage_from_receipt(
+        usage = _usage_from_receipt(
             answer.get("receipt") if isinstance(answer, Mapping) else None
         )
+        wall = (
+            float(answer.get("wall_minutes") or 0.0)
+            if isinstance(answer, Mapping)
+            else 0.0
+        )
+        return Usage(tokens=usage.tokens, cost_usd=usage.cost_usd, wall_minutes=wall)
 
 
 def _default_store_root(project: Path) -> Path:
