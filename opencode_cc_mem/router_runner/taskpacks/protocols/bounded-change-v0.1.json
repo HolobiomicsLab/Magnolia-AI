@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "id": "bounded-change-v0.1",
+  "kind": "bounded-change",
+  "description": "Template and caps for one human-approved bounded change. The per-request campaign protocol is rendered by router_runner.bounded_change.",
+  "worker": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "agent": "campaign-worker",
+    "max_steps": 30,
+    "timeout_seconds": 900
+  },
+  "reviewer": {"enabled": false},
+  "budget_caps": {
+    "max_tokens": 200000,
+    "max_wall_minutes": 30,
+    "max_cost_usd": 0.5
+  },
+  "verify_timeout_seconds": 300,
+  "job_timeout_seconds": 3600,
+  "job_poll_seconds": 10,
+  "max_parallel_jobs": 2
+}

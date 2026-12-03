@@ -45,3 +45,24 @@ def test_service_files_are_denied_for_every_file_read_action(agent, action, reso
 @pytest.mark.parametrize("action", ACTIONS)
 def test_unrelated_project_files_remain_readable(agent, action):
     assert effect(permissions(agent), action, "projects/demo/results/result.yaml") == "allow"
+
+
+def test_worker_may_read_the_project_from_outside_its_run_directory():
+    """The run directory is the session directory, and the project is outside it.
+
+    On a linked git worktree OpenCode resolves the project to the main clone,
+    so the project counts as an external directory. Observed 2026-11-27 in the
+    M3-33 live run: every read of the project was refused before this rule.
+    """
+
+    rules = permissions("campaign-worker")
+    project_file = (
+        "/home/user/repos/project_magnolia-exp/opencode_cc_mem/projects/pilot/analysis/bug.py"
+    )
+    assert effect(rules, "external_directory", project_file) == "allow"
+    assert effect(rules, "read", project_file) == "allow"
+    # Reading the project does not grant a write outside work/**.
+    assert effect(rules, "edit", project_file) == "deny"
+    # Everything outside a project tree stays external and denied.
+    assert effect(rules, "external_directory", "/home/user/.ssh/id_rsa") == "deny"
+    assert effect(rules, "external_directory", "/home/user/repos/other/analysis/bug.py") == "deny"

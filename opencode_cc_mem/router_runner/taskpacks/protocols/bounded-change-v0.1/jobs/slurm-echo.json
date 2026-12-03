@@ -1,0 +1,20 @@
+{
+  "jobs": [
+    {
+      "key": "slurm-echo",
+      "command": [
+        "bash",
+        "-c",
+        "hostname > slurm.txt; date >> slurm.txt; echo done >> slurm.txt"
+      ],
+      "working_dir": "work",
+      "submit": {
+        "scheduler": "ssh-slurm",
+        "job_name": "magnolia-m5-echo",
+        "ncores": 1,
+        "memory": "1GB",
+        "time_limit": "00:10:00"
+      }
+    }
+  ]
+}

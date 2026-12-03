@@ -404,6 +404,7 @@ render_config() {
     MAG_TPL="$TEMPLATE" MAG_CFG="$CONFIG" MAG_PROJ="$project" \
     MAG_ROOT="$REPO_ROOT" MAG_PY="$PYTHON_CMD" MAG_SETUP="$LLM_SETUP" \
     MAG_PORT="${COMPCHEM_TOOLS_PORT:-$project_port}" \
+    MAG_PIN="$([ "$project" = "${MAGNOLIA_FRONT_PROJECT:-front}" ] && echo 1 || echo 0)" \
     MAG_OC_BIN="${OPENCODE_BIN:-}" \
     "$PYTHON_CMD" - <<'PY'
 import json, os, pathlib
@@ -420,7 +421,8 @@ cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
           .replace("@@MAGNOLIA_ROOT@@", os.environ["MAG_ROOT"])
           .replace("@@PYTHON@@", os.environ["MAG_PY"])
           .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
-          .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"]))
+          .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"])
+          .replace("@@PROJECT_PIN@@", os.environ["MAG_PIN"]))
 cfg = json.loads(cfg)
 if setup.get("main_model"):
     cfg["model"] = setup["main_model"]
@@ -1530,6 +1532,19 @@ if [ -z "$PROJECT" ]; then
     exit 1
 fi
 
+# The front session gets a home project without a prompt. It is not a lane:
+# there is no agent.json, so no mailbox lane and no always-on loop starts for it.
+FRONT_PROJECT="${MAGNOLIA_FRONT_PROJECT:-front}"
+if [ "$PROJECT" = "$FRONT_PROJECT" ] && [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
+    create_project_structure "$PROJECT"
+    if [ -f "$OPENCODE_DIR/router_runner/assets/front-GOAL.md" ]; then
+        cp "$OPENCODE_DIR/router_runner/assets/front-GOAL.md" "$PROJECTS_DIR/$PROJECT/GOAL.md"
+    else
+        printf '# Goal: %s\n\nFront desk.\n' "$PROJECT" > "$PROJECTS_DIR/$PROJECT/GOAL.md"
+    fi
+    echo "note: created the front home project at $PROJECTS_DIR/$PROJECT" >&2
+fi
+
 if [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
     prompt_create_project "$PROJECT"
 fi
@@ -1793,6 +1808,20 @@ if [ "${MAGNOLIA_AGENTS:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-agents-daemo
     nohup python3 "$SCRIPT_DIR/magnolia-agents-daemon" \
         --root "$REPO_ROOT" >/dev/null 2>&1 &
     disown || true
+fi
+
+# Start one always-on loop per enabled lane (M1). Idempotent: a lane that
+# already has a loop (even one started by hand) gets no second loop. The
+# starter never kills a process. Kill switch: MAGNOLIA_ALWAYS_ON=0.
+if [ "${MAGNOLIA_ALWAYS_ON:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-always-on-loops" ]; then
+    python3 "$SCRIPT_DIR/magnolia-always-on-loops" --root "$REPO_ROOT" >/dev/null 2>&1 || true
+fi
+
+# Start one change executor per enabled lane (M5). It holds a lock, opens the
+# control engine once, and runs approved Work Items one at a time. The starter
+# never kills a process. Kill switch: MAGNOLIA_CHANGE_EXECUTOR=0.
+if [ "${MAGNOLIA_CHANGE_EXECUTOR:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-change-executors" ]; then
+    python3 "$SCRIPT_DIR/magnolia-change-executors" --root "$REPO_ROOT" >/dev/null 2>&1 || true
 fi
 
 # Run opencode with the project directory as its location. MAGNOLIA_PROJECT_DIR

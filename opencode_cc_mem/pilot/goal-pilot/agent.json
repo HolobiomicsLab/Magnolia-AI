@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "model": "deepseek/deepseek-flash",
+  "always_on": {
+    "enabled": true,
+    "auto_execute": false,
+    "delivery_dir": "inbox/always-on-outbox",
+    "memory_limit": 12000
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "jobs": [
+    {
+      "key": "echo",
+      "command": [
+        "python3",
+        "-c",
+        "open('job.txt', 'w').write('done')"
+      ],
+      "working_dir": "work",
+      "submit": {
+        "scheduler": "local"
+      }
+    }
+  ]
+}

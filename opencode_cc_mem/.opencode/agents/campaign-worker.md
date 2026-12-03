@@ -36,6 +36,14 @@ permissions:
   - action: grep
     resource: "**campaign-service.log"
     effect: deny
+  # The run directory is the session directory. The project folder is outside
+  # it, and on a linked git worktree OpenCode resolves the project to the main
+  # clone, so the project counts as an external directory. The worker reads the
+  # project; edits stay limited to work/** below. The service files stay denied
+  # above.
+  - action: external_directory
+    resource: "*/opencode_cc_mem/projects/*"
+    effect: allow
   - action: edit
     resource: "projects/*/runs/*/work/**"
     effect: allow

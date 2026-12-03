@@ -229,6 +229,7 @@ class CampaignRunner:
                         state.attempt,
                         "job failure",
                         [outcome.detail],
+                        category=outcome.category,
                     )
                     state = self.store.transition_if_current(
                         "validating",
@@ -417,10 +418,14 @@ class CampaignRunner:
         attempt: int,
         label: str,
         errors: list[str],
+        *,
+        category: str | None = None,
     ) -> None:
         attempt_dir = self._attempt_dir(stage, attempt)
         payload = self._receipt_payload(stage, attempt, "failed", [], errors, None, None)
         payload["label"] = label
+        if category is not None:
+            payload["category"] = category
         write_receipt(attempt_dir / "receipt.json", payload)
 
     def _queue_distillation(
