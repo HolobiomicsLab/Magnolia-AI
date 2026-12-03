@@ -721,6 +721,9 @@ class GoalDriver:
             metric = result["metric"]
             if metric is not None:
                 self._record_score(state, metric["value"])
+            # The winning round is this one, even if the metric merely equals
+            # an earlier best (a degenerate goal test).
+            state["best_round"] = state["round"]
             state["files_at_best"] = True
             state["phase"] = "completed"
             state["last_decision"] = "complete"

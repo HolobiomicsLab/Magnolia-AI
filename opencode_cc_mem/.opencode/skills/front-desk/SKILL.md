@@ -220,7 +220,8 @@ cd <the folder that contains router_runner> && python3 -m router_runner.front go
 ```
 
 Then, when the human says they approved, run `front goal status` again. The
-approval spawns one `goal_driver --once` run, so the phase moves by itself.
+approval spawns one `goal_driver --once` run; it stops when a job starts.
+When the job finishes, run `front goal resume` to move to the next wait.
 
 `goal resume` is for a crash or a job that finished while the driver was
 down: run it, then `goal status`. If the job is still running, the one-shot
