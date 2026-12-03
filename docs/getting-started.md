@@ -1,11 +1,34 @@
 # Getting started
 
-Start with a small project that needs no scientific software. Verify installation
-and capture, then check that one reviewed learning can be retrieved after a restart.
-Once that works, add the instruments needed for your research.
+## Quick start (recommended)
 
-The supplied launcher targets OpenCode. For a different client, install the Python
-packages below and continue with [harness adaptation](harness-adaptation.md).
+Most users only need four commands:
+
+```bash
+git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
+cd Magnolia-AI
+./install.sh
+opencode auth login   # note: OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate entries
+```
+
+Then launch and configure your first project (if you did not link `magnolia` into
+`~/.local/bin`, prefix with `./opencode_cc_mem/softwares/bin/`):
+
+```bash
+magnolia setup onboarding_demo
+```
+
+In Step 1 you can press Enter to keep OpenCode's default (switchable anytime with
+`/models`) or browse by provider. In Step 2, background memory runs often, so a cheap
+flash model such as `opencode-go/deepseek-v4.1-flash` is recommended (reuses your
+OpenCode login with no separate API key).
+
+Run `magnolia doctor onboarding_demo` at any time to check Python packages, OpenCode
+version, memory configuration and the `compchem-tools` daemon.
+
+The sections below document the manual installation steps, credential files, pinned
+OpenCode archives and the first-session verification exercise. For a different client,
+install the Python packages below and continue with [harness adaptation](harness-adaptation.md).
 Commands run from the repository root unless stated otherwise.
 
 ## 1. Prepare the machine
@@ -14,7 +37,7 @@ Commands run from the repository root unless stated otherwise.
 |---|---|---|
 | Git and access to this repository | `git --version` | Source, protocols and local memory history |
 | Python 3.11+, with venv and pip | `python3 --version` | Both Magnolia packages |
-| Bash, GNU coreutils, curl and `setsid` | Checks below | Launching, execution logging and daemon supervision |
+| Bash, curl (and GNU coreutils for `magnolia-run`) | Checks below | Launching, execution logging and daemon supervision |
 | OpenCode | `opencode --version` | Interactive harness and plugins |
 | Main-model credentials | Authenticate in OpenCode | Conversation and tool use |
 | Separate memory-model credentials | Step 4 | Extraction, handover and reranking |
@@ -34,10 +57,11 @@ opencode --version
 ```
 
 The launcher runs the OpenCode v2 runtime by default (`MAGNOLIA_OPENCODE_V2=0` selects
-v1). It expects the v2 binary at `~/.local/share/magnolia-v2/bin/opencode`, or at the
-path in `MAGNOLIA_OPENCODE_V2_BIN`, and stops if the file is missing; nothing in Magnolia
-downloads it. The supported v2 version is **OpenCode 2.3.0**. Its release archives are
-published on the OpenCode releases page; for Linux arm64:
+v1). It resolves the v2 binary in order: `MAGNOLIA_OPENCODE_V2_BIN`, then
+`~/.local/share/magnolia-v2/bin/opencode`, then `opencode` on `PATH` (when
+`opencode --version` reports `2.x`). Nothing in Magnolia downloads OpenCode for you.
+If you want the pinned **OpenCode 2.3.0** release archive alongside another version,
+install it into `~/.local/share/magnolia-v2/bin` (example for Linux arm64):
 
 ```bash
 curl -fsSL -o opencode-linux-arm64.tar.gz \
@@ -55,21 +79,22 @@ matching archive from the same release and record its SHA-256 when you install i
 Check the shell utilities before launching:
 
 ```bash
-command -v git python3 bash curl timeout setsid
+command -v git python3 bash curl
 date +%s%N
 ```
 
-The date command must print digits only. A result ending in `N` is incompatible with
-Magnolia's GNU nanosecond timestamps. `setsid` starts the tool-daemon supervisor;
-`timeout` is used by the model setup probe.
+If you plan to use `magnolia-run`, `date +%s%N` must print digits only (a result
+ending in `N` indicates BSD `date` without GNU nanosecond timestamps). `setsid` and
+GNU `timeout` are used when present; both `compchem-tools-daemon.sh` and `magnolia`
+fall back to Python when they are absent.
 
-**macOS:** the Python packages can be installed, but stock BSD `date` and the absence
-of `setsid` prevent the supplied shell path from working as written. Use GNU coreutils
-with its unprefixed commands on `PATH`; installing `gdate` alone is not enough. Without
-`setsid`, run the tools server in a separate foreground terminal as described in
-[harness adaptation](harness-adaptation.md#start-the-tool-server). This does not provide
-automatic daemon restart. Check capture and reconnection before relying on this
-arrangement; it is not an end-to-end macOS compatibility claim.
+**macOS:** `compchem-tools-daemon.sh` falls back to Python `os.setsid()` and portable
+UTC timestamps, and `magnolia setup` falls back to Python when GNU `timeout` is
+absent. Launch sessions through `./opencode_cc_mem/softwares/bin/magnolia <project>`
+rather than bare `opencode` so the per-project tools daemon and plugin markers are
+started automatically. If you use `magnolia-run`, install GNU `coreutils` with its
+unprefixed `date` on `PATH` (installing `gdate` alone is not enough). Linux remains
+the primary tested environment.
 
 Scientific programs, a GPU, a cluster and Perspicacité are optional at this stage.
 The Python packages expose interfaces; they do not install HADDOCK3, ORCA, GROMACS
@@ -265,7 +290,7 @@ so give the agent the project path explicitly.
 |---|---|---|
 | `opencode_cc_mem/.magnolia/llm-setup.json` | Local model selections and memory-enabled flag | Setup or `magnolia memory set`; ignored by Git |
 | `opencode_cc_mem/opencode.json.template` | MCP connections, plugins, instruction paths and permissions | Review an intentional configuration change |
-| `opencode_cc_mem/opencode.json` | Generated client configuration | Inspect; edits are overwritten on launch |
+| `opencode_cc_mem/projects/<name>/opencode.json` | Generated per-project client configuration | Inspect; edits are overwritten on launch |
 | `projects/<name>/.magnolia/GOAL.md` | Project purpose and criteria | Review and edit with the project |
 
 The template enables optional Perspicacité at `localhost:8000/mcp`. If you do not run
@@ -280,9 +305,13 @@ use one project session at a time.
 In another terminal, from the repository root:
 
 ```bash
-./opencode_cc_mem/softwares/bin/compchem-tools-daemon.sh status
-(cd opencode_cc_mem && opencode mcp list)
+MAGNOLIA_OPENCODE_V2=1 MAGNOLIA_PROJECT_DIR=projects/onboarding_demo \
+  ./opencode_cc_mem/softwares/bin/compchem-tools-daemon.sh status
+(cd opencode_cc_mem/projects/onboarding_demo && opencode mcp list)
 ```
+
+*(Run `./opencode_cc_mem/softwares/bin/magnolia --print-env onboarding_demo` to see the
+resolved OpenCode binary, config path and per-project tools URL.)*
 
 The first checks a supervisor; the second checks client connections
 ([OpenCode MCP docs](https://opencode.ai/docs/mcp-servers/)). Neither alone proves a
@@ -323,11 +352,12 @@ even if the assistant produces a plausible answer.
 | Symptom | Check and next action |
 |---|---|
 | Python import fails | Repeat both installs in the same `.venv`; record Python/package versions |
-| `setsid` missing or timestamp arithmetic fails | Revisit step 1; a model change cannot repair shell dependencies |
+| Tools or plugins missing after running bare `opencode` | Launch via `./opencode_cc_mem/softwares/bin/magnolia <project>` so the per-project `opencode.json`, plugin markers and `compchem-tools` daemon are started |
+| `magnolia-run` timestamp arithmetic fails on macOS | Install GNU `coreutils` with unprefixed `date` on `PATH` (see step 1) |
 | Main model works, memory does not | Check the separate key/model route and `magnolia memory status`; rerun its probe |
-| Memory tools absent | Inspect generated `mcp.compchem-memory.enabled`; restart after successful setup |
-| Execution tools absent | Check daemon/client status and `opencode_cc_mem/logs/compchem-tools-http.log` |
-| Daemon says UP but calls fail | Status checks the supervisor, not an MCP round trip; inspect its log and port `8001` ownership |
+| Memory tools absent | Inspect generated `projects/<name>/opencode.json` (`mcp.servers.compchem-memory.disabled` in v2, `mcp.compchem-memory.enabled` in v1); restart after successful setup |
+| Execution tools absent | Run `magnolia --print-env <project>`, check daemon status for that project's port, and inspect `opencode_cc_mem/logs/compchem-tools-http.log` |
+| Daemon says UP but calls fail | Status checks the supervisor, not an MCP round trip; inspect its log and port ownership (base `8201` in v2, `8001` on `master` v1) |
 | Shell wrapper missing | Service `PATH` needs this checkout's `.venv/bin` and `opencode_cc_mem/softwares/bin` |
 | Records in the wrong notebook | Pass absolute `project_dir`; for shell, also set `cwd` to that project; restart for another project |
 | `project_switch_blocked` | Start a new session for the intended project rather than retrying the write |

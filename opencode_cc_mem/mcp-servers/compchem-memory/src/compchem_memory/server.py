@@ -1350,7 +1350,39 @@ def get_runs_index() -> str:
     return json.dumps(proj_m.get_run_history(pd), indent=2)
 
 
+def _patch_mcp_cancelled_respond() -> bool:
+    """Work around mcp 1.x bug where RequestResponder.respond() asserts
+    ``not self._completed`` before checking ``if not self.cancelled:``.
+
+    When a client cancels an in-flight synchronous tool call, ``cancel()`` sets
+    ``_completed = True`` and sends the cancellation error; when the sync
+    handler later returns, ``respond()`` raises ``AssertionError: Request
+    already responded to``, escaping the anyio TaskGroup and crashing the MCP
+    server process. Safe no-op on mcp >= 2.0 where ``mcp.shared.session`` is
+    absent.
+    """
+    try:
+        from mcp.shared.session import RequestResponder
+    except Exception:
+        return False
+    orig = getattr(RequestResponder, "respond", None)
+    if orig is None:
+        return False
+    if getattr(orig, "_magnolia_cancel_safe", False):
+        return True
+
+    async def _safe_respond(self, response):
+        if getattr(self, "cancelled", False) and getattr(self, "_completed", False):
+            return None
+        return await orig(self, response)
+
+    _safe_respond._magnolia_cancel_safe = True  # type: ignore[attr-defined]
+    RequestResponder.respond = _safe_respond  # type: ignore[method-assign]
+    return True
+
+
 if __name__ == "__main__":
+    _patch_mcp_cancelled_respond()
     # A native crash (sqlite/ssl/…) must leave a stack trace, not just a closed
     # MCP pipe. Keep the handle alive for the lifetime of the process.
     _crash_file = None
