@@ -1,9 +1,10 @@
 ---
 name: front-desk
 description: How the front session talks to Magnolia project lanes, starts read-only helpers, and relays change jobs. Use in a `magnolia front` session for any request about a project.
-version: 1.2
-last_verified: 2026-12-02
-tags: [front, router, lanes, relay, change-job, goal, depth]
+metadata:
+  version: "1.2"
+  last_verified: "2026-12-02"
+  tags: "[front, router, lanes, relay, change-job, goal, depth]"
 ---
 
 # Front desk protocol
