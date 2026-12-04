@@ -55,6 +55,11 @@ have a configured project default. Using the same absolute path avoids split rec
 For `run_shell`, set `cwd` to the project as well: `magnolia-run` locates the notebook
 by walking upward from that directory, not from the MCP `project_dir` argument.
 
+Interactive Claude Code sessions can load Magnolia's skills through the
+[`magnolia-skills` server](../opencode_cc_mem/mcp-servers/magnolia-skills/README.md).
+It is experimental and off by default; the README covers its separate environment
+and registration.
+
 ### Start the tool server
 
 For a diagnostic or manually supervised installation, use a dedicated terminal. Replace
