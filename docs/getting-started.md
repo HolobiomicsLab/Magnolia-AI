@@ -394,3 +394,44 @@ approved for that research. Keep machine credentials separate.
 
 Continue with [worked use cases](use-cases.md#two-worked-continuity-examples),
 [domain adaptation](domain-adaptation.md), [memory](memory.md) or [cluster setup](hpc.md).
+
+## 9. MCP skills (opt-in, experimental)
+
+OpenCode treats MCP skills as beta. Magnolia's default stays at OpenCode 2.3.0.
+To opt in, select OpenCode 2.4.4 or newer with `MAGNOLIA_OPENCODE_V2_BIN` and
+launch with `MAGNOLIA_MCP_SKILLS=1 magnolia PROJECT`. Magnolia adds
+`mcp_skills` to the launch flags and records it in the OpenCode service's flags.
+Recording it stops a running service, which every project shares, so a launch refuses
+to do that: run `MAGNOLIA_MCP_SKILLS=1 magnolia service restart` once, when no other
+project is at work, then launch.
+
+Put the servers for a project in its local `.magnolia/mcp-skills.json`. Magnolia
+merges them on each opted-in launch and keeps the template's entries on name collisions.
+
+```json
+{
+  "servers": {
+    "collegium": {
+      "type": "local",
+      "command": ["collegium", "mcp", "serve", "--profile", "default", "--skills-project", "PROJECT"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Run `MAGNOLIA_MCP_SKILLS=1 magnolia doctor PROJECT` to check the OpenCode version,
+the recorded flag, the running service's flag on Linux, and the project's MCP
+connections and skill listings.
+
+To turn it off, unset `MAGNOLIA_MCP_SKILLS`: the side file is then ignored. The flag
+stays recorded in the service until you remove it with
+`opencode service unset env OPENCODE_FLAGS`, which removes every recorded flag and,
+like any change to the service's environment, stops a running service.
+
+A withdrawn skill stays loadable until its server reconnects or the OpenCode service
+restarts. Use `magnolia service mcp-reconnect collegium --project <dir>` to refresh
+only that server for that project; `<dir>` is the project's directory
+(`opencode_cc_mem/projects/PROJECT`), not its name. The command works with the switch
+off, and never reloads the whole service. Magnolia treats text from MCP skills as
+untrusted data. [MCP skills rule](../opencode_cc_mem/rules/mcp-skills.md)
