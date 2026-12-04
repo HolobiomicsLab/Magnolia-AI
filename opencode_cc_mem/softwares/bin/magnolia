@@ -93,6 +93,7 @@ usage() {
 Usage: magnolia [--profile NAME] [setup] [--critic] <project>
        magnolia doctor [project]
        magnolia service [status|restart|start|stop]
+       magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]
        magnolia memory set <model> [--provider P]
        magnolia memory status
 
@@ -385,6 +386,46 @@ sp.write_text(json.dumps(d, indent=2) + "\n")
 PY
 }
 
+# Read the same side file for rendering and doctor.
+_read_mcp_skills_servers() {
+    "$PYTHON_CMD" - "$1/.magnolia/mcp-skills.json" "${2:-}" <<'PY'
+import json, pathlib, re, sys
+
+def valid_server(server):
+    if not isinstance(server, dict) or type(server.get("enabled", True)) is not bool:
+        return False
+    if "timeout" in server and (type(server["timeout"]) is not int or server["timeout"] <= 0):
+        return False
+    for key in ("environment", "headers"):
+        fields = server.get(key, {})
+        if not isinstance(fields, dict) or not all(isinstance(value, str) for value in fields.values()):
+            return False
+    if server.get("type") == "local":
+        command = server.get("command")
+        return (isinstance(command, list) and bool(command) and bool(command[0])
+                and all(isinstance(arg, str) for arg in command))
+    return server.get("type") == "remote" and isinstance(server.get("url"), str) and bool(server["url"])
+
+path = pathlib.Path(sys.argv[1])
+servers = {}
+try:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    entries = config.get("servers") if isinstance(config, dict) else None
+    if not isinstance(entries, dict) or not all(
+        re.fullmatch(r"[a-zA-Z0-9._-]+", name) and valid_server(server)
+        for name, server in entries.items()
+    ):
+        raise ValueError("expected a servers object with v1 MCP server definitions")
+    servers = entries
+except FileNotFoundError:
+    if path.is_symlink():
+        print(f"warning: ignoring unreadable {path}", file=sys.stderr)
+except (OSError, ValueError, RecursionError):
+    print(f"warning: ignoring unreadable or malformed {path}", file=sys.stderr)
+print(json.dumps(list(servers) if sys.argv[2] == "names" else servers))
+PY
+}
+
 # Render opencode.json: template substitutions + side-file LLM policy.
 # Memory MCP stays DISABLED until a memory model is configured and verified —
 # a half-configured memory server silently degrades (the 2026-08 freeze).
@@ -395,19 +436,22 @@ render_config() {
     # A single shared default let a session pin a daemon started by another
     # tree/project and inherit its env (2026-10-05 cross-tree, 2026-11-10
     # cross-project). Bases: master v1 8001, non-master v1 8101, v2 8201.
-    local branch base project_port
+    local branch base project_port mcp_skills='{}'
     branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
     base=8001
     [ "$branch" = "master" ] || base=8101
     [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ] && base=8201
     project_port="$(tools_port_for_project "${project:-unknown}" "$base")"
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+        mcp_skills="$(_read_mcp_skills_servers "$PROJECTS_DIR/$project")"
+    fi
     MAG_TPL="$TEMPLATE" MAG_CFG="$CONFIG" MAG_PROJ="$project" \
     MAG_ROOT="$REPO_ROOT" MAG_PY="$PYTHON_CMD" MAG_SETUP="$LLM_SETUP" \
     MAG_PORT="${COMPCHEM_TOOLS_PORT:-$project_port}" \
     MAG_PIN="$([ "$project" = "${MAGNOLIA_FRONT_PROJECT:-front}" ] && echo 1 || echo 0)" \
     MAG_OC_BIN="${OPENCODE_BIN:-}" \
-    "$PYTHON_CMD" - <<'PY'
-import json, os, pathlib
+    "$PYTHON_CMD" - 3<<< "$mcp_skills" <<'PY'
+import json, os, pathlib, sys
 setup = {}
 sp = pathlib.Path(os.environ["MAG_SETUP"])
 if sp.exists():
@@ -435,6 +479,15 @@ if mem_on:
             or str(setup["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
         if os.environ.get("MAG_OC_BIN"):
             env["MAGNOLIA_OPENCODE_BIN"] = os.environ["MAG_OC_BIN"]
+
+with os.fdopen(3, encoding="utf-8") as side:
+    mcp_skills = json.load(side)
+for name, server in mcp_skills.items():
+    mcp = cfg.setdefault("mcp", {})
+    if name in mcp:
+        print(f"warning: mcp-skills.json cannot override template MCP server '{name}'", file=sys.stderr)
+    else:
+        mcp[name] = server
 
 # opencode v2 shape translation (2026-10-06, gate-1 follow-up). Applied ONLY
 # in v2 mode (--opencode-v2): the template stays the single source of truth
@@ -693,6 +746,52 @@ _find_opencode_v2_bin() {
     return 1
 }
 
+_supports_mcp_skills() {
+    [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && "$PYTHON_CMD" - "$1" <<'PY'
+import re, sys
+
+match = re.fullmatch(r"(?:opencode\s+)?v?([0-9]+)\.([0-9]+)\.([0-9]+)", sys.argv[1].strip())
+sys.exit(0 if match and tuple(map(int, match.groups())) >= (2, 4, 4) else 1)
+PY
+}
+
+_require_mcp_skills() {
+    local version
+    version="$("$1" --version 2>/dev/null | head -1)" || version=""
+    if ! _supports_mcp_skills "$version"; then
+        echo "error: MAGNOLIA_MCP_SKILLS requires OpenCode 2.4.4 or newer in v2 mode (found ${version:-unknown}); unset MAGNOLIA_MCP_SKILLS to launch without MCP skills." >&2
+        return 1
+    fi
+}
+
+# True when a flag list turns mcp_skills on: named, or through the wildcard
+# `all` (every flag that is not opt-in only), and not negated.
+_has_mcp_skills_flag() {
+    local enabled='(^|,)[[:space:]]*(mcp_skills|all)[[:space:]]*(,|$)'
+    local disabled='(^|,)[[:space:]]*-mcp_skills[[:space:]]*(,|$)'
+    [[ "$1" =~ $enabled && ! "$1" =~ $disabled ]]
+}
+
+_with_mcp_skills_flag() {
+    "$PYTHON_CMD" - "$1" <<'PY'
+import sys
+
+flags = []
+enabled = False
+for flag in sys.argv[1].split(",") if sys.argv[1] else []:
+    if flag.strip() == "-mcp_skills":
+        continue
+    if flag.strip() == "mcp_skills":
+        if enabled:
+            continue
+        enabled = True
+    flags.append(flag)
+if not enabled:
+    flags.append("mcp_skills")
+print(",".join(flags))
+PY
+}
+
 # Persist OPENCODE_DB in OpenCode v2's service config when unset so even a bare
 # `opencode service restart` or reboot stays on Magnolia's isolated v2 database.
 _ensure_v2_service_db() {
@@ -702,6 +801,36 @@ _ensure_v2_service_db() {
     cur="$("$oc_bin" service get env OPENCODE_DB 2>/dev/null | tr -d '\r\n' || true)"
     if [ -z "$cur" ]; then
         "$oc_bin" service set env OPENCODE_DB "$db_path" >/dev/null 2>&1 || true
+    fi
+}
+
+# Persist mcp_skills in the service's OPENCODE_FLAGS, keeping the flags already
+# there. OpenCode 2.4.4 stops a running service when a service env value is
+# written, and every project shares that service: a launch never does it on its
+# own (it refuses and names the command), `magnolia service start|restart` does.
+_ensure_v2_service_mcp_skills() {
+    local oc_bin="$1" caller="${2:-launch}" current merged status
+    if ! current="$("$oc_bin" service get env OPENCODE_FLAGS 2>/dev/null)"; then
+        echo "error: could not read persisted OpenCode service OPENCODE_FLAGS." >&2
+        return 1
+    fi
+    current="${current%$'\r'}"
+    ! _has_mcp_skills_flag "$current" || return 0
+    merged="$(_with_mcp_skills_flag "$current")" || return 1
+    if [ "$caller" = "launch" ]; then
+        # `service status` prints the service URL, or "stopped". Anything but
+        # "stopped" is taken for a running service.
+        status="$("$oc_bin" service status 2>/dev/null)" || status=""
+        if [ "$status" != "stopped" ]; then
+            echo "error: the OpenCode service is not stopped and has no mcp_skills recorded; recording the flag stops it for every project." >&2
+            echo "  when no other project is at work, run: MAGNOLIA_MCP_SKILLS=1 magnolia service restart" >&2
+            echo "  then launch again, or unset MAGNOLIA_MCP_SKILLS to launch without MCP skills." >&2
+            return 1
+        fi
+    fi
+    if ! "$oc_bin" service set env OPENCODE_FLAGS "$merged" >/dev/null 2>&1; then
+        echo "error: could not persist mcp_skills in OpenCode service OPENCODE_FLAGS." >&2
+        return 1
     fi
 }
 
@@ -724,18 +853,178 @@ _find_service_db_mismatch() {
     return 1
 }
 
+# Use the registration for the selected channel, as OpenCode does.
+_opencode_service_api() {
+    "$PYTHON_CMD" - "$@" <<'PY'
+import base64, json, os, pathlib, re, subprocess, sys, time
+from urllib.parse import quote, urlencode, urlsplit
+
+def registration():
+    channel = os.environ.get("OPENCODE_CHANNEL", "")
+    name = "service.json"
+    if channel not in ("", "latest", "dev", "beta", "next"):
+        name = "service-" + re.sub(r"[^a-zA-Z0-9._-]", "-", channel) + ".json"
+    state = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state")
+    try:
+        info = json.loads((state / "opencode" / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+def running_flags(info):
+    pid = info.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return 1
+    try:
+        environment = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return 1
+    key = b"OPENCODE_FLAGS="
+    for entry in environment.split(b"\0"):
+        if entry.startswith(key):
+            print(entry[len(key):].decode(errors="replace"))
+            break
+    return 0
+
+def password_may_go_to(address):
+    try:
+        parts = urlsplit(address)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    loopback = host in ("localhost", "::1") or re.fullmatch(r"127(\.[0-9]{1,3}){3}", host) is not None
+    return parts.scheme == "https" or (parts.scheme == "http" and loopback)
+
+def request(method, route, seconds):
+    if not isinstance(url, str) or not url or not isinstance(password, str):
+        return 0, {}
+    auth = base64.b64encode(f"opencode:{password}".encode()).decode("ascii")
+    curl_config = f'header = "Authorization: Basic {auth}"\n'
+    try:
+        response = subprocess.run(
+            ["curl", "-q", "-K", "-", "--silent", "--noproxy", "*", "--proto", "=http,https",
+             "--globoff", "--path-as-is", "--max-time", str(seconds), "--request", method,
+             "--url", f"{url.rstrip('/')}{route}?{location}", "--write-out", "\n%{http_code}"],
+            input=curl_config.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError):
+        return 0, {}
+    body, _, code = response.stdout.rpartition(b"\n")
+    if response.returncode or not code.isdigit():
+        return 0, {}
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = {}
+    return int(code), data if isinstance(data, dict) else {}
+
+def rows(route):
+    status, payload = request("GET", route, 5)
+    data = payload.get("data")
+    return [entry for entry in data if isinstance(entry, dict)] if status == 200 and isinstance(data, list) else []
+
+def check_skills(names):
+    for attempt in range(3):
+        connected = {
+            entry["name"] for entry in rows("/api/mcp")
+            if isinstance(entry.get("name"), str)
+            and isinstance(entry.get("status"), dict) and entry["status"].get("status") == "connected"
+        }
+        sources = set()
+        for entry in rows("/api/skill"):
+            skill_id = entry.get("id")
+            if isinstance(skill_id, str):
+                server, _, skill = skill_id.partition(":")
+                if skill:
+                    sources.add(server)
+        if set(names) <= connected & sources:
+            break
+        if attempt < 2:
+            time.sleep(1)
+    for name in names:
+        print(f"{name}\t{int(name in connected)}\t{int(name in sources)}")
+
+def reconnect(server):
+    status, data = request("POST", f"/api/experimental/mcp/{server}/connect", 30)
+    if status == 204:
+        print(f"MCP server '{server}' reconnected for {directory}.")
+        return 0
+    if status == 404 and data.get("_tag") == "McpServerNotFoundError":
+        message = f"MCP server '{server}' is not configured for {directory}."
+    elif status == 404:
+        message = "This OpenCode has no MCP reconnect endpoint (requires 2.4.4 or newer)."
+    elif status == 401:
+        message = "OpenCode service refused the password."
+    elif status == 0:
+        message = "no OpenCode service is reachable."
+    else:
+        message = f"OpenCode service rejected the reconnect (HTTP {status})."
+    print(f"error: {message} MCP skills refresh at the next restart of the service.", file=sys.stderr)
+    return 1
+
+action = sys.argv[1]
+if action == "running-flags":
+    sys.exit(running_flags(registration()))
+
+directory = sys.argv[2]
+location = urlencode({"location[directory]": directory}, quote_via=quote)
+override = sys.argv[4] if action == "reconnect" else ""
+info = {} if override else registration()
+url = override or info.get("url")
+password = os.environ.get("OPENCODE_SERVER_PASSWORD", "") if override else info.get("password")
+if isinstance(url, str) and url and not password_may_go_to(url):
+    print("error: the service URL must be https, or http on a loopback address; "
+          "the password is not sent anywhere else.", file=sys.stderr)
+    sys.exit(1)
+if action == "reconnect":
+    sys.exit(reconnect(sys.argv[3]))
+if not url or not isinstance(password, str):
+    sys.exit(1)
+check_skills(json.loads(sys.argv[3]))
+PY
+}
+
+_cmd_mcp_reconnect() {
+    local server="${1:-}" project="" server_url="" directory
+    if [[ ! "$server" =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ ]]; then
+        echo "error: invalid MCP server name (letters, digits, dot, underscore or hyphen, starting with a letter, a digit or an underscore)." >&2
+        return 1
+    fi
+    shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --project|--server-url)
+                if [ -z "${2:-}" ]; then
+                    echo "error: '$1' requires a value." >&2
+                    return 1
+                fi
+                if [ "$1" = "--project" ]; then project="$2"; else server_url="$2"; fi
+                shift 2
+                ;;
+            *) echo "error: unknown mcp-reconnect option '$1'." >&2; return 1 ;;
+        esac
+    done
+    if [ ! -d "$project" ] || ! directory="$(CDPATH= cd -- "$project/." 2>/dev/null && pwd -P)"; then
+        echo "error: mcp-reconnect requires --project <dir> with an existing directory." >&2
+        return 1
+    fi
+    _opencode_service_api reconnect "$directory" "$server" "$server_url"
+}
+
 # Manage the OpenCode v2 background service with Magnolia's OPENCODE_DB and env.
 cmd_service() {
     local action="${1:-status}"
     case "$action" in
         status|restart|start|stop) ;;
+        mcp-reconnect) shift; _cmd_mcp_reconnect "$@"; return $? ;;
         -h|--help)
             echo "Usage: magnolia service [status|restart|start|stop]"
+            echo "       magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]"
             echo "Manage the OpenCode v2 background daemon with Magnolia's OPENCODE_DB."
             return 0
             ;;
         *)
-            echo "error: unknown service action '$action' (expected status|restart|start|stop)" >&2
+            echo "error: unknown service action '$action' (expected status|restart|start|stop|mcp-reconnect)" >&2
             return 1
             ;;
     esac
@@ -743,7 +1032,10 @@ cmd_service() {
         echo "error: 'magnolia service' requires OpenCode v2 (MAGNOLIA_OPENCODE_V2=1)." >&2
         return 1
     fi
-    local oc_bin=""
+    local oc_bin="" skills=0
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ] && { [ "$action" = "start" ] || [ "$action" = "restart" ]; }; then
+        skills=1
+    fi
     if ! oc_bin="$(_find_opencode_v2_bin)"; then
         echo "error: opencode v2 binary not found (install opencode or set MAGNOLIA_OPENCODE_V2_BIN)" >&2
         return 1
@@ -754,6 +1046,10 @@ cmd_service() {
         export OPENCODE_DB
     fi
     if [ "$action" = "start" ] || [ "$action" = "restart" ]; then
+        if [ "$skills" = "1" ]; then
+            _require_mcp_skills "$oc_bin" || return 1
+            _ensure_v2_service_mcp_skills "$oc_bin" service || return 1
+        fi
         _ensure_v2_service_db "$oc_bin" "$OPENCODE_DB"
     fi
     OPENCODE_DB="$OPENCODE_DB" "$oc_bin" service "$action"
@@ -762,6 +1058,49 @@ cmd_service() {
         echo "OpenCode v2 service (${action}) ready with OPENCODE_DB=$OPENCODE_DB"
     fi
     return "$rc"
+}
+
+_doctor_mcp_skills_env() {
+    local oc_bin="$1" persisted="" running
+    [ -n "$oc_bin" ] && [ -x "$oc_bin" ] || return 0
+    persisted="$("$oc_bin" service get env OPENCODE_FLAGS 2>/dev/null)" || persisted=""
+    if _has_mcp_skills_flag "$persisted"; then
+        _ok "OpenCode service OPENCODE_FLAGS has mcp_skills persisted"
+    else
+        _fail "OpenCode service OPENCODE_FLAGS is missing persisted mcp_skills — run: MAGNOLIA_MCP_SKILLS=1 magnolia service restart"
+    fi
+    if [ "$(uname -s)" != "Linux" ]; then
+        _info "The running OpenCode service environment cannot be read on this platform"
+    elif ! running="$(_opencode_service_api running-flags)"; then
+        _info "The running OpenCode service environment is unavailable"
+    elif _has_mcp_skills_flag "$running"; then
+        _ok "Running OpenCode service OPENCODE_FLAGS has mcp_skills"
+    else
+        _warn "Running OpenCode service OPENCODE_FLAGS is missing mcp_skills — run: MAGNOLIA_MCP_SKILLS=1 magnolia service restart"
+    fi
+}
+
+_doctor_mcp_skills_project() {
+    local directory="$1" names rows server connected listed
+    names="$(_read_mcp_skills_servers "$directory" names)"
+    [ "$names" != "[]" ] || return 0
+    directory="$(cd -- "$directory" >/dev/null 2>&1 && pwd -P)" || return 0
+    if ! rows="$(_opencode_service_api check "$directory" "$names")"; then
+        _fail "Cannot check served MCP skills for $directory. No usable OpenCode service registration."
+        return 0
+    fi
+    while IFS=$'\t' read -r server connected listed; do
+        if [ "$connected" = "1" ]; then
+            _ok "MCP skills server '$server' is connected"
+        else
+            _fail "MCP skills server '$server' is not connected"
+        fi
+        if [ "$listed" = "1" ]; then
+            _ok "MCP server '$server' has a skill listed"
+        else
+            _fail "MCP server '$server' has no skill listed"
+        fi
+    done <<< "$rows"
 }
 
 cmd_doctor() {
@@ -815,12 +1154,20 @@ cmd_doctor() {
             _fail "OpenCode v2 not found — install with: npm install -g opencode-ai"
         else
             oc_ver="$("$oc_bin" --version 2>/dev/null | head -1 || true)"
-            case "$oc_ver" in
-                *2.*|2.*) _ok "OpenCode ${oc_ver} ($oc_bin)" ;;
-                *)
-                    _fail "OpenCode ${oc_ver:-unknown} ($oc_bin) is not v2 — upgrade (npm install -g opencode-ai) or run with MAGNOLIA_OPENCODE_V2=0"
-                    ;;
-            esac
+            if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+                if _supports_mcp_skills "$oc_ver"; then
+                    _ok "OpenCode ${oc_ver} ($oc_bin) supports MCP skills (requires 2.4.4 or newer)"
+                else
+                    _fail "MCP skills require OpenCode 2.4.4 or newer (found ${oc_ver:-unknown})"
+                fi
+            else
+                case "$oc_ver" in
+                    *2.*|2.*) _ok "OpenCode ${oc_ver} ($oc_bin)" ;;
+                    *)
+                        _fail "OpenCode ${oc_ver:-unknown} ($oc_bin) is not v2 — upgrade (npm install -g opencode-ai) or run with MAGNOLIA_OPENCODE_V2=0"
+                        ;;
+                esac
+            fi
         fi
     else
         if command -v opencode >/dev/null 2>&1; then
@@ -830,6 +1177,12 @@ cmd_doctor() {
         else
             _fail "opencode not found on PATH"
         fi
+        if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+            _fail "MCP skills require OpenCode 2.4.4 or newer in v2 mode (found ${oc_ver:-unknown} in v1 mode)"
+        fi
+    fi
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ] && [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ]; then
+        _doctor_mcp_skills_env "$oc_bin"
     fi
 
     # 3. Daemon script & shell helpers
@@ -929,14 +1282,28 @@ PY
                     local m_pid="${mismatch%%$'\t'*}" m_db="${mismatch#*$'\t'}"
                     _warn "OpenCode background service (PID $m_pid) is using ${m_db:-default opencode.db} instead of $want_db — run: magnolia service restart"
                 fi
-                local mcp_out=""
-                mcp_out="$(_run_with_timeout 10 bash -c 'cd "$1" && "$2" mcp list' _ "$pdir" "$oc_bin" 2>/dev/null || true)"
-                if printf '%s\n' "$mcp_out" | grep -qE "compchem-memory.*connected"; then
+                local mcp_out="" attempt=1 tries=1 connected_pattern="compchem-memory.*connected"
+                if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+                    tries=3
+                    connected_pattern="compchem-memory[[:space:]]+connected[[:space:]]*$"
+                fi
+                while :; do
+                    mcp_out="$(_run_with_timeout 10 bash -c 'cd "$1" && "$2" mcp list' _ "$pdir" "$oc_bin" 2>/dev/null || true)"
+                    if [ "$attempt" -eq "$tries" ] || printf '%s\n' "$mcp_out" | grep -qE "$connected_pattern"; then
+                        break
+                    fi
+                    sleep 1
+                    attempt=$((attempt + 1))
+                done
+                if printf '%s\n' "$mcp_out" | grep -qE "$connected_pattern"; then
                     _ok "compchem-memory MCP is connected in OpenCode"
                 elif printf '%s\n' "$mcp_out" | grep -qE "compchem-memory.*failed"; then
                     _fail "compchem-memory MCP is failed in OpenCode — run: magnolia service restart"
                 fi
             fi
+        fi
+        if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+            _doctor_mcp_skills_project "$pdir"
         fi
     fi
 
@@ -1475,7 +1842,7 @@ if [ "${1:-}" = "doctor" ]; then
 fi
 if [ "${1:-}" = "service" ]; then
     shift
-    cmd_service "${1:-status}"
+    cmd_service "$@"
     exit $?
 fi
 if [ "${1:-}" = "memory" ]; then
@@ -1530,6 +1897,19 @@ if [ -z "$PROJECT" ]; then
     echo >&2
     usage >&2
     exit 1
+fi
+
+# MCP skills are refused here, before a project is created, when the OpenCode
+# in use cannot serve them. A missing or v1 binary is reported further down,
+# as without the switch.
+if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+        echo "error: MAGNOLIA_MCP_SKILLS requires OpenCode 2.4.4 or newer in v2 mode (MAGNOLIA_OPENCODE_V2=${MAGNOLIA_OPENCODE_V2:-} selects v1); unset MAGNOLIA_MCP_SKILLS to launch without MCP skills." >&2
+        exit 1
+    fi
+    if mcp_skills_bin="$(_find_opencode_v2_bin)"; then
+        _require_mcp_skills "$mcp_skills_bin" || exit 1
+    fi
 fi
 
 # The front session gets a home project without a prompt. It is not a lane:
@@ -1607,6 +1987,11 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
         export OPENCODE_DB
     fi
     if [ "${PRINT_ENV:-0}" != "1" ]; then
+        if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+            _ensure_v2_service_mcp_skills "$OPENCODE_BIN" || exit 1
+            OPENCODE_FLAGS="$(_with_mcp_skills_flag "${OPENCODE_FLAGS:-}")"
+            export OPENCODE_FLAGS
+        fi
         _ensure_v2_service_db "$OPENCODE_BIN" "$OPENCODE_DB"
         _db_mismatch=""
         if _db_mismatch="$(_find_service_db_mismatch "$OPENCODE_DB")"; then
