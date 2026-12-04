@@ -85,6 +85,39 @@ def test_memory_provider_honours_an_explicit_provider():
     assert memory_provider("deepseek/deepseek-v4.1-flash", "deepseek") == "deepseek"
 
 
+def test_opencode_env_provider_only_keeps_the_provider_key():
+    base = {
+        "PATH": "/bin",
+        "MISTRAL_API_KEY": "mistral-secret",
+        "MAGNOLIA_MEMORY_PROVIDER": "mistral",
+    }
+    env = opencode_env(base)
+    assert env["MISTRAL_API_KEY"] == "mistral-secret"
+
+
+def test_opencode_env_opencode_go_provider_alias_keeps_the_go_key():
+    base = {
+        "PATH": "/bin",
+        "OPENCODE_GO_API_KEY": "go-secret",
+        "DEEPSEEK_API_KEY": "deepseek-secret",
+        "MAGNOLIA_MEMORY_PROVIDER": "opencode-go",
+        "MAGNOLIA_MEMORY_MODEL": "deepseek-v4.1-flash",
+    }
+    env = opencode_env(base)
+    assert env["OPENCODE_GO_API_KEY"] == "go-secret"
+    assert "DEEPSEEK_API_KEY" not in env
+
+
+def test_opencode_env_legacy_memory_model_keeps_the_key():
+    base = {
+        "PATH": "/bin",
+        "MISTRAL_API_KEY": "mistral-secret",
+        "MAGNOLIA_LLM_MODEL": "mistral-large-latest",
+    }
+    env = opencode_env(base)
+    assert env["MISTRAL_API_KEY"] == "mistral-secret"
+
+
 def test_opencode_env_keeps_system_and_memory_key_only():
     config = {
         "mcp": {

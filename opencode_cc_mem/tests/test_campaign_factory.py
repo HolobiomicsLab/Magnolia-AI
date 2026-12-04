@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from campaign_runner.cli import _build_runner
-from campaign_runner.factory import build_runner
+from campaign_runner.factory import build_runner, protocol_models
 from campaign_runner.jobs import FakeJobBackend
+from campaign_runner.models import Protocol
 from campaign_runner.state import CampaignStore
 from router_runner import agentd
 from router_runner.campaign_adapter import CompositeAdapter
@@ -66,6 +67,23 @@ def _protocol(project: str) -> dict:
             },
         ],
     }
+
+
+def test_protocol_models_lists_every_model_the_campaign_calls():
+    data = _protocol("demo")
+    data["worker"]["hard_stage_model"] = "deepseek/deepseek-v4-pro"
+    data["reviewer"] = {
+        "enabled": True,
+        "model": "mistral/mistral-large-4-0",
+        "alternate_model": "openai/gpt-4o",
+    }
+    data["stages"][1]["model"] = "kimi-for-coding/k3"
+    models = protocol_models(Protocol.from_dict(data))
+    assert models[0] == "deepseek/deepseek-flash"
+    assert "deepseek/deepseek-v4-pro" in models
+    assert "mistral/mistral-large-4-0" in models
+    assert "openai/gpt-4o" in models
+    assert "kimi-for-coding/k3" in models
 
 
 def _campaign(tmp_path: Path, name: str) -> Campaign:

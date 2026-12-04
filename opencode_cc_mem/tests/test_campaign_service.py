@@ -252,6 +252,30 @@ def test_service_env_reads_the_project_config_when_content_has_only_steps(
     assert "OPENAI_API_KEY" not in seen["env"]
 
 
+def test_service_env_keeps_the_keys_of_the_campaign_models(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen["env"] = kwargs["env"]
+        return _FakeProcess()
+
+    monkeypatch.setattr(service_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(service_module, "_healthy", lambda port, password: True)
+    monkeypatch.setattr(service_module, "redact_file", lambda path: None)
+    monkeypatch.setenv("MISTRAL_API_KEY", "mistral-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    ensure_service(
+        project,
+        "opencode",
+        str(tmp_path / "db"),
+        models=["mistral/mistral-large-4-0"],
+    )
+    assert seen["env"]["MISTRAL_API_KEY"] == "mistral-secret"
+    assert "OPENAI_API_KEY" not in seen["env"]
+
+
 def test_service_that_never_lists_agents_is_stopped(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()

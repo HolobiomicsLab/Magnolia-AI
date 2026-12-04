@@ -48,6 +48,20 @@ def derive_project_dir(run_dir: Path) -> Path:
     return run_dir.parent.parent
 
 
+def protocol_models(protocol: Protocol) -> list[str]:
+    """Return every model the campaign may call through the service."""
+    models = [protocol.worker.model]
+    if protocol.worker.hard_stage_model:
+        models.append(protocol.worker.hard_stage_model)
+    models.extend(stage.model for stage in protocol.stages if stage.model)
+    if protocol.reviewer.enabled:
+        if protocol.reviewer.model:
+            models.append(protocol.reviewer.model)
+        if protocol.reviewer.alternate_model:
+            models.append(protocol.reviewer.alternate_model)
+    return models
+
+
 def service_settings(protocol: Protocol) -> tuple[str, list[str]]:
     """OPENCODE_CONFIG_CONTENT and required agents for the dedicated service.
 
@@ -141,6 +155,7 @@ def build_runner(
                 database,
                 config_content=config_content,
                 required_agents=required_agents,
+                models=protocol_models(protocol),
             )
         except Exception as exc:
             raise CampaignError(f"dedicated opencode service unavailable: {exc}") from exc

@@ -12,6 +12,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -192,6 +193,7 @@ def ensure_service(
     timeout_seconds: float = 30.0,
     config_content: str | None = None,
     required_agents: Sequence[str] = (),
+    models: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Start (or reuse) the project's dedicated service.
 
@@ -238,12 +240,10 @@ def ensure_service(
     port = _choose_port()
     log_path = _log_path(project)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    # The service may spawn MCP servers and provider clients.  Give it the
-    # keys named by its config and the memory model, not every key in the
-    # operator's shell.
     # The service may spawn MCP servers and provider clients.  Read every
     # configuration OpenCode will see: the caller's content (agent steps) and
-    # the project's opencode.json (MCP servers and memory model).
+    # the project's opencode.json (MCP servers and memory model), and keep the
+    # keys of the models this campaign calls.
     configs_for_env = []
     if config_content is not None:
         configs_for_env.append(config_content)
@@ -253,7 +253,7 @@ def ensure_service(
         )
     except OSError:
         pass
-    environment = opencode_env(configs=configs_for_env)
+    environment = opencode_env(configs=configs_for_env, models=models)
     environment.update(
         {
             "OPENCODE_DB": db_path,

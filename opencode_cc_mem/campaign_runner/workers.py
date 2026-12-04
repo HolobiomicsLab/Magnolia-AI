@@ -158,7 +158,18 @@ class OpenCodeExecutor:
                 include_memory_key=False,
             )
         else:
-            environment = opencode_env(config=base_config, models=[self.model])
+            project_configs = []
+            try:
+                project_configs.append(
+                    (Path(cwd) / "opencode.json").read_text(encoding="utf-8")
+                )
+            except OSError:
+                pass
+            environment = opencode_env(
+                config=base_config,
+                configs=project_configs,
+                models=[self.model],
+            )
         if self.environment:
             environment.update(self.environment)
         environment["PWD"] = str(Path(cwd).resolve())

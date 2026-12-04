@@ -198,8 +198,11 @@ def is_secret(name: str) -> bool:
 
 def memory_provider(model: str | None, explicit: str | None = None) -> str | None:
     """Return the provider compchem_memory.llm would use for ``model``."""
-    if explicit and explicit.strip().lower() in _PROVIDER_ENV:
-        return explicit.strip().lower()
+    if explicit:
+        key = explicit.strip().lower()
+        key = _OPENCODE_PROVIDER_ALIASES.get(key, key)
+        if key in _PROVIDER_ENV:
+            return key
     if not model:
         return None
     lowered = model.strip().lower()
@@ -305,22 +308,40 @@ def _memory_key_names(
     """Return the key and base URL names the memory MCP may need."""
     models: list[str] = []
     providers: list[str] = []
+    legacy_models: list[str] = []
+    legacy_providers: list[str] = []
     for config in configs:
         parsed = _as_json(config)
         models.extend(str(item) for item in _walk_values(parsed, "MAGNOLIA_MEMORY_MODEL"))
         providers.extend(
             str(item) for item in _walk_values(parsed, "MAGNOLIA_MEMORY_PROVIDER")
         )
+        legacy_models.extend(str(item) for item in _walk_values(parsed, "MAGNOLIA_LLM_MODEL"))
+        legacy_providers.extend(
+            str(item) for item in _walk_values(parsed, "MAGNOLIA_LLM_PROVIDER")
+        )
     if not models and base.get("MAGNOLIA_MEMORY_MODEL"):
         models = [base["MAGNOLIA_MEMORY_MODEL"]]
     if not providers and base.get("MAGNOLIA_MEMORY_PROVIDER"):
         providers = [base["MAGNOLIA_MEMORY_PROVIDER"]]
+    if not models and base.get("MAGNOLIA_LLM_MODEL"):
+        legacy_models = [base["MAGNOLIA_LLM_MODEL"]]
+    if not providers and base.get("MAGNOLIA_LLM_PROVIDER"):
+        legacy_providers = [base["MAGNOLIA_LLM_PROVIDER"]]
+    if not models:
+        models = legacy_models
+    if not providers:
+        providers = legacy_providers
     explicit = providers[0] if providers else None
     names: set[str] = set()
     for model in models:
         names.update(provider_key_names(memory_provider(model, explicit)))
-    if models and not names:
-        # Unknown memory model: keep the documented default provider key.
+    if not models and providers:
+        # The operator set only a provider; llm.py then uses its default model.
+        for provider in providers:
+            names.update(provider_key_names(memory_provider(None, provider)))
+    if (models or providers) and not names:
+        # Unknown memory model or provider: keep the documented default key.
         names.update(provider_key_names("deepseek"))
     if not models and not providers:
         # No memory model is configured anywhere.  If a config explicitly

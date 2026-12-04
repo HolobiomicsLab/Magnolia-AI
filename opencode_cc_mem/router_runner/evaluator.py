@@ -130,7 +130,10 @@ class GenerativeEvaluator:
         try:
             out = subprocess.run(
                 [binary, "--standalone", "run", "--model", model, prompt],
-                env={**opencode_env(models=[model]), "OPENCODE_DB": db},
+                env={
+                    **opencode_env(models=[model], include_memory_key=False),
+                    "OPENCODE_DB": db,
+                },
                 stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=90, check=False,
             )
