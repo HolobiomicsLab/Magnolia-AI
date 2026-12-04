@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from .child_env import script_env
 from .process import ProcessControl, run_process
 from .security import SecurityError, ensure_within, redact_paths, redact_structure
 
@@ -91,7 +91,7 @@ def run_gate(
     rendered = render_argv(argv, context)
     stdout_path = attempt_dir / "gate.stdout.log"
     stderr_path = attempt_dir / "gate.stderr.log"
-    environment = dict(os.environ)
+    environment = script_env()
     environment.update(
         {
             "MAGNOLIA_RUN_DIR": str(run_dir),

@@ -29,6 +29,8 @@ import re
 
 import httpx
 
+from campaign_runner.child_env import opencode_env
+
 # The memory server's llm.py lives in a different package tree; load it by path.
 _LLM_PATH = (
     Path(__file__).resolve().parents[1] / "mcp-servers" / "compchem-memory" / "src" / "compchem_memory" / "llm.py"
@@ -77,7 +79,7 @@ def _catalog_has_model(model: str) -> bool:
         out = subprocess.run(
             # --standalone: see _call_go_model.
             [v2, "--standalone", "api", "get", "/api/model"],
-            env={**os.environ, "OPENCODE_DB": db},
+            env={**opencode_env(include_memory_key=False), "OPENCODE_DB": db},
             capture_output=True, text=True, timeout=15, check=False,
         )
         if out.returncode != 0:
@@ -128,7 +130,10 @@ class GenerativeEvaluator:
         try:
             out = subprocess.run(
                 [binary, "--standalone", "run", "--model", model, prompt],
-                env={**os.environ, "OPENCODE_DB": db},
+                env={
+                    **opencode_env(models=[model], include_memory_key=False),
+                    "OPENCODE_DB": db,
+                },
                 stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=90, check=False,
             )

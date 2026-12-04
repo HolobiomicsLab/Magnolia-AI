@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from .child_env import opencode_env
 from .process import ProcessControl, run_process
 from .security import redact_paths
 
@@ -148,7 +148,28 @@ class OpenCodeExecutor:
     ) -> WorkerResult:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         retry_limit = self.max_format_retries if retries is None else retries
-        environment = dict(os.environ)
+        base_config = (self.environment or {}).get("OPENCODE_CONFIG_CONTENT")
+        if self.server_url:
+            # The client only authenticates to the local server.  It does not
+            # call an upstream provider or run the memory MCP.
+            environment = opencode_env(
+                config=base_config,
+                allow=["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
+                include_memory_key=False,
+            )
+        else:
+            project_configs = []
+            try:
+                project_configs.append(
+                    (Path(cwd) / "opencode.json").read_text(encoding="utf-8")
+                )
+            except OSError:
+                pass
+            environment = opencode_env(
+                config=base_config,
+                configs=project_configs,
+                models=[self.model],
+            )
         if self.environment:
             environment.update(self.environment)
         environment["PWD"] = str(Path(cwd).resolve())

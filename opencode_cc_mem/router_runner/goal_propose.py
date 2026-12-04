@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from campaign_runner.child_env import opencode_env
 from campaign_runner.workers import parse_run_events
 
 from router_runner.goal_driver import (
@@ -415,6 +416,10 @@ def run_read_only_agent(
         "OPENCODE_DB", os.path.expanduser("~/.local/share/opencode/opencode-v2.db")
     )
     started = time.monotonic()
+    try:
+        project_config = (project / "opencode.json").read_text(encoding="utf-8")
+    except OSError:
+        project_config = None
     # --standalone gives this one-shot call its own private server (see
     # evaluator.py); without it a shared background service may keep the
     # first caller's environment.
@@ -432,7 +437,10 @@ def run_read_only_agent(
             prompt,
         ],
         cwd=str(project),
-        env={**os.environ, "OPENCODE_DB": database},
+        env={
+            **opencode_env(config=project_config, models=[model]),
+            "OPENCODE_DB": database,
+        },
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
