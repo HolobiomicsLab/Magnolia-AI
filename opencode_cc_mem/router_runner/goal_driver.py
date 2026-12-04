@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
+from campaign_runner.child_env import script_env
+
 from router_runner.change_request import ChangeRequest, ChangeRequestError
 from router_runner.goal_schema import (
     Goal,
@@ -955,7 +957,7 @@ class GoalDriver:
                 completed = subprocess.run(
                     list(self.goal.goal_test.argv),
                     cwd=self.project,
-                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    env={**script_env(), "PYTHONDONTWRITEBYTECODE": "1"},
                     capture_output=True,
                     text=True,
                     timeout=self.goal.goal_test.timeout_seconds,
@@ -1016,7 +1018,7 @@ class GoalDriver:
         completed = subprocess.run(
             list(score_argv),
             cwd=self.project,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            env={**script_env(), "PYTHONDONTWRITEBYTECODE": "1"},
             capture_output=True,
             text=True,
             timeout=self.goal.goal_test.timeout_seconds,

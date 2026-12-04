@@ -241,13 +241,19 @@ def ensure_service(
     # The service may spawn MCP servers and provider clients.  Give it the
     # keys named by its config and the memory model, not every key in the
     # operator's shell.
-    config_for_env = config_content
-    if config_for_env is None:
-        try:
-            config_for_env = (project / "opencode.json").read_text(encoding="utf-8")
-        except OSError:
-            config_for_env = None
-    environment = opencode_env(config=config_for_env)
+    # The service may spawn MCP servers and provider clients.  Read every
+    # configuration OpenCode will see: the caller's content (agent steps) and
+    # the project's opencode.json (MCP servers and memory model).
+    configs_for_env = []
+    if config_content is not None:
+        configs_for_env.append(config_content)
+    try:
+        configs_for_env.append(
+            (project / "opencode.json").read_text(encoding="utf-8")
+        )
+    except OSError:
+        pass
+    environment = opencode_env(configs=configs_for_env)
     environment.update(
         {
             "OPENCODE_DB": db_path,

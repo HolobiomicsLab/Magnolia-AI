@@ -149,10 +149,16 @@ class OpenCodeExecutor:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         retry_limit = self.max_format_retries if retries is None else retries
         base_config = (self.environment or {}).get("OPENCODE_CONFIG_CONTENT")
-        environment = opencode_env(
-            config=base_config,
-            allow=[self.model, "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
-        )
+        if self.server_url:
+            # The client only authenticates to the local server.  It does not
+            # call an upstream provider or run the memory MCP.
+            environment = opencode_env(
+                config=base_config,
+                allow=["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
+                include_memory_key=False,
+            )
+        else:
+            environment = opencode_env(config=base_config, models=[self.model])
         if self.environment:
             environment.update(self.environment)
         environment["PWD"] = str(Path(cwd).resolve())
