@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
 
+from .child_env import opencode_env
 from .process import stop_process_group
 from .security import redact_file
 
@@ -237,7 +238,16 @@ def ensure_service(
     port = _choose_port()
     log_path = _log_path(project)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    environment = dict(os.environ)
+    # The service may spawn MCP servers and provider clients.  Give it the
+    # keys named by its config and the memory model, not every key in the
+    # operator's shell.
+    config_for_env = config_content
+    if config_for_env is None:
+        try:
+            config_for_env = (project / "opencode.json").read_text(encoding="utf-8")
+        except OSError:
+            config_for_env = None
+    environment = opencode_env(config=config_for_env)
     environment.update(
         {
             "OPENCODE_DB": db_path,
