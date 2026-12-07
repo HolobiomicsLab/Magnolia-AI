@@ -928,14 +928,71 @@ export function WatchPanel(props: WatchPanelProps) {
 
           <Show
             when={goal()}
-            fallback={
-              <div style={cardStyle}>
-                <strong>No Goal Stores in Lane</strong>
-                <span style={{ "font-size": "11px", opacity: 0.8 }}>
-                  {snap()?.message || "Select a lane with goal runs or start one via front goal start."}
-                </span>
-              </div>
-            }
+            fallback={(() => {
+              const activeLaneName = () => snap()?.selectedLane || currentLane() || "lane";
+              const activeLaneInfo = () => laneByName().get(activeLaneName());
+              const otherGoalLanes = () => (snap()?.lanes ?? []).filter((l) => l.goalCount > 0);
+              const totalJobs = () => snap()?.totalJobs ?? 0;
+              const lanePending = () => activeLaneInfo()?.pendingCount ?? 0;
+              const filteredOutPending = () =>
+                lanePending() > 0 &&
+                standalonePendingJobs().length === 0 &&
+                statusFilter() !== "all" &&
+                statusFilter() !== "pending";
+              return (
+                <div style={cardStyle}>
+                  <strong>
+                    {totalJobs() > 0 || lanePending() > 0
+                      ? `Always-On / Change Lane (${activeLaneName()})`
+                      : "No Goal Stores in Lane"}
+                  </strong>
+                  <span style={{ "font-size": "11px", opacity: 0.85 }}>
+                    {totalJobs() > 0 || lanePending() > 0
+                      ? `${lanePending()} pending approval(s)${standalonePendingJobs().length > 0 ? " shown above" : ""} · ${totalJobs()} tracked job(s) · no front goal stores in ${activeLaneName()}.`
+                      : snap()?.message || "Select a lane with goal runs or start one via front goal start."}
+                  </span>
+                  <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "margin-top": "2px" }}>
+                    <Show when={filteredOutPending()}>
+                      <props.ui.Button
+                        size="small"
+                        variant="contrast"
+                        onClick={() => {
+                          setStatusFilter("all");
+                          void refreshWatch({ force: true });
+                        }}
+                      >
+                        Show Pending ({lanePending()})
+                      </props.ui.Button>
+                    </Show>
+                    <Show when={totalJobs() > 0}>
+                      <props.ui.Button
+                        size="small"
+                        variant="ghost"
+                        onClick={() => setViewTab("jobs")}
+                      >
+                        Open Jobs & Rounds ({totalJobs()})
+                      </props.ui.Button>
+                    </Show>
+                    <For each={otherGoalLanes()}>
+                      {(gl) => (
+                        <props.ui.Button
+                          size="small"
+                          variant="neutral"
+                          onClick={() => {
+                            setSelectedLane(gl.name);
+                            setSelectedGoalId("");
+                            setFetchedDetail(null);
+                            void refreshWatch({ force: true });
+                          }}
+                        >
+                          Switch to {gl.name} ({gl.goalCount} goals)
+                        </props.ui.Button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              );
+            })()}
           >
             {(g) => (
               <>
