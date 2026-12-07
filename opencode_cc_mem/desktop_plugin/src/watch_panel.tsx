@@ -358,6 +358,11 @@ export function WatchPanel(props: WatchPanelProps) {
   const [molStyle, setMolStyle] = createSignal<MolStyleMode>("cartoon");
   const [molColor, setMolColor] = createSignal<MolColorScheme>("chain");
   const [showRawArtifact, setShowRawArtifact] = createSignal(false);
+  const [artifactListHeight, setArtifactListHeight] = createSignal(170);
+  const [artifactListCollapsed, setArtifactListCollapsed] = createSignal(false);
+  const [artifactViewerHeight, setArtifactViewerHeight] = createSignal(360);
+  const [draggingResize, setDraggingResize] = createSignal(false);
+  let activeDragCleanup: (() => void) | null = null;
 
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
@@ -624,9 +629,71 @@ export function WatchPanel(props: WatchPanelProps) {
     watchSeq += 1;
     artifactListSeq += 1;
     artifactReadSeq += 1;
+    if (activeDragCleanup) {
+      activeDragCleanup();
+      activeDragCleanup = null;
+    }
     clearInterval(pollTimer);
     abortAllInFlight();
   });
+
+  const clampPx = (value: number, min: number, max: number): number =>
+    Math.max(min, Math.min(max, Math.round(value)));
+
+  const startVerticalDrag = (
+    event: MouseEvent,
+    currentHeight: number,
+    minPx: number,
+    maxPx: number,
+    setHeight: (next: number) => void,
+  ) => {
+    event.preventDefault();
+    if (activeDragCleanup) {
+      activeDragCleanup();
+      activeDragCleanup = null;
+    }
+    if (typeof window === "undefined") return;
+    const startY = event.clientY;
+    setDraggingResize(true);
+    const onMove = (moveEv: MouseEvent) => {
+      setHeight(clampPx(currentHeight + (moveEv.clientY - startY), minPx, maxPx));
+    };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      setDraggingResize(false);
+      if (activeDragCleanup === cleanup) {
+        activeDragCleanup = null;
+      }
+    };
+    activeDragCleanup = cleanup;
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
+  };
+
+  const sizeBtnStyle: Record<string, string | number> = {
+    padding: "1px 6px",
+    "font-size": "10.5px",
+    "line-height": "1.3",
+    "border-radius": "4px",
+    border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+    background: "transparent",
+    color: "inherit",
+    cursor: "pointer",
+  };
+
+  const dragHandleStyle: Record<string, string | number> = {
+    height: "10px",
+    display: "flex",
+    "align-items": "center",
+    "justify-content": "center",
+    cursor: "ns-resize",
+    "user-select": "none",
+    opacity: 0.65,
+    "margin-top": "2px",
+  };
 
   const runAction = async (
     label: string,
@@ -1826,6 +1893,32 @@ export function WatchPanel(props: WatchPanelProps) {
                         run: {artifactWorkItem()} ×
                       </button>
                     </Show>
+                    <button
+                      type="button"
+                      style={sizeBtnStyle}
+                      title="Decrease artifact list height"
+                      disabled={artifactListCollapsed()}
+                      onClick={() => setArtifactListHeight((h) => clampPx(h - 60, 72, 560))}
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      style={sizeBtnStyle}
+                      title="Increase artifact list height"
+                      disabled={artifactListCollapsed()}
+                      onClick={() => setArtifactListHeight((h) => clampPx(h + 60, 72, 560))}
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      style={sizeBtnStyle}
+                      title={artifactListCollapsed() ? "Expand artifact list" : "Collapse artifact list"}
+                      onClick={() => setArtifactListCollapsed((c) => !c)}
+                    >
+                      {artifactListCollapsed() ? "Show" : "Hide"}
+                    </button>
                     <RefreshIconButton
                       ui={props.ui}
                       title="Refresh artifacts"
@@ -1880,63 +1973,76 @@ export function WatchPanel(props: WatchPanelProps) {
                   <div style={{ "font-size": "11px", color: "#dc2626" }}>{artifactsError()}</div>
                 </Show>
 
-                <Show
-                  when={filteredArtifacts().length > 0}
-                  fallback={
-                    <div style={{ "font-size": "11px", opacity: 0.75 }}>
-                      {artifactsLoading()
-                        ? "Scanning lane artifacts…"
-                        : "No artifacts matching the current lane / filter."}
-                    </div>
-                  }
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      "flex-direction": "column",
-                      gap: "4px",
-                      "max-height": "170px",
-                      overflow: "auto",
-                    }}
+                <Show when={!artifactListCollapsed()}>
+                  <Show
+                    when={filteredArtifacts().length > 0}
+                    fallback={
+                      <div style={{ "font-size": "11px", opacity: 0.75 }}>
+                        {artifactsLoading()
+                          ? "Scanning lane artifacts…"
+                          : "No artifacts matching the current lane / filter."}
+                      </div>
+                    }
                   >
-                    <For each={filteredArtifacts()}>
-                      {(item) => {
-                        const isSelected = () => selectedArtifactPath() === item.relPath;
-                        return (
-                          <button
-                            type="button"
-                            onClick={() => void openArtifact(item)}
-                            style={{
-                              "text-align": "left",
-                              padding: "5px 7px",
-                              "border-radius": "4px",
-                              border: isSelected()
-                                ? "1px solid rgba(37,99,235,0.65)"
-                                : "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
-                              background: isSelected() ? "rgba(37,99,235,0.12)" : "transparent",
-                              color: "inherit",
-                              cursor: "pointer",
-                              display: "flex",
-                              "flex-direction": "column",
-                              gap: "2px",
-                            }}
-                          >
-                            <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
-                              <span style={{ "font-family": "monospace", "font-size": "11px", "font-weight": 600 }}>
-                                {item.name}
-                              </span>
-                              <span style={{ "font-size": "10px", opacity: 0.78 }}>
-                                {item.category} · {formatBytes(item.sizeBytes)}
-                              </span>
-                            </div>
-                            <span style={{ "font-family": "monospace", "font-size": "10px", opacity: 0.72, "word-break": "break-all" }}>
-                              {item.relPath}
-                            </span>
-                          </button>
-                        );
+                    <div
+                      style={{
+                        display: "flex",
+                        "flex-direction": "column",
+                        gap: "4px",
+                        height: `${artifactListHeight()}px`,
+                        overflow: "auto",
                       }}
-                    </For>
-                  </div>
+                    >
+                      <For each={filteredArtifacts()}>
+                        {(item) => {
+                          const isSelected = () => selectedArtifactPath() === item.relPath;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => void openArtifact(item)}
+                              style={{
+                                "text-align": "left",
+                                padding: "5px 7px",
+                                "border-radius": "4px",
+                                border: isSelected()
+                                  ? "1px solid rgba(37,99,235,0.65)"
+                                  : "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                                background: isSelected() ? "rgba(37,99,235,0.12)" : "transparent",
+                                color: "inherit",
+                                cursor: "pointer",
+                                display: "flex",
+                                "flex-direction": "column",
+                                gap: "2px",
+                              }}
+                            >
+                              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                                <span style={{ "font-family": "monospace", "font-size": "11px", "font-weight": 600 }}>
+                                  {item.name}
+                                </span>
+                                <span style={{ "font-size": "10px", opacity: 0.78 }}>
+                                  {item.category} · {formatBytes(item.sizeBytes)}
+                                </span>
+                              </div>
+                              <span style={{ "font-family": "monospace", "font-size": "10px", opacity: 0.72, "word-break": "break-all" }}>
+                                {item.relPath}
+                              </span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                    <div
+                      role="separator"
+                      aria-label="Resize artifact list"
+                      title="Drag to resize artifact list height"
+                      style={dragHandleStyle}
+                      onMouseDown={(e: MouseEvent) =>
+                        startVerticalDrag(e, artifactListHeight(), 72, 560, setArtifactListHeight)
+                      }
+                    >
+                      <span style={{ width: "36px", height: "3px", "border-radius": "9999px", background: "rgba(128,128,128,0.45)" }} />
+                    </div>
+                  </Show>
                 </Show>
               </div>
 
@@ -1951,23 +2057,44 @@ export function WatchPanel(props: WatchPanelProps) {
                         {doc()?.message || (artifactReading() ? "Reading artifact…" : "")}
                       </span>
                     </div>
-                    <Show when={doc()?.ok && doc()?.encoding === "utf8"}>
+                    <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
                       <button
                         type="button"
-                        onClick={() => setShowRawArtifact((v) => !v)}
-                        style={{
-                          padding: "2px 7px",
-                          "border-radius": "4px",
-                          "font-size": "10.5px",
-                          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
-                          background: showRawArtifact() ? "rgba(128,128,128,0.2)" : "transparent",
-                          color: "inherit",
-                          cursor: "pointer",
-                        }}
+                        style={sizeBtnStyle}
+                        title="Shrink file view"
+                        onClick={() => setArtifactViewerHeight((h) => clampPx(h - 80, 180, 900))}
                       >
-                        {showRawArtifact() ? "Rendered" : "Raw Text"}
+                        −
                       </button>
-                    </Show>
+                      <span style={{ "font-size": "10px", opacity: 0.7, "font-family": "monospace" }}>
+                        {artifactViewerHeight()}px
+                      </span>
+                      <button
+                        type="button"
+                        style={sizeBtnStyle}
+                        title="Expand file view"
+                        onClick={() => setArtifactViewerHeight((h) => clampPx(h + 80, 180, 900))}
+                      >
+                        +
+                      </button>
+                      <Show when={doc()?.ok && doc()?.encoding === "utf8"}>
+                        <button
+                          type="button"
+                          onClick={() => setShowRawArtifact((v) => !v)}
+                          style={{
+                            padding: "2px 7px",
+                            "border-radius": "4px",
+                            "font-size": "10.5px",
+                            border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                            background: showRawArtifact() ? "rgba(128,128,128,0.2)" : "transparent",
+                            color: "inherit",
+                            cursor: "pointer",
+                          }}
+                        >
+                          {showRawArtifact() ? "Rendered" : "Raw Text"}
+                        </button>
+                      </Show>
+                    </div>
                   </div>
 
                   <Show when={doc() && !doc()!.ok}>
@@ -2043,10 +2170,11 @@ export function WatchPanel(props: WatchPanelProps) {
                               title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
                               style={{
                                 width: "100%",
-                                height: "340px",
+                                height: `${artifactViewerHeight()}px`,
                                 border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
                                 "border-radius": "6px",
                                 background: "#11161f",
+                                "pointer-events": draggingResize() ? "none" : "auto",
                               }}
                             />
                           </Show>
@@ -2057,14 +2185,14 @@ export function WatchPanel(props: WatchPanelProps) {
                             <img
                               src={`data:${loadedDoc().mime};base64,${loadedDoc().content}`}
                               alt={loadedDoc().name}
-                              style={{ "max-width": "100%", "max-height": "360px", "object-fit": "contain" }}
+                              style={{ "max-width": "100%", "max-height": `${artifactViewerHeight()}px`, "object-fit": "contain" }}
                             />
                           </div>
                         </Show>
 
                         <Show when={loadedDoc().category === "table" && !showRawArtifact() && parsedTable()}>
                           {(tbl) => (
-                            <div style={{ overflow: "auto", "max-height": "320px", border: "1px solid var(--border-weak-base, rgba(128,128,128,0.25))", "border-radius": "4px" }}>
+                            <div style={{ overflow: "auto", "max-height": `${artifactViewerHeight()}px`, border: "1px solid var(--border-weak-base, rgba(128,128,128,0.25))", "border-radius": "4px" }}>
                               <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "10.5px", "font-family": "monospace" }}>
                                 <thead>
                                   <tr>
@@ -2117,7 +2245,7 @@ export function WatchPanel(props: WatchPanelProps) {
                         </Show>
 
                         <Show when={loadedDoc().category === "report" && !showRawArtifact() && props.ui.Markdown}>
-                          <div style={{ "max-height": "360px", overflow: "auto", padding: "4px 2px", "font-size": "11.5px" }}>
+                          <div style={{ "max-height": `${artifactViewerHeight()}px`, overflow: "auto", padding: "4px 2px", "font-size": "11.5px" }}>
                             <props.ui.Markdown text={loadedDoc().content} />
                           </div>
                         </Show>
@@ -2131,8 +2259,20 @@ export function WatchPanel(props: WatchPanelProps) {
                             (loadedDoc().category === "report" && !props.ui.Markdown)
                           }
                         >
-                          <pre style={{ ...monoPreStyle, "max-height": "360px" }}>{formattedDataText()}</pre>
+                          <pre style={{ ...monoPreStyle, "max-height": `${artifactViewerHeight()}px` }}>{formattedDataText()}</pre>
                         </Show>
+
+                        <div
+                          role="separator"
+                          aria-label="Resize artifact file view"
+                          title="Drag to resize file view height"
+                          style={dragHandleStyle}
+                          onMouseDown={(e: MouseEvent) =>
+                            startVerticalDrag(e, artifactViewerHeight(), 180, 900, setArtifactViewerHeight)
+                          }
+                        >
+                          <span style={{ width: "36px", height: "3px", "border-radius": "9999px", background: "rgba(128,128,128,0.45)" }} />
+                        </div>
                       </>
                     )}
                   </Show>

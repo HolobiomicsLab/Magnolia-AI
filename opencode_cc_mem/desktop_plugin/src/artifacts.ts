@@ -713,6 +713,7 @@ export function buildSandboxedMolHtml(params: {
     "    }",
     "    viewer.zoomTo();",
     "    viewer.render();",
+    "    window.addEventListener('resize', function(){ if (viewer) { viewer.resize(); viewer.render(); } });",
     "    if (resetBtn) resetBtn.addEventListener('click', function(){ viewer.zoomTo(); viewer.render(); });",
     "  } catch (e) {",
     "    fail('3Dmol render error: ' + (e && e.message ? e.message : String(e)));",
