@@ -129,6 +129,137 @@ def test_lock_is_single_instance(tmp_path):
         os.close(fd)
 
 
+# ------------------------------------------- per-lane state and locks ---
+
+def test_lane_state_is_isolated_and_written_atomically(tmp_path):
+    root = _root(tmp_path)
+    inbox_a = Path(root) / "opencode_cc_mem" / "projects" / "alpha" / "inbox"
+    inbox_b = Path(root) / "opencode_cc_mem" / "projects" / "beta" / "inbox"
+    ta = _task(inbox_a, "a.task.md")
+    tb = _task(inbox_b, "b.task.md")
+
+    d.handle_task(ta, "alpha", root, runner=lambda *a: "FINAL ANSWER: ok")
+
+    state_a = d.load_lane_state(root, "alpha")
+    assert str(ta) in state_a["done"]
+    assert str(tb) not in state_a["done"]
+    assert d.load_lane_state(root, "beta")["done"] == {}
+    # Only alpha's file was created; no temp files were left behind.
+    lane_dir = Path(root) / ".magnolia-agents" / "lanes"
+    assert sorted(p.name for p in lane_dir.glob("*.json")) == ["alpha.json"]
+    assert list(lane_dir.glob("*.tmp")) == []
+    assert d.discover_tasks(root, {"alpha": {}, "beta": {}}) == [tb]
+
+
+def test_lane_state_falls_back_to_legacy_state_once(tmp_path):
+    root = _root(tmp_path)
+    inbox_a = Path(root) / "opencode_cc_mem" / "projects" / "alpha" / "inbox"
+    inbox_b = Path(root) / "opencode_cc_mem" / "projects" / "beta" / "inbox"
+    ta = _task(inbox_a, "a.task.md")
+    tb = _task(inbox_b, "b.task.md")
+    legacy = {
+        "done": {
+            str(ta): d.hashlib.sha1(ta.read_bytes()).hexdigest(),
+            str(tb): d.hashlib.sha1(tb.read_bytes()).hexdigest(),
+        },
+        "lanes": {"alpha": {"session_id": "ses_old"}, "beta": {"session_id": "ses_b"}},
+    }
+    d.save_state(root, legacy)
+
+    alpha = d.load_lane_state(root, "alpha")
+    assert set(alpha["done"]) == {str(ta)}          # no cross-lane leak
+    assert alpha["lanes"]["alpha"]["session_id"] == "ses_old"
+    assert d.discover_lane_tasks(root, "alpha") == []
+    assert d.discover_lane_tasks(root, "beta") == []
+
+    # Writing alpha creates its file; the legacy projection for beta still works.
+    d.save_lane_state(root, "alpha", alpha)
+    assert d.load_lane_state(root, "beta")["done"].keys() == {str(tb)}
+
+
+def test_lane_locks_are_per_lane_and_block_workers(tmp_path):
+    root = _root(tmp_path)
+    fh_a = d.acquire_lane_lock(root, "alpha")
+    assert fh_a is not None
+    assert d.is_lane_busy(root, "alpha")
+    assert not d.is_lane_busy(root, "beta")
+    assert d.acquire_lane_lock(root, "alpha") is None   # one writer per lane
+    fh_b = d.acquire_lane_lock(root, "beta")
+    assert fh_b is not None
+    fh_a.close()
+    fh_b.close()
+    assert not d.is_lane_busy(root, "alpha")
+    assert not d.is_lane_busy(root, "beta")
+
+
+def test_dispatch_respects_the_worker_cap(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    for name in ("alpha", "beta", "gamma"):
+        _lane(root, name, {"enabled": True})
+        _task(Path(root) / "opencode_cc_mem" / "projects" / name / "inbox",
+              f"{name}.task.md")
+    spawned = []
+
+    class FakeProc:
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(d, "spawn_lane_worker",
+                        lambda _root, lane: spawned.append(lane) or FakeProc())
+    procs = {}
+    n = d.dispatch_available(root, {"alpha": {}, "beta": {}, "gamma": {}},
+                             procs, cap=2)
+    assert n == 2
+    assert spawned == ["alpha", "beta"]
+    assert sorted(procs) == ["alpha", "beta"]
+    # A lane already running is never spawned twice.
+    assert d.dispatch_available(root, {"alpha": {}, "beta": {}, "gamma": {}},
+                                procs, cap=2) == 0
+
+
+def test_dispatch_and_reap_free_finished_slots(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    _lane(root, "alpha", {"enabled": True})
+    _task(Path(root) / "opencode_cc_mem" / "projects" / "alpha" / "inbox",
+          "a.task.md")
+
+    class DeadProc:
+        def poll(self):
+            return 0
+
+    class LiveProc:
+        def poll(self):
+            return None
+
+    procs = {"alpha": DeadProc()}
+    d.reap_workers(root, procs)
+    assert procs == {}
+    monkeypatch.setattr(d, "spawn_lane_worker", lambda _root, lane: LiveProc())
+    assert d.dispatch_available(root, {"alpha": {}}, procs, cap=1) == 1
+    assert "alpha" in procs
+
+
+def test_worker_skips_a_locked_lane_and_processes_a_free_one(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    _lane(root, "literature", {"enabled": True})
+    inbox = Path(root) / "opencode_cc_mem" / "projects" / "literature" / "inbox"
+    _task(inbox, "one.task.md")
+    _task(inbox, "two.task.md")
+    seen = []
+
+    def fake_handle(task, agent, *_a, **_k):
+        seen.append((agent, task.name))
+        return "done"
+
+    monkeypatch.setattr(d, "handle_task", fake_handle)
+    lock = d.acquire_lane_lock(root, "literature")
+    assert d.run_worker(root, "literature") == 0
+    assert seen == []                       # locked -> skipped, no duplicate run
+    lock.close()
+    assert d.run_worker(root, "literature") == 0
+    assert [name for _, name in seen] == ["one.task.md", "two.task.md"]  # per-lane FIFO
+
+
 # ------------------------------------------------ answer gate + resume ---
 
 def _evt(t, sid="ses_x", mid="msg_1", text=None):
@@ -507,14 +638,28 @@ def test_once_locks_by_default_and_force_overrides(tmp_path, monkeypatch):
     than flock-held: same-process double-flock semantics are unreliable.)"""
     root = _root(tmp_path)
     _lane(root, "literature", {"enabled": True})
-    scans = []
+    spawned = []
+    pending = {"n": 1}
+
+    class FakeProc:
+        def poll(self):
+            return 0
+
+    def fake_tasks(*_a, **_k):
+        if pending["n"]:
+            pending["n"] -= 1
+            return [Path("letter.task.md")]
+        return []
+
+    monkeypatch.setattr(d, "discover_lane_tasks", fake_tasks)
+    monkeypatch.setattr(d, "spawn_lane_worker",
+                        lambda _root, lane: spawned.append(lane) or FakeProc())
     monkeypatch.setattr(d, "acquire_lock", lambda _root: None)   # lock held elsewhere
-    monkeypatch.setattr(d, "scan_once", lambda *a, **k: scans.append(1) or [])
     assert d.main(["--once", "--root", root]) == 0
-    assert scans == []                        # lock held -> no scan
+    assert spawned == []                      # lock held -> no scan
     monkeypatch.setattr(d, "acquire_lock", lambda _root: 5)      # lock acquired
     assert d.main(["--once", "--root", root, "--force"]) == 0
-    assert len(scans) == 1                    # force scans despite the lock
+    assert spawned == ["literature"]          # force scans despite the lock
 
 
 def test_runner_self_heals_stale_session_id(tmp_path, monkeypatch):
@@ -542,7 +687,7 @@ def test_runner_self_heals_stale_session_id(tmp_path, monkeypatch):
     assert out == "FINAL ANSWER: ok"
     assert len(calls) == 2
     assert "--session" in calls[0] and "--session" not in calls[1]   # fresh retry
-    assert d.load_state(root)["lanes"]["xiulian"]["session_id"] == "ses_fresh"
+    assert d.load_lane_state(root, "xiulian")["lanes"]["xiulian"]["session_id"] == "ses_fresh"
 
 
 def test_scheduled_sweep_letter_written_once(tmp_path):
@@ -572,7 +717,7 @@ def test_lane_session_persisted_after_run(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "_run_once", fake_run_once)
     out = d.default_runner("literature", str(tmp_path), root, "do the task", 60)
     assert "FINAL ANSWER" in out
-    state = d.load_state(root)
+    state = d.load_lane_state(root, "literature")
     assert state["lanes"]["literature"]["session_id"] == "ses_lane1"
     # second letter resumes the same session
     out2 = d.default_runner("literature", str(tmp_path), root, "next letter", 60)
@@ -630,6 +775,6 @@ def test_thread_sessions_are_independent_and_legacy_is_unchanged(tmp_path, monke
     assert calls[2] == ["thread B1"]
     assert calls[3][:2] == ["--session", "ses_2"]
     assert calls[4][:2] == ["--session", "ses_1"]
-    state = d.load_state(root)["lanes"]["literature"]
+    state = d.load_lane_state(root, "literature")["lanes"]["literature"]
     assert state["session_id"] == "ses_5"
     assert state["sessions"] == {"thread-a": "ses_4", "thread-b": "ses_3"}

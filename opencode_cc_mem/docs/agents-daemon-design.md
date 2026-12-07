@@ -8,8 +8,8 @@ in their project mailbox. Event-driven, not LLM-looping: idle cost ≈ zero.
 ## Components
 
 1. **Daemon** — `softwares/bin/magnolia-agents-daemon` (python3, stdlib only).
-   - Started by the `magnolia` launcher; single-instance via flock
-     (`~/.magnolia/agents-daemon.lock`); a second start exits quietly.
+   - Started by the `magnolia` launcher; single-instance parent via flock
+     (`~/.magnolia-agents/daemon.lock`); a second start exits quietly.
    - Loop: every 10 s scan the watched mailboxes; `--once` for tests.
    - Mailbox = `<root>/opencode_cc_mem/projects/<agent>/inbox/` (recursive).
      A **task** is a file named `*.task.md` whose text contains a line
@@ -22,10 +22,23 @@ in their project mailbox. Event-driven, not LLM-looping: idle cost ≈ zero.
      `MAGNOLIA_ROOT=<root>`, timeout 30 min. Write
      `<task_stem>_reply.md` beside the letter; set the letter's status to
      `done` (or `error` on failure, with the error in the reply); record the
-     file hash in the state file so a done letter is never re-run — **but an
-     edited letter reopens** (new hash = new work request).
-   - One task at a time (sequential queue). Kill switch `MAGNOLIA_AGENTS=0`.
-   - State + log: `<root>/.magnolia-agents/{state.json, daemon.log}`.
+     file hash in the lane state file so a done letter is never re-run —
+     **but an edited letter reopens** (new hash = new work request).
+   - **One worker process per lane** (since 2026-12-07). The parent scans all
+     lanes and spawns `--worker --lane <lane>` children, at most
+     `MAGNOLIA_AGENTD_MAX_WORKERS` (default 3, cap 8). A worker holds
+     `lanes/<lane>.lock` (flock) for its whole life: one writer per lane, and
+     the same lane's next letter waits behind it (per-lane FIFO). Different
+     lanes run in parallel. Workers are detached
+     (`start_new_session=True`), so a daemon restart leaves them running;
+     the new parent skips a locked lane instead of duplicating it. `--once`
+     waits for all workers and drains letters that arrived during a run.
+   - State: `<root>/.magnolia-agents/lanes/<lane>.json` per lane (task hashes
+     + session ids), written with a temp file + `os.replace`. A missing lane
+     file is read once from the legacy shared `state.json` (read-only
+     migration); the legacy file now holds control state only (scheduled-sweep
+     timestamps). Log: `<root>/.magnolia-agents/daemon.log`.
+   - Kill switch `MAGNOLIA_AGENTS=0`.
 
 2. **Doorbell** — `.opencode/plugins/magnolia-agent-doorbell.ts`.
    - Hook `chat.message` (mutable `output.parts`, same proven surface as
