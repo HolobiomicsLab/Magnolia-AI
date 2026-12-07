@@ -19,12 +19,14 @@ import {
   type WorkspaceMode,
 } from "./health.js";
 import {
+  assertInboxAckId,
   buildApproveGoalSpec,
   buildApproveWorkItemSpec,
   buildControlGoalSpec,
   buildControlWorkItemSpec,
   buildRejectGoalSpec,
   buildWatchPollSpec,
+  parseFrontInboxAckStdout,
   parseWatchActionResult,
   parseWatchPollStdout,
   type PollWatchResult,
@@ -277,6 +279,8 @@ function emptyWatchFallback(
     jobs: [],
     totalJobs: 0,
     pendingCount: 0,
+    inboxDigest: "",
+    inboxEntries: [],
   };
 }
 
@@ -534,6 +538,52 @@ export default Plugin.define({
             fallbackMode,
             err instanceof Error ? err.message : String(err),
           );
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async ackFrontInbox(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const ids = (input.ids ?? [])
+            .filter(
+              (id): id is string => typeof id === "string" && id.trim().length > 0,
+            )
+            .slice(0, 100)
+            .map((id) => assertInboxAckId(id));
+          if (ids.length === 0) {
+            return { ok: false, unread: 0, message: "no inbox ids to ack" };
+          }
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const argv = [target.pythonBin, "-m", "router_runner.front", "inbox"];
+          for (const id of ids) argv.push("--ack", id);
+          const res = await runCommandSpec(buildTargetCommand(target, argv), {
+            signal: combined.signal,
+            timeoutMs: 20_000,
+          });
+          if (res.exitCode !== 0) {
+            return {
+              ok: false,
+              unread: 0,
+              message: res.stderr.trim() || `front inbox exited ${res.exitCode}`,
+            };
+          }
+          // front inbox prints pretty-printed multi-line JSON.
+          const parsed = parseFrontInboxAckStdout(res.stdout);
+          return {
+            ok: parsed.ok,
+            unread: parsed.unread,
+            message: `acked ${ids.length} item(s)${
+              parsed.message ? `: ${parsed.message}` : ""
+            }`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            unread: 0,
+            message: err instanceof Error ? err.message : String(err),
+          };
         } finally {
           combined.cleanup();
         }

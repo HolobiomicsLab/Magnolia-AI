@@ -895,12 +895,28 @@ class AlwaysOnRuntime:
                 results.append({"letter": path.name, "created": False, "error": str(exc)})
         return results
 
+    def _refresh_front_digest(self) -> None:
+        """Rebuild the front's boot digest after a lane finishes or delivers.
+        Lazy import avoids the front <-> always_on import cycle; a projection
+        error must never fail a loop tick."""
+        try:
+            parent = self.project_dir.parent
+            if parent.name != "projects" or parent.parent.name != "opencode_cc_mem":
+                return
+            from .front import refresh_digest
+
+            refresh_digest(parent.parent.parent)
+        except Exception:
+            pass
+
     def run_once(self) -> dict:
         scanned = self.scan_letters()
         timers = self.fire_due_timers()
         reconciled = self.reconcile()
         run = self.pump()
         delivered = self.dispatch()
+        if reconciled or delivered:
+            self._refresh_front_digest()
         return {
             "scanned": len(scanned),
             "timers_fired": len([t for t in timers if not t.get("error")]),
