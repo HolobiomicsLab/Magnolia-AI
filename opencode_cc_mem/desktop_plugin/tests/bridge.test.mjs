@@ -137,7 +137,11 @@ function createRendererHostStubs() {
       (props.each || []).map((item, idx) => props.children(item, () => idx)),
   };
   const makeFakeEl = () => {
-    const el = { style: {} };
+    const el = {
+      style: {},
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    };
     Object.defineProperty(el, "firstChild", { get: () => makeFakeEl() });
     Object.defineProperty(el, "nextSibling", { get: () => makeFakeEl() });
     return el;
@@ -153,6 +157,8 @@ function createRendererHostStubs() {
     setAttribute: () => undefined,
     setStyleProperty: () => undefined,
     delegateEvents: () => undefined,
+    addEventListener: () => undefined,
+    use: (fn, el) => fn(el),
   };
   return {
     guiStub,
@@ -802,7 +808,7 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   assert.equal(watchResolvers.length, 1);
 
   // B4: forced Watch refresh aborts prior poll and keeps pollingWatch true until newest finishes.
-  const refreshWatchBtn = capturedButtons.find((b) => b.children === "Refresh");
+  const refreshWatchBtn = capturedButtons.find((b) => b["aria-label"] === "Refresh Watch now");
   assert.ok(refreshWatchBtn);
   const forcedPromise = refreshWatchBtn.onClick();
   assert.equal(watchAborted.length, 1);

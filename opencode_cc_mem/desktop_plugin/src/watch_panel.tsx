@@ -216,6 +216,72 @@ function BudgetBar(props: {
   );
 }
 
+function RefreshIconButton(props: {
+  readonly ui: WatchPanelProps["ui"];
+  readonly title: string;
+  readonly spinning: boolean;
+  readonly onClick: () => void;
+}) {
+  let svgEl: SVGSVGElement | undefined;
+  let anim: Animation | null = null;
+
+  createEffect(() => {
+    const active = props.spinning;
+    if (!svgEl || typeof svgEl.animate !== "function") return;
+    if (active) {
+      if (!anim) {
+        anim = svgEl.animate(
+          [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
+          { duration: 750, iterations: Infinity, easing: "linear" },
+        );
+      }
+    } else if (anim) {
+      anim.cancel();
+      anim = null;
+    }
+  });
+
+  onCleanup(() => {
+    if (anim) {
+      anim.cancel();
+      anim = null;
+    }
+  });
+
+  return (
+    <props.ui.Button
+      size="small"
+      variant="ghost"
+      aria-label={props.title}
+      title={props.title}
+      onClick={props.onClick}
+      style={{
+        "min-width": "26px",
+        padding: "0 5px",
+      }}
+    >
+      <svg
+        ref={(el) => {
+          svgEl = el;
+        }}
+        width="13"
+        height="13"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        style={{ display: "block", "transform-origin": "50% 50%" }}
+      >
+        <path d="M13 8a5 5 0 1 1-1-3" />
+        <path d="M12 2.3V5H9.3" />
+      </svg>
+    </props.ui.Button>
+  );
+}
+
 export function WatchPanel(props: WatchPanelProps) {
   const [viewTab, setViewTab] = createSignal<WatchViewTab>("watch");
   const [selectedLane, setSelectedLane] = createSignal<string>("");
@@ -742,14 +808,12 @@ export function WatchPanel(props: WatchPanelProps) {
           >
             {autoPoll() ? "Auto 5s" : "Paused"}
           </button>
-          <props.ui.Button
-            size="small"
-            variant="ghost"
-            busy={pollingWatch()}
+          <RefreshIconButton
+            ui={props.ui}
+            title="Refresh Watch now"
+            spinning={pollingWatch()}
             onClick={() => void refreshWatch({ force: true })}
-          >
-            Refresh
-          </props.ui.Button>
+          />
         </div>
       </div>
 
@@ -1421,14 +1485,12 @@ export function WatchPanel(props: WatchPanelProps) {
         <div style={cardStyle}>
           <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
             <strong>Subsystems</strong>
-            <props.ui.Button
-              size="small"
-              variant="ghost"
-              busy={props.refreshingHealth()}
+            <RefreshIconButton
+              ui={props.ui}
+              title="Refresh subsystem health"
+              spinning={props.refreshingHealth()}
               onClick={props.onRefreshHealth}
-            >
-              Refresh
-            </props.ui.Button>
+            />
           </div>
           <div style={{ "font-size": "11px" }}>Tools: {h()?.tools.state ?? "..."} — {h()?.tools.detail ?? "probing"}</div>
           <div style={{ "font-size": "11px" }}>Memory: {h()?.memory.state ?? "..."} — {h()?.memory.detail ?? "probing"}</div>

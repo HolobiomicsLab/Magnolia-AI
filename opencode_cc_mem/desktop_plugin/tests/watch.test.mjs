@@ -83,7 +83,11 @@ function loadMainExport() {
       For: () => null,
     },
     solidWebStub: {
-      template: () => () => ({ style: {} }),
+      template: () => () => ({
+        style: {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
       insert: () => {},
       createComponent: () => null,
       memo: (f) => f,
@@ -92,6 +96,8 @@ function loadMainExport() {
       setAttribute: () => {},
       setStyleProperty: () => {},
       delegateEvents: () => {},
+      addEventListener: () => {},
+      use: (fn, el) => fn(el),
     },
   };
   const require = createRequire(import.meta.url);
