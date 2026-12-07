@@ -18,7 +18,8 @@
     "build:server": "tsc -p tsconfig.server.json",
     "build:gui": "vite build",
     "build": "npm run typecheck && npm run build:server && npm run build:gui",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "install:desktop": "bash scripts/install-magnolia-desktop.sh"
   },
   "dependencies": {
     "@opencode/plugin": "2.3.0"

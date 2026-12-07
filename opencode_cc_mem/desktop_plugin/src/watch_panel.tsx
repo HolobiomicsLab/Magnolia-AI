@@ -448,7 +448,8 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
-  const diagnosticsInFlight = new Set<AbortController>();
+  const probeInFlight = new Set<AbortController>();
+  const gateInFlight = new Set<AbortController>();
   const stagingInFlight = new Set<AbortController>();
   const collegiumStatusInFlight = new Set<AbortController>();
   const collegiumActionInFlight = new Set<AbortController>();
@@ -494,7 +495,8 @@ export function WatchPanel(props: WatchPanelProps) {
   const abortAllInFlight = () => {
     abortPolls();
     abortControllers(actionInFlight);
-    abortControllers(diagnosticsInFlight);
+    abortControllers(probeInFlight);
+    abortControllers(gateInFlight);
     abortControllers(stagingInFlight);
     abortControllers(collegiumStatusInFlight);
     abortControllers(collegiumActionInFlight);
@@ -1123,7 +1125,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const runProbe = async () => {
     const serverId = props.serverId;
     const controller = new AbortController();
-    diagnosticsInFlight.add(controller);
+    probeInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setProbing(true);
     try {
@@ -1143,9 +1145,9 @@ export function WatchPanel(props: WatchPanelProps) {
       }
     } finally {
       combined.cleanup();
-      diagnosticsInFlight.delete(controller);
+      probeInFlight.delete(controller);
       if (isCurrentRun(controller, serverId)) {
-        setProbing(diagnosticsInFlight.size > 0);
+        setProbing(probeInFlight.size > 0);
       }
     }
   };
@@ -1153,7 +1155,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const runGate = async () => {
     const serverId = props.serverId;
     const controller = new AbortController();
-    diagnosticsInFlight.add(controller);
+    gateInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setTesting(true);
     try {
@@ -1169,9 +1171,9 @@ export function WatchPanel(props: WatchPanelProps) {
       }
     } finally {
       combined.cleanup();
-      diagnosticsInFlight.delete(controller);
+      gateInFlight.delete(controller);
       if (isCurrentRun(controller, serverId)) {
-        setTesting(diagnosticsInFlight.size > 0);
+        setTesting(gateInFlight.size > 0);
       }
     }
   };
@@ -2868,6 +2870,18 @@ export function WatchPanel(props: WatchPanelProps) {
                         border: "1px solid var(--border-weak-base, rgba(128,128,128,0.28))",
                       }}
                     >
+                      <Show when={pd().lesson || pd().project}>
+                        <div style={{ "font-size": "11px" }}>
+                          <Show when={pd().lesson}>
+                            <strong>{pd().lesson}</strong>
+                          </Show>
+                          <Show when={pd().project}>
+                            <span style={{ opacity: 0.75, "font-family": "monospace", "margin-left": pd().lesson ? "6px" : "0px" }}>
+                              ({pd().project})
+                            </span>
+                          </Show>
+                        </div>
+                      </Show>
                       <Show when={pd().command}>
                         <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
                           <code

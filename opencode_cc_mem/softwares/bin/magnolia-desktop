@@ -71,6 +71,7 @@ Options:
   --skip-daemons        Do not start compchem-tools-daemon.sh or magnolia-agents-daemon
   --status              Check serve, compchem-tools, compchem-memory, perspicacite, cluster tunnel, and DB status
   --stop                Stop tracked `opencode serve` on --port and compchem-tools daemon
+  --configure-only      Render isolated serve config (and sync Windows config if --sync-win-config) without starting processes
   --print-env, --dry-run
                         Print resolved environment and rendered serve JSON without modifying state or starting processes
   -h, --help            Show this help
@@ -101,6 +102,7 @@ while [ $# -gt 0 ]; do
     --skip-daemons)   SKIP_DAEMONS=1 ;;
     --status)         ACTION="status" ;;
     --stop)           ACTION="stop" ;;
+    --configure-only) ACTION="configure" ;;
     --print-env|--dry-run) DRY_RUN=1 ;;
     -h|--help)        usage; exit 0 ;;
     -*)               die "unknown flag: $1" ;;
@@ -682,6 +684,17 @@ if [ "$DRY_RUN" = "1" ]; then
   printf 'no_proxy:       %s\n' "${NO_PROXY:-}"
   printf 'rendered_config:\n'
   render_serve_config_json "$SERVE_CFG"
+  exit 0
+fi
+
+if [ "$ACTION" = "configure" ]; then
+  mkdir -p "$(dirname "$DB_PATH")" "$STATE_DIR"
+  ensure_password
+  write_serve_config "$SERVE_CFG"
+  if [ "$SYNC_WIN_CONFIG" = "1" ]; then
+    sync_windows_plugin_config "$SERVE_CFG"
+  fi
+  log "configured Magnolia Desktop ($PROJECT): serve_config=$SERVE_CFG db=$DB_PATH"
   exit 0
 fi
 
