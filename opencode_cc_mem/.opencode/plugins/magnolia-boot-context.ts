@@ -151,6 +151,9 @@ function projectPayload(directory: string, project: string): string {
  * untrusted content through `front inbox`/`front wait`, never here.
  */
 function digestPayload(directory: string, project: string): string {
+  // Only the front session consumes the front inbox digest; other lanes must
+  // not even stat the file.
+  if (project !== (process.env.MAGNOLIA_FRONT_PROJECT || "front")) return ""
   const text = readCached(join(projectStore(directory, project), DIGEST_NAME))
   if (!text.trim()) return ""
   return `<!-- ${DIGEST_MARKER} -->\n[FRONT INBOX DIGEST — unread front work]\n${text.trim()}`

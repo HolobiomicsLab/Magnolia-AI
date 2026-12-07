@@ -3,6 +3,7 @@ the boot digest is metadata-only and disappears when the inbox is empty."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,7 @@ def test_inbox_is_read_only_until_ack_and_digest_has_no_prose(tmp_path):
     assert entry["category"] == "reply"
     assert entry["lane"] == LANE
     assert entry["id"].startswith("aom_")
+    assert entry["thread"] == "t1"           # P0-B4: first work item has no thread_id
     assert entry["path"]
 
     # A second read must not consume anything.
@@ -99,6 +101,7 @@ def test_inbox_is_read_only_until_ack_and_digest_has_no_prose(tmp_path):
     assert entry["id"] in digest
     assert SECRET not in digest
     assert "FINAL ANSWER" not in digest
+    assert "inbox --ack" in digest          # P0-B2: the hint must be runnable
     assert len(digest.encode("utf-8")) <= front.DIGEST_MAX_BYTES
 
     acked = front.inbox(ack=[entry["id"]], root=tmp_path)
@@ -137,6 +140,66 @@ def test_inbox_lane_filter_and_unknown_lane(tmp_path):
     assert front.inbox(lane=LANE, root=tmp_path)["unread"] == 1
     with pytest.raises(front.FrontError):
         front.inbox(lane="missing", root=tmp_path)
+
+
+def test_lane_completion_refreshes_digest_without_a_front_command(tmp_path):
+    """P0-B1: when the always-on runtime finalizes a run, the digest must
+    appear even if the front never calls inbox/send again."""
+    _setup(tmp_path)
+    result = front.send(LANE, "please work", thread="t1", root=tmp_path)
+    approval = result["approval"]
+    front.approve(LANE, result["work_item"], approval["nonce"], root=tmp_path)
+
+    runtime, _ = front.open_runtime(tmp_path, LANE)
+    try:
+        run = runtime.pump()
+        assert run, "expected a run"
+        letter = Path(run["letter_path"])
+        reply = Path(run["reply_path"])
+        letter.write_text(
+            letter.read_text(encoding="utf-8").replace(
+                "status: open", "status: done", 1
+            ),
+            encoding="utf-8",
+        )
+        reply.write_text("FINAL ANSWER: lane finished\n", encoding="utf-8")
+
+        digest_file = front.digest_path(tmp_path)
+        if digest_file.exists():
+            digest_file.unlink()
+        runtime.run_once()      # reconciliation + delivery, no front command
+    finally:
+        runtime.close()
+
+    assert digest_file.exists()
+    text = digest_file.read_text(encoding="utf-8")
+    assert "aom_" in text
+    assert "unread: 1" in text
+    assert "FINAL ANSWER" not in text
+
+
+def test_digest_mtime_is_stable_when_nothing_changes(tmp_path):
+    """P0-B3: no volatile timestamp -> a plain read must not rewrite the file."""
+    _setup(tmp_path)
+    _make_reply(tmp_path)
+    front.inbox(root=tmp_path)
+    digest_file = front.digest_path(tmp_path)
+    before = digest_file.stat().st_mtime_ns
+    front.inbox(root=tmp_path)
+    assert digest_file.stat().st_mtime_ns == before
+
+
+def test_inbox_ack_cli_roundtrip(tmp_path, monkeypatch, capsys):
+    """P0-B2: the digest's own ack command must be valid CLI syntax."""
+    _setup(tmp_path)
+    _make_reply(tmp_path)
+    monkeypatch.setattr(front, "ROOT", tmp_path)
+    entry_id = front.inbox(root=tmp_path)["entries"][0]["id"]
+    capsys.readouterr()
+    assert front.main(["inbox", "--ack", entry_id]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["acked"] == [entry_id]
+    assert front.inbox(root=tmp_path)["unread"] == 0
 
 
 def test_digest_is_refreshed_by_send(tmp_path):

@@ -106,9 +106,17 @@ def _stamp() -> str:
 
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(
+        f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    )
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
 
 
 def _safe(value: str) -> str:
@@ -445,6 +453,7 @@ def approve(
         return {"state": work_item["state"], "mandate": work_item.get("mandate_id")}
     finally:
         runtime.close()
+        refresh_digest(root)  # an approved item leaves the [approval] list
 
 
 def _require_terminal() -> None:
@@ -1300,6 +1309,38 @@ def _entry(
     }
 
 
+def _reply_path(runtime: AlwaysOnRuntime, row: dict[str, Any]) -> str:
+    """Same fallback as _reply_payload: delivery file, else run reply_path."""
+    path = row.get("destination")
+    if path and Path(path).exists():
+        return str(path)
+    run = runtime.store.get(
+        "ao_runs", "run_id", row.get("run_id") or ""
+    ) or {}
+    return str(run.get("reply_path") or path or "")
+
+
+def _work_thread(
+    runtime: AlwaysOnRuntime, work_item: dict[str, Any], run_id: str | None
+) -> str:
+    """Thread key for a work item. `work_items.thread_id` is empty for the
+    first work item of a thread, so read the run or event key first."""
+    if run_id:
+        run = runtime.store.get("ao_runs", "run_id", run_id) or {}
+        if run.get("thread_key"):
+            return str(run["thread_key"])
+    work_item_id = (work_item or {}).get("work_item_id")
+    if work_item_id:
+        for event in runtime.store.all(
+            "ao_events",
+            "work_item_id = ? ORDER BY created_at DESC",
+            (work_item_id,),
+        ):
+            if event.get("thread_key"):
+                return str(event["thread_key"])
+    return str((work_item or {}).get("thread_id") or "")
+
+
 def _lane_inbox_entries(
     root: str | Path | None, lane: str, seen: set[str]
 ) -> list[dict[str, Any]]:
@@ -1313,6 +1354,11 @@ def _lane_inbox_entries(
             "lane = ? AND state IN ('pending','sent') ORDER BY created_at DESC",
             (lane,),
         )
+        unread_work_items = {
+            row.get("work_item_id")
+            for row in rows
+            if row.get("message_id") not in seen
+        }
         replies = 0
         for row in rows:
             message_id = row.get("message_id") or ""
@@ -1331,9 +1377,9 @@ def _lane_inbox_entries(
                     lane=lane,
                     work_item=row.get("work_item_id"),
                     run=row.get("run_id"),
-                    thread=work_item.get("thread_id"),
+                    thread=_work_thread(runtime, work_item, row.get("run_id")),
                     at=row.get("created_at"),
-                    path=row.get("destination"),
+                    path=_reply_path(runtime, row),
                     kind=row.get("kind"),
                 )
             )
@@ -1351,7 +1397,9 @@ def _lane_inbox_entries(
                     lane=lane,
                     work_item=approval["work_item_id"],
                     run=work_item.get("job_run_id"),
-                    thread=work_item.get("thread_id"),
+                    thread=_work_thread(
+                        runtime, work_item, work_item.get("job_run_id")
+                    ),
                     at=work_item.get("updated_at") or work_item.get("created_at"),
                     path=None,
                     kind="approval",
@@ -1363,7 +1411,11 @@ def _lane_inbox_entries(
             (lane,),
         )
         for work_item in blocked:
-            entry_id = f"blocked:{work_item['work_item_id']}"
+            work_item_id = work_item["work_item_id"]
+            if work_item_id in unread_work_items:
+                continue  # already listed as an unread reply (no duplicate)
+            stamp = work_item.get("updated_at") or work_item.get("created_at") or ""
+            entry_id = f"blocked:{work_item_id}:{stamp}"
             if entry_id in seen:
                 continue
             entries.append(
@@ -1371,10 +1423,12 @@ def _lane_inbox_entries(
                     entry_id=entry_id,
                     category="blocked",
                     lane=lane,
-                    work_item=work_item.get("work_item_id"),
+                    work_item=work_item_id,
                     run=work_item.get("job_run_id"),
-                    thread=work_item.get("thread_id"),
-                    at=work_item.get("updated_at") or work_item.get("created_at"),
+                    thread=_work_thread(
+                        runtime, work_item, work_item.get("job_run_id")
+                    ),
+                    at=stamp,
                     path=None,
                     kind=work_item.get("state"),
                 )
@@ -1405,9 +1459,11 @@ def _collect_inbox(
 
 def _digest_text(entries: list[dict[str, Any]]) -> str:
     def build(limit: int) -> str:
+        # No volatile timestamp: each entry carries its own `at=`. This keeps
+        # the text stable when nothing changed, so the file (and its mtime)
+        # is only rewritten on a real inbox change.
         lines = [
             "# Front inbox digest",
-            f"updated: {_now()}",
             f"unread: {len(entries)}",
             "",
         ]
@@ -1419,7 +1475,7 @@ def _digest_text(entries: list[dict[str, Any]]) -> str:
         if len(entries) > limit:
             lines.append(f"- ... {len(entries) - limit} more (run: front inbox)")
         lines.append("")
-        lines.append("ack: python -m router_runner.front inbox ack --id <id>")
+        lines.append("ack: python3 -m router_runner.front inbox --ack <id>")
         return "\n".join(lines) + "\n"
 
     limit = min(DIGEST_MAX_LINES, len(entries))
@@ -1430,9 +1486,9 @@ def _digest_text(entries: list[dict[str, Any]]) -> str:
     return text
 
 
-def refresh_digest(root: str | Path | None = None) -> Path:
-    """Deterministic metadata projection for magnolia-boot-context.ts.
-    No reply prose. Empty inbox -> no file, so the next turn injects nothing."""
+def _refresh_digest_locked(root: str | Path | None = None) -> Path:
+    """Caller holds `_inbox_lock`: collect + render + write/unlink is atomic
+    against another lane's refresh (no empty snapshot deleting a newer file)."""
     path = digest_path(root)
     entries = _collect_inbox(root)
     if not entries:
@@ -1447,9 +1503,15 @@ def refresh_digest(root: str | Path | None = None) -> Path:
     except OSError:
         current = ""
     if current != text:
-        with _inbox_lock(root):
-            _write_atomic(path, text)
+        _write_atomic(path, text)
     return path
+
+
+def refresh_digest(root: str | Path | None = None) -> Path:
+    """Deterministic metadata projection for magnolia-boot-context.ts.
+    No reply prose. Empty inbox -> no file, so the next turn injects nothing."""
+    with _inbox_lock(root):
+        return _refresh_digest_locked(root)
 
 
 def inbox(
@@ -1480,9 +1542,11 @@ def inbox(
             for name, ids in by_lane.items():
                 for entry_id in ids:
                     _mark_seen_locked(root, name, entry_id)
+            _refresh_digest_locked(root)  # same critical section as the ack
         acked = sorted(todo)
         entries = [row for row in entries if row["id"] not in todo]
-    refresh_digest(root)
+    else:
+        refresh_digest(root)
     return {
         "ok": True,
         "lane": lane or "",
