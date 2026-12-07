@@ -211,6 +211,28 @@ export const PollWatchInput = Schema.Struct({
   statusFilter: Schema.optional(JobStatusFilter),
 });
 
+export const WatchInboxEntry = Schema.Struct({
+  id: Schema.String,
+  category: Schema.String,
+  lane: Schema.String,
+  thread: Schema.String,
+  workItem: Schema.String,
+  run: Schema.String,
+  at: Schema.String,
+  path: Schema.String,
+});
+
+export const AckFrontInboxInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  ids: Schema.Array(Schema.String),
+});
+
+export const AckFrontInboxOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  unread: Schema.Number,
+  message: Schema.String,
+});
+
 export const PollWatchOutput = Schema.Struct({
   ok: Schema.Boolean,
   checkedAt: Schema.String,
@@ -225,6 +247,8 @@ export const PollWatchOutput = Schema.Struct({
   jobs: Schema.Array(WatchJobItem),
   totalJobs: Schema.Number,
   pendingCount: Schema.Number,
+  inboxDigest: Schema.String,
+  inboxEntries: Schema.Array(WatchInboxEntry),
 });
 
 export const ApproveGoalStepInput = Schema.Struct({
@@ -558,6 +582,10 @@ export const MagnoliaBridgeIpc = Ipc.define({
     pollWatch: {
       input: PollWatchInput,
       output: PollWatchOutput,
+    },
+    ackFrontInbox: {
+      input: AckFrontInboxInput,
+      output: AckFrontInboxOutput,
     },
     approveGoalStep: {
       input: ApproveGoalStepInput,

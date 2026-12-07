@@ -277,6 +277,8 @@ function emptyWatchFallback(
     jobs: [],
     totalJobs: 0,
     pendingCount: 0,
+    inboxDigest: "",
+    inboxEntries: [],
   };
 }
 
@@ -534,6 +536,49 @@ export default Plugin.define({
             fallbackMode,
             err instanceof Error ? err.message : String(err),
           );
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async ackFrontInbox(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const ids = (input.ids ?? [])
+            .filter(
+              (id): id is string => typeof id === "string" && id.trim().length > 0,
+            )
+            .slice(0, 100);
+          if (ids.length === 0) {
+            return { ok: false, unread: 0, message: "no inbox ids to ack" };
+          }
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const argv = [target.pythonBin, "-m", "router_runner.front", "inbox"];
+          for (const id of ids) argv.push("--ack", id);
+          const res = await runCommandSpec(buildTargetCommand(target, argv), {
+            signal: combined.signal,
+            timeoutMs: 20_000,
+          });
+          if (res.exitCode !== 0) {
+            return {
+              ok: false,
+              unread: 0,
+              message: res.stderr.trim() || `front inbox exited ${res.exitCode}`,
+            };
+          }
+          const last = res.stdout.trim().split(/\r?\n/).pop() || "{}";
+          const parsed = JSON.parse(last) as Record<string, unknown>;
+          return {
+            ok: Boolean(parsed.ok),
+            unread: typeof parsed.unread === "number" ? parsed.unread : 0,
+            message: `acked ${ids.length} item(s)`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            unread: 0,
+            message: err instanceof Error ? err.message : String(err),
+          };
         } finally {
           combined.cleanup();
         }

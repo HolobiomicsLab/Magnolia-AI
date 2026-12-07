@@ -148,6 +148,17 @@ export interface WatchJobItem {
   readonly logTail: string;
 }
 
+export interface WatchInboxEntry {
+  readonly id: string;
+  readonly category: string;
+  readonly lane: string;
+  readonly thread: string;
+  readonly workItem: string;
+  readonly run: string;
+  readonly at: string;
+  readonly path: string;
+}
+
 export interface PollWatchResult {
   readonly ok: boolean;
   readonly checkedAt: string;
@@ -162,6 +173,9 @@ export interface PollWatchResult {
   readonly jobs: readonly WatchJobItem[];
   readonly totalJobs: number;
   readonly pendingCount: number;
+  /** Metadata-only front inbox digest (Phase 2 completion surface). */
+  readonly inboxDigest: string;
+  readonly inboxEntries: readonly WatchInboxEntry[];
 }
 
 export interface WatchActionResult {
@@ -527,10 +541,21 @@ const WATCH_POLL_LINES = [
   "        'jobs': [],",
   "        'totalJobs': 0,",
   "        'pendingCount': 0,",
+  "        'inboxDigest': inbox_digest,",
+  "        'inboxEntries': inbox_entries,",
   "    }))",
   "    raise SystemExit(0)",
   "",
   "from router_runner import front",
+  "# Read-only listing: front.inbox() never acks; acks are explicit actions.",
+  "try:",
+  "    inbox_entries = front.inbox().get('entries', [])",
+  "except Exception:",
+  "    inbox_entries = []",
+  "try:",
+  "    inbox_digest = front.digest_path().read_text(encoding='utf-8')",
+  "except Exception:",
+  "    inbox_digest = ''",
   "has_front_goal = importlib.util.find_spec('router_runner.front_goal') is not None",
   "front_goal = None",
   "if has_front_goal:",
@@ -680,6 +705,8 @@ const WATCH_POLL_LINES = [
   "        'jobs': [],",
   "        'totalJobs': 0,",
   "        'pendingCount': 0,",
+  "        'inboxDigest': inbox_digest,",
+  "        'inboxEntries': inbox_entries,",
   "    }))",
   "    raise SystemExit(0)",
   "",
@@ -985,6 +1012,8 @@ const WATCH_POLL_LINES = [
   "    'jobs': filtered_jobs,",
   "    'totalJobs': total_jobs,",
   "    'pendingCount': pending_count,",
+  "    'inboxDigest': inbox_digest,",
+  "    'inboxEntries': inbox_entries,",
   "}))",
 ];
 
@@ -1024,5 +1053,18 @@ export function parseWatchPollStdout(
     jobs: Array.isArray(parsed.jobs) ? (parsed.jobs as WatchJobItem[]) : [],
     totalJobs: typeof parsed.totalJobs === "number" ? parsed.totalJobs : 0,
     pendingCount: typeof parsed.pendingCount === "number" ? parsed.pendingCount : 0,
+    inboxDigest: typeof parsed.inboxDigest === "string" ? parsed.inboxDigest : "",
+    inboxEntries: Array.isArray(parsed.inboxEntries)
+      ? (parsed.inboxEntries as Record<string, unknown>[]).map((row) => ({
+          id: typeof row.id === "string" ? row.id : "",
+          category: typeof row.category === "string" ? row.category : "",
+          lane: typeof row.lane === "string" ? row.lane : "",
+          thread: typeof row.thread === "string" ? row.thread : "",
+          workItem: typeof row.work_item === "string" ? row.work_item : "",
+          run: typeof row.run === "string" ? row.run : "",
+          at: typeof row.at === "string" ? row.at : "",
+          path: typeof row.path === "string" ? row.path : "",
+        }))
+      : [],
   };
 }

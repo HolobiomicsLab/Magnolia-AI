@@ -154,6 +154,10 @@ export interface WatchBridgeClient {
     input: { readonly serverId?: string },
     options?: { readonly signal?: AbortSignal },
   ): Promise<{ readonly commands: readonly unknown[] }>;
+  ackFrontInbox(
+    input: { readonly serverId?: string; readonly ids: readonly string[] },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly ok: boolean; readonly unread: number; readonly message: string }>;
   listNotebook(
     input: {
       readonly serverId?: string;
@@ -459,6 +463,8 @@ export function WatchPanel(props: WatchPanelProps) {
   const [collegiumBusy, setCollegiumBusy] = createSignal(false);
   const [collegiumNotice, setCollegiumNotice] = createSignal<{ readonly ok: boolean; readonly text: string } | null>(null);
   const [previewDraft, setPreviewDraft] = createSignal<PreviewCollegiumDraftResult | null>(null);
+  const [ackingInboxId, setAckingInboxId] = createSignal("");
+  const [inboxNotice, setInboxNotice] = createSignal("");
 
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
@@ -966,6 +972,24 @@ export function WatchPanel(props: WatchPanelProps) {
       if (!props.rootSignal.aborted && props.serverId === serverId) {
         setPollingWatch(pollInFlight.size > 0);
       }
+    }
+  };
+
+  const ackInboxEntry = async (entryId: string) => {
+    if (!entryId || ackingInboxId()) return;
+    setAckingInboxId(entryId);
+    setInboxNotice("");
+    try {
+      const res = await props.bridge.ackFrontInbox({
+        serverId: props.serverId,
+        ids: [entryId],
+      });
+      setInboxNotice(res.ok ? `Acked ${entryId}` : res.message);
+      if (res.ok) await refreshWatch({ force: true });
+    } catch (err) {
+      setInboxNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAckingInboxId("");
     }
   };
 
@@ -1706,6 +1730,70 @@ export function WatchPanel(props: WatchPanelProps) {
             </div>
           }
         >
+          {/* Phase 2 completion surface: unread front work without a chat turn. */}
+          <Show when={(snap()?.inboxEntries ?? []).length > 0}>
+            <div style={cardStyle}>
+              <strong>
+                Front inbox ({snap()!.inboxEntries.length} unread)
+              </strong>
+              <span style={{ "font-size": "11px", opacity: 0.85 }}>
+                Read-only list. Ack removes the item from the digest and
+                <code> front inbox</code>; full replies stay in their files.
+              </span>
+              <For each={snap()!.inboxEntries}>
+                {(entry) => (
+                  <div
+                    style={{
+                      display: "flex",
+                      "align-items": "center",
+                      gap: "6px",
+                      "flex-wrap": "wrap",
+                      "font-size": "11px",
+                    }}
+                  >
+                    <span style={{ "font-family": "monospace", color: "#93c5fd" }}>
+                      [{entry.category}] {entry.lane}
+                      {entry.thread ? ` · ${entry.thread}` : ""} · {entry.id}
+                      {entry.at ? ` · ${entry.at}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={ackingInboxId() === entry.id}
+                      onClick={() => void ackInboxEntry(entry.id)}
+                      style={{
+                        "font-size": "10.5px",
+                        padding: "1px 7px",
+                        "border-radius": "4px",
+                        border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                        background: "transparent",
+                        color: "inherit",
+                        cursor: ackingInboxId() === entry.id ? "wait" : "pointer",
+                      }}
+                    >
+                      {ackingInboxId() === entry.id ? "Acking…" : "Ack"}
+                    </button>
+                  </div>
+                )}
+              </For>
+              <Show when={inboxNotice()}>
+                <span style={{ "font-size": "10.5px", opacity: 0.85 }}>
+                  {inboxNotice()}
+                </span>
+              </Show>
+            </div>
+          </Show>
+          <Show
+            when={
+              (snap()?.inboxEntries ?? []).length === 0 &&
+              (snap()?.inboxDigest ?? "").trim().length > 0
+            }
+          >
+            <div style={cardStyle}>
+              <strong>Front inbox digest</strong>
+              <pre style={monoPreStyle}>{snap()!.inboxDigest}</pre>
+            </div>
+          </Show>
+
           <Show when={goal() && goal()!.pending}>
             {(p) => renderPendingGoalCard(p(), goal()!)}
           </Show>

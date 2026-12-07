@@ -632,3 +632,39 @@ print(json.dumps({"standalone": standalone, "goalMake": goal_make_sub}))
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test("Phase 2 watch poll carries the metadata-only front inbox digest", () => {
+  assert.ok(WATCH_POLL_PY.includes("front.digest_path()"));
+  assert.ok(WATCH_POLL_PY.includes("'inboxDigest': inbox_digest"));
+  const withDigest = parseWatchPollStdout(
+    JSON.stringify({ ok: true, frontAvailable: true, inboxDigest: "# Front inbox digest\nunread: 1" }),
+    "local",
+  );
+  assert.equal(withDigest.inboxDigest.includes("unread: 1"), true);
+  const without = parseWatchPollStdout(JSON.stringify({ ok: true }), "local");
+  assert.equal(without.inboxDigest, "");
+  assert.deepEqual(without.inboxEntries, []);
+
+  const withEntries = parseWatchPollStdout(
+    JSON.stringify({
+      ok: true,
+      inboxEntries: [
+        {
+          id: "aom_1",
+          category: "reply",
+          lane: "talk",
+          thread: "t1",
+          work_item: "wi_1",
+          run: "aor_1",
+          at: "2026-12-07T22:00:00Z",
+          path: "/tmp/reply.md",
+        },
+      ],
+    }),
+    "local",
+  );
+  assert.equal(withEntries.inboxEntries.length, 1);
+  assert.equal(withEntries.inboxEntries[0].id, "aom_1");
+  assert.equal(withEntries.inboxEntries[0].workItem, "wi_1");
+  assert.equal(withEntries.inboxEntries[0].path, "/tmp/reply.md");
+});
