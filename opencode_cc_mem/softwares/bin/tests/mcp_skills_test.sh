@@ -213,6 +213,28 @@ PY
         cmp -s "$CONFIG" "$ROOT/baseline.json" && pass "malformed side file is ignored" \
             || fail "malformed side file is ignored" "render changed"
     done
+    for rejected in \
+        '{"servers":{".":{"type":"local","command":["x"]}}}' \
+        '{"servers":{"..":{"type":"local","command":["x"]}}}' \
+        '{"servers":{"-x":{"type":"local","command":["x"]}}}' \
+        '{"servers":{"remote":{"type":"remote","url":"file:///etc/passwd"}}}' \
+        '{"servers":{"x":{"type":"local","command":["x"],"disabled":true}}}'; do
+        printf '%s\n' "$rejected" > "$SIDE"
+        run --print-env demo
+        assert_eq "$RC" 0 "invalid side file is nonfatal ($rejected)"
+        assert_eq "$(printf '%s\n' "$OUT" | grep -c 'warning:.*mcp-skills.json')" 1 "invalid side file warns once ($rejected)"
+        cmp -s "$CONFIG" "$ROOT/baseline.json" && pass "invalid side file is ignored ($rejected)" \
+            || fail "invalid side file is ignored ($rejected)" "render changed"
+    done
+    rm -f "$SIDE"
+    printf '{"servers":{}}\n' > "$ROOT/elsewhere.json"
+    ln -s "$ROOT/elsewhere.json" "$SIDE"
+    run --print-env demo
+    assert_eq "$RC" 0 "symlinked side file is nonfatal"
+    assert_match "$OUT" 'warning: ignoring symlinked' "symlinked side file is refused"
+    cmp -s "$CONFIG" "$ROOT/baseline.json" && pass "symlinked side file is ignored" \
+        || fail "symlinked side file is ignored" "render changed"
+    rm -f "$SIDE"
     printf '%s\n' '{"servers":{"collegium":{"type":"local","command":["collegium"],"enabled":true}}}' > "$SIDE"
     run --print-env demo
 }
@@ -271,6 +293,19 @@ test_doctor() {
     assert_eq "$(grep -c 'OPENCODE_FLAGS' "$STUB_STATE/cli")" 0 "switch off: doctor asks nothing about service flags"
     assert_eq "$(printf '%s\n' "$OUT" | grep -c 'mcp_skills')" 0 "switch off: doctor says nothing about MCP skills"
     assert_eq "$(grep -c '^GET /api/skill ' "$STUB_STATE/requests")" 3 "switch off skips project HTTP checks"
+
+    rm -f "$SIDE"
+    printf '%s\n' '{"servers":{
+      "collegium":{"type":"local","command":["collegium"],"enabled":true},
+      "disabled-one":{"type":"local","command":["x"],"enabled":false},
+      "compchem-tools":{"type":"local","command":["override"],"enabled":true}
+    }}' > "$SIDE"
+    printf '3' > "$STUB_STATE/ready-after"
+    : > "$STUB_STATE/requests"
+    MAGNOLIA_MCP_SKILLS=1 run doctor demo
+    assert_eq "$RC" 0 "doctor ignores disabled and template names"
+    assert_eq "$(grep -c 'disabled-one' "$STUB_STATE/requests")" 0 "disabled server is not checked"
+    assert_eq "$(grep -c 'compchem-tools' "$STUB_STATE/requests")" 0 "template name is not checked"
 }
 
 test_reconnect() {
@@ -319,6 +354,15 @@ test_reconnect() {
     assert_match "$OUT" 'loopback' "plain HTTP to another host is refused before any request"
     OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "file:///etc/hosts"
     assert_eq "$RC" 1 "a URL that is not http or https fails"
+    OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "https://192.0.2.1:9"
+    assert_eq "$RC" 1 "HTTPS to another host fails"
+    assert_match "$OUT" 'loopback' "HTTPS to another host is refused before any request"
+    OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "https://"
+    assert_eq "$RC" 1 "an empty host fails"
+    OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "http://127.0.0.1:9/?x=1"
+    assert_eq "$RC" 1 "a query string fails"
+    OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "http://user:pass@127.0.0.1:9"
+    assert_eq "$RC" 1 "user information fails"
     assert_eq "$(wc -l < "$STUB_STATE/requests" | tr -d ' ')" 0 "refused names and URLs send nothing"
     run service mcp-reconnect collegium
     assert_eq "$RC" 1 "missing project fails"
