@@ -239,6 +239,75 @@ def test_dispatch_and_reap_free_finished_slots(tmp_path, monkeypatch):
     assert "alpha" in procs
 
 
+def test_deliver_wait_for_skips_a_locked_lane_then_delivers(tmp_path):
+    """B1: the parent must not rewrite a lane's letters while a worker holds
+    the lane lock; delivery happens on a later tick."""
+    root = _root(tmp_path)
+    inbox = Path(root) / "opencode_cc_mem" / "projects" / "alpha" / "inbox"
+    letter = _task(inbox, "parked.task.md", status="prototyped")
+    letter.write_text(
+        letter.read_text(encoding="utf-8") + "wait_for: job:R1\n",
+        encoding="utf-8",
+    )
+    runs = Path(root) / "opencode_cc_mem" / "projects" / "alpha" / ".magnolia" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "R1.yaml").write_text("status: completed\n", encoding="utf-8")
+
+    lock = d.acquire_lane_lock(root, "alpha")
+    try:
+        assert d.deliver_wait_for(root, {"alpha": {}}) == 0
+        assert "wait_for: job:R1" in letter.read_text(encoding="utf-8")
+    finally:
+        lock.close()
+
+    assert d.deliver_wait_for(root, {"alpha": {}}) == 1
+    text = letter.read_text(encoding="utf-8")
+    assert "wait_for:" not in text
+    assert "status: open" in text
+    assert "Job result (R1)" in text
+
+
+def test_dispatch_cap_counts_surviving_workers(tmp_path, monkeypatch):
+    """B2: locks held by workers from before a restart count against the cap.
+    With 2 survivors and cap=3, only ONE new worker may start (not three)."""
+    root = _root(tmp_path)
+    for name in ("alpha", "beta", "gamma", "delta"):
+        _lane(root, name, {"enabled": True})
+        _task(Path(root) / "opencode_cc_mem" / "projects" / name / "inbox",
+              f"{name}.task.md")
+    spawned = []
+
+    class LiveProc:
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        d, "spawn_lane_worker", lambda _root, lane: spawned.append(lane) or LiveProc()
+    )
+    locks = [d.acquire_lane_lock(root, "alpha"), d.acquire_lane_lock(root, "beta")]
+    try:
+        procs = {}
+        n = d.dispatch_available(
+            root,
+            {"alpha": {}, "beta": {}, "gamma": {}, "delta": {}},
+            procs,
+            cap=3,
+        )
+        assert n == 1
+        # sorted(): alpha, beta, delta, gamma — delta is the first free lane.
+        assert spawned == ["delta"]
+        assert sorted(procs) == ["delta"]
+    finally:
+        for lock in locks:
+            lock.close()
+
+
+def test_belongs_to_lane_matches_the_rightmost_projects_pair():
+    nested = "/x/opencode_cc_mem/projects/foo/runs/projects/bar/inbox/a.task.md"
+    assert d._belongs_to_lane(nested, "bar")
+    assert not d._belongs_to_lane(nested, "foo")
+
+
 def test_worker_skips_a_locked_lane_and_processes_a_free_one(tmp_path, monkeypatch):
     root = _root(tmp_path)
     _lane(root, "literature", {"enabled": True})

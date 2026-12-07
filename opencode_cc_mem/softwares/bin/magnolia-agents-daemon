@@ -157,10 +157,14 @@ def save_state(root: str, state: dict) -> None:
 
 
 def _belongs_to_lane(path: str, lane: str) -> bool:
+    """Match the RIGHTMOST projects/<lane>/ pair. A checkout can itself sit
+    under .../projects/foo/...; a left-to-right scan would misattribute
+    bar's letter to foo (review 2026-12-07)."""
     parts = Path(str(path)).parts
-    for i, part in enumerate(parts[:-1]):
-        if part == "projects" and parts[i + 1] == lane:
-            return True
+    for i in range(len(parts) - 2, -1, -1):
+        if parts[i] == "projects":
+            # Only the LAST projects segment identifies the owning lane.
+            return parts[i + 1] == lane
     return False
 
 
@@ -178,17 +182,28 @@ def _legacy_lane_state(legacy: dict, lane: str) -> dict:
 
 
 def load_lane_state(root: str, lane: str) -> dict:
-    """One lane's task/session state. Falls back to the legacy shared file
-    when the lane file does not exist yet (one-time read migration)."""
+    """One lane's task/session state. A missing lane file is the one-time
+    read migration from the legacy shared file; a CORRUPT lane file is logged
+    but still falls back, so a bad write cannot brick a lane silently."""
+    path = lane_state_path(root, lane)
     try:
-        data = json.loads(lane_state_path(root, lane).read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.setdefault("done", {})
-            data.setdefault("lanes", {})
-            return data
-    except Exception:
-        pass
-    return _legacy_lane_state(load_state(root), lane)
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _legacy_lane_state(load_state(root), lane)
+    except OSError as e:
+        log_line(root, f"[{lane}] lane state unreadable ({e}); using legacy")
+        return _legacy_lane_state(load_state(root), lane)
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        log_line(root, f"[{lane}] lane state corrupt ({e}); using legacy")
+        return _legacy_lane_state(load_state(root), lane)
+    if not isinstance(data, dict):
+        log_line(root, f"[{lane}] lane state is not an object; using legacy")
+        return _legacy_lane_state(load_state(root), lane)
+    data.setdefault("done", {})
+    data.setdefault("lanes", {})
+    return data
 
 
 def save_lane_state(root: str, lane: str, state: dict) -> None:
@@ -516,8 +531,9 @@ def _render_project_config(root: str, agent: str) -> None:
             str(project_dir / ".magnolia" / "audit-report.md"),
         ]
     (project_dir / ".magnolia").mkdir(parents=True, exist_ok=True)
-    (project_dir / ".magnolia" / ".active-project").write_text(agent)
-    (project_dir / "opencode.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    _atomic_write_text(project_dir / ".magnolia" / ".active-project", agent)
+    _atomic_write_text(project_dir / "opencode.json",
+                       json.dumps(cfg, indent=2) + "\n")
 
 
 def _ensure_tools_daemon(root: str, env: dict) -> None:
@@ -748,7 +764,7 @@ def handle_task(task_file: Path, agent: str, root: str,
             letter = _upsert_wait_for(set_status(text, "prototyped"),
                                       park.group(1))
             try:
-                task_file.write_text(letter, encoding="utf-8")
+                _atomic_write_text(task_file, letter)
             except Exception:
                 pass
             state = load_lane_state(root, agent)   # runner may have saved state
@@ -759,8 +775,7 @@ def handle_task(task_file: Path, agent: str, root: str,
             return "prototyped"
         if new_state in ("evaluated", "accepted", "rejected", "prototyped"):
             try:
-                task_file.write_text(set_status(text, new_state),
-                                     encoding="utf-8")
+                _atomic_write_text(task_file, set_status(text, new_state))
             except Exception:
                 pass
             state = load_lane_state(root, agent)   # runner may have saved state
@@ -773,7 +788,7 @@ def handle_task(task_file: Path, agent: str, root: str,
         # (visible in the reply file; never re-runs)
 
     try:
-        task_file.write_text(set_status(text, status), encoding="utf-8")
+        _atomic_write_text(task_file, set_status(text, status))
     except Exception:
         pass
     # reload: the runner persists lane-session ids mid-run; the snapshot from
@@ -812,6 +827,10 @@ def deliver_wait_for(root: str, lanes: dict) -> int:
     would race)."""
     delivered = 0
     for agent in lanes:
+        # A live worker owns this lane (single-writer rule): never rewrite its
+        # letters from the parent. The next tick delivers after the worker exits.
+        if is_lane_busy(root, agent):
+            continue
         inbox = Path(root) / "opencode_cc_mem" / "projects" / agent / "inbox"
         runs = Path(root) / "opencode_cc_mem" / "projects" / agent / ".magnolia" / "runs"
         if not inbox.is_dir():
@@ -848,7 +867,7 @@ def deliver_wait_for(root: str, lanes: dict) -> int:
                 f"\n\n## Job result ({rid})\n\n- status: {result}\n- record: {rec}\n")
             new_text = set_status(new_text, "open")
             try:
-                f.write_text(new_text, encoding="utf-8")
+                _atomic_write_text(f, new_text)
                 log_line(root, f"[{agent}] wait_for delivered: {rid} -> {f.name}")
                 delivered += 1
             except OSError:
@@ -983,21 +1002,47 @@ def run_worker(root: str, lane: str) -> int:
         log_line(root, f"[{lane}] worker skipped (lane unregistered)")
         return 0
     log_line(root, f"[{lane}] worker start (pid={os.getpid()})")
-    for f in discover_lane_tasks(root, lane):
-        result = handle_task(f, lane, root, lane_cfg=cfg)
-        log_line(root, f"[{lane}] {f.name} -> {result}")
+    try:
+        # Drain letters that arrive while this worker runs (S1): a follow-up
+        # letter must not wait for the next 10 s tick / a new process. Every
+        # handled letter records its hash (done or error), so this terminates.
+        last_signature = None
+        while True:
+            tasks = discover_lane_tasks(root, lane)
+            if not tasks:
+                break
+            signature = tuple(
+                (str(f), f.stat().st_mtime_ns, f.stat().st_size) for f in tasks
+            )
+            if signature == last_signature:
+                log_line(root, f"[{lane}] worker stalled on unchanged letters")
+                break
+            last_signature = signature
+            for f in tasks:
+                result = handle_task(f, lane, root, lane_cfg=cfg)
+                log_line(root, f"[{lane}] {f.name} -> {result}")
+    except Exception as e:
+        log_line(root, f"[{lane}] worker fatal: {e}")
+        return 1
     log_line(root, f"[{lane}] worker done")
     return 0
 
 
 def spawn_lane_worker(root: str, lane: str):
-    """Start one detached worker: a daemon restart leaves it running."""
+    """Start one detached worker: a daemon restart leaves it running.
+    Worker output goes to lanes/<lane>.worker.log so a crash has a reason."""
     cmd = [sys.executable, str(Path(__file__).resolve()),
            "--root", root, "--worker", "--lane", lane]
+    safe = _SAFE_LANE_RE.sub("_", lane) or "lane"
+    lanes_state_dir(root).mkdir(parents=True, exist_ok=True)
     try:
-        return subprocess.Popen(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        with (lanes_state_dir(root) / f"{safe}.worker.log").open(
+            "a", encoding="utf-8"
+        ) as log_handle:
+            return subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=log_handle,
+                stderr=subprocess.STDOUT, start_new_session=True,
+                close_fds=True)
     except OSError as e:
         log_line(root, f"[{lane}] worker spawn failed: {e}")
         return None
@@ -1024,47 +1069,71 @@ def reap_workers(root: str, procs: dict) -> None:
 def dispatch_available(root: str, lanes: dict, procs: dict,
                        cap: int | None = None) -> int:
     """Spawn a worker for every free lane with pending letters, up to cap.
-    Lanes already running (flock) are skipped: no duplicate workers."""
+    Lanes already running (flock) are skipped: no duplicate workers. The cap
+    counts surviving detached workers too, not only children of this parent —
+    after a restart `procs` starts empty while old workers still hold locks."""
     cap = cap if cap is not None else max_workers()
+    busy = {
+        lane for lane in lanes
+        if lane in procs or is_lane_busy(root, lane)
+    }
+    active = len(busy)
     spawned = 0
     for lane in sorted(lanes):
-        if len(procs) >= cap:
+        if active >= cap:
             break
-        if lane in procs or is_lane_busy(root, lane):
+        if lane in busy:
             continue
         if not discover_lane_tasks(root, lane):
             continue
         proc = spawn_lane_worker(root, lane)
         if proc is not None:
             procs[lane] = proc
+            busy.add(lane)
+            active += 1
             spawned += 1
     return spawned
 
 
 def run_loop(root: str, *, once: bool, interval: int) -> int:
     """Parent loop. Schedules and job delivery stay parent-only (single
-    writer of the control state); task execution is one worker per lane."""
+    writer of the control state); task execution is one worker per lane.
+    Exceptions are caught INSIDE the loop so `procs` survives: discarding it
+    would leak zombies and reset the worker-cap count."""
     procs: dict = {}
     spawns = 0
     while True:
-        lanes = discover_lanes(root)
-        scheduled_sweep_letters(root, lanes)   # due schedules -> letters
-        deliver_wait_for(root, lanes)          # job landed -> reopen ticket
-        reap_workers(root, procs)
-        spawns += dispatch_available(root, lanes, procs)
+        try:
+            lanes = discover_lanes(root)
+            scheduled_sweep_letters(root, lanes)   # due schedules -> letters
+            deliver_wait_for(root, lanes)          # job landed -> reopen ticket
+            reap_workers(root, procs)
+            spawns += dispatch_available(root, lanes, procs)
+        except Exception as e:
+            log_line(root, f"scan error: {e}")
+            reap_workers(root, procs)
+            if once:
+                return 1
+            time.sleep(interval)
+            continue
         if not once:
             time.sleep(interval)
             continue
         # --once waits for every worker, then drains letters that arrived
         # during a run (per-lane FIFO). The guard stops a crash loop.
         while True:
-            reap_workers(root, procs)
-            if procs:
-                time.sleep(0.1)
-                continue
-            lanes = discover_lanes(root)
-            n = dispatch_available(root, lanes, procs)
-            spawns += n
+            try:
+                reap_workers(root, procs)
+                if procs:
+                    time.sleep(0.1)
+                    continue
+                lanes = discover_lanes(root)
+                n = dispatch_available(root, lanes, procs)
+                spawns += n
+            except Exception as e:
+                log_line(root, f"scan error: {e}")
+                reap_workers(root, procs)
+                return 1
             if n == 0:
                 return 0
             if spawns > max(20, len(lanes) * 10):
@@ -1096,15 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
         print("agents daemon already running")
         return 0
     log_line(args.root, f"daemon start (pid={os.getpid()}, once={args.once})")
-    while True:
-        try:
-            return run_loop(args.root, once=args.once, interval=args.interval)
-        except Exception as e:
-            # Long-running mode keeps going; --once reports the failure.
-            log_line(args.root, f"scan error: {e}")
-            if args.once:
-                return 1
-            time.sleep(args.interval)
+    return run_loop(args.root, once=args.once, interval=args.interval)
 
 
 if __name__ == "__main__":
