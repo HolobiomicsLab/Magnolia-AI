@@ -646,6 +646,24 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   assert.equal(molAsset.ok, true);
   assert.ok(molAsset.script.length > 500_000);
 
+  // Even when evaluated without CJS __dirname (Windows Electron sidecar host), loadViewerAsset must still resolve 3Dmol.
+  let vmProvidedImpl;
+  await vmLoaded.guiMod.default.main({
+    options: { repoRoot: REPO_ROOT, pythonBin: PYTHON_BIN },
+    signal: ac.signal,
+    serverEndpoints: { get: () => undefined },
+    provide(_token, impl) {
+      vmProvidedImpl = impl;
+      return { dispose() {} };
+    },
+  });
+  const vmMolAsset = await vmProvidedImpl.loadViewerAsset(
+    { asset: "3dmol" },
+    { window: 1, signal: ac.signal },
+  );
+  assert.equal(vmMolAsset.ok, true);
+  assert.ok(vmMolAsset.script.length > 500_000);
+
   const badArtifactRead = await providedImpl.readArtifact(
     { lane: "front", relPath: "../../etc/passwd" },
     { window: 1, signal: ac.signal },

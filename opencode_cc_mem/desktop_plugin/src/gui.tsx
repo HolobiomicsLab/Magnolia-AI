@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { Command, Panel, Plugin, Slot, type PanelTab } from "@opencode/plugin/gui";
+import bundled3DmolScript from "../assets/3Dmol-min.js?raw";
 import {
   buildTargetCommand,
   resolveEndpointMode,
@@ -647,6 +648,14 @@ export default Plugin.define({
           };
         }
         try {
+          if (typeof bundled3DmolScript === "string" && bundled3DmolScript.length > 0) {
+            return {
+              ok: true,
+              asset: "3dmol",
+              script: bundled3DmolScript,
+              message: `loaded inlined 3Dmol-min.js (${bundled3DmolScript.length} bytes)`,
+            };
+          }
           const fs = await import("node:fs/promises");
           const path = await import("node:path");
           const candidates = [
