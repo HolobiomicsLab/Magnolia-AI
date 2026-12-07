@@ -95,6 +95,8 @@ test("D3 listArtifacts, readArtifact symlink confinement, and bundled 3Dmol asse
     writeFileSync(join(runsDir, "docked.pdb"), "ATOM      1  CA  ALA A   1       1.000   2.000   3.000\n", "utf8");
     writeFileSync(join(runsDir, "metrics.csv"), "pose,score\n1,0.91\n", "utf8");
     writeFileSync(join(runsDir, "tiny.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    writeFileSync(join(laneDir, ".env"), "API_TOKEN=secret\n", "utf8");
+    writeFileSync(join(runsDir, "key.pem"), "PRIVATE KEY", "utf8");
     symlinkSync(outsideFile, join(runsDir, "escape.txt"));
 
     const listSpec = artifacts.buildListArtifactsSpec(
@@ -112,6 +114,8 @@ test("D3 listArtifacts, readArtifact symlink confinement, and bundled 3Dmol asse
     assert.ok(listed.artifacts.some((a) => a.relPath === "runs/2026-12-07_dock_wi_abc/docked.pdb" && a.category === "structure"));
     assert.ok(listed.artifacts.some((a) => a.relPath === "runs/2026-12-07_dock_wi_abc/tiny.png" && a.category === "image"));
     assert.equal(listed.artifacts.some((a) => a.name === "escape.txt"), false);
+    assert.equal(listed.artifacts.some((a) => a.name === ".env"), false);
+    assert.equal(listed.artifacts.some((a) => a.name === "key.pem"), false);
 
     // Valid structure read
     const readSpec = artifacts.buildReadArtifactSpec(
@@ -158,6 +162,23 @@ test("D3 listArtifacts, readArtifact symlink confinement, and bundled 3Dmol asse
     const escDoc = artifacts.parseReadArtifactStdout(escOut.stdout);
     assert.equal(escDoc.ok, false);
     assert.match(escDoc.message, /escapes lane directory/);
+
+    // Restricted / secret files (.env, .pem) rejected by ARTIFACT_READ_PY (S1)
+    for (const secretRel of [".env", "runs/2026-12-07_dock_wi_abc/key.pem"]) {
+      const secSpec = artifacts.buildReadArtifactSpec(
+        { mode: "local", repoRoot: tempRoot, pythonBin: PYTHON_BIN },
+        { lane: "demo-lane", relPath: secretRel },
+      );
+      const secOut = spawnSync(secSpec.command, secSpec.args, {
+        cwd: secSpec.cwd,
+        input: secSpec.stdinText,
+        encoding: "utf8",
+      });
+      assert.equal(secOut.status, 0, secOut.stderr);
+      const secDoc = artifacts.parseReadArtifactStdout(secOut.stdout);
+      assert.equal(secDoc.ok, false);
+      assert.match(secDoc.message, /unsupported or restricted/i);
+    }
 
     // Real goal-pilot lane if present
     if (FRONT_ROOT !== REPO_ROOT && existsSync(`${FRONT_ROOT}/opencode_cc_mem/projects/goal-pilot`)) {

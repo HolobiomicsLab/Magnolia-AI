@@ -506,22 +506,20 @@ export const OpenCollegiumObserveOutput = Schema.Struct({
   message: Schema.String,
 });
 
-export const ShareCollegiumDraftInput = Schema.Struct({
+export const PreviewCollegiumDraftInput = Schema.Struct({
   serverId: Schema.optional(Schema.String),
   profile: Schema.optional(Schema.String),
   draftId: Schema.String,
-  previewOnly: Schema.optional(Schema.Boolean),
-  confirmPersonalData: Schema.optional(Schema.Boolean),
 });
 
-export const ShareCollegiumDraftOutput = Schema.Struct({
+export const PreviewCollegiumDraftOutput = Schema.Struct({
   ok: Schema.Boolean,
   draftId: Schema.String,
-  preview: Schema.Boolean,
-  sent: Schema.Boolean,
-  usedPty: Schema.Boolean,
+  project: Schema.String,
+  lesson: Schema.String,
+  excerpt: Schema.String,
+  command: Schema.String,
   message: Schema.String,
-  output: Schema.String,
 });
 
 // D2/D3 keep the action surface narrow and typed per Safety Property G1:
@@ -599,9 +597,9 @@ export const MagnoliaBridgeIpc = Ipc.define({
       input: OpenCollegiumObserveInput,
       output: OpenCollegiumObserveOutput,
     },
-    shareCollegiumDraft: {
-      input: ShareCollegiumDraftInput,
-      output: ShareCollegiumDraftOutput,
+    previewCollegiumDraft: {
+      input: PreviewCollegiumDraftInput,
+      output: PreviewCollegiumDraftOutput,
     },
   },
 });

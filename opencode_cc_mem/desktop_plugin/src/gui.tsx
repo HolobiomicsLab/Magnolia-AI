@@ -42,15 +42,15 @@ import {
   buildCollegiumStatusSpec,
   buildListNotebookSpec,
   buildOpenCollegiumObserveSpec,
+  buildPreviewCollegiumDraftSpec,
   buildReadNotebookEntrySpec,
-  buildShareCollegiumDraftSpec,
   parseLastJsonLine,
   type ActStagingEntryResult,
   type GetCollegiumStatusResult,
   type ListNotebookResult,
   type OpenCollegiumObserveResult,
+  type PreviewCollegiumDraftResult,
   type ReadNotebookEntryResult,
-  type ShareCollegiumDraftResult,
 } from "./notebook.js";
 import { WatchPanel } from "./watch_panel.js";
 
@@ -919,12 +919,19 @@ export default Plugin.define({
             throw new Error(res.stderr.trim() || `collegium observe exited ${res.exitCode}`);
           }
           const p = parseLastJsonLine(res.stdout, "collegium observe");
+          const rawUrl = typeof p.url === "string" ? p.url.trim() : "";
+          const safeHttpUrl = /^https?:\/\/\S+$/i.test(rawUrl) ? rawUrl : "";
           return {
-            ok: Boolean(p.ok),
-            url: typeof p.url === "string" ? p.url : "",
+            ok: Boolean(p.ok) && Boolean(safeHttpUrl),
+            url: safeHttpUrl,
             page: input.page,
             memberId: typeof p.memberId === "string" ? p.memberId : "",
-            message: typeof p.message === "string" ? p.message : "",
+            message:
+              Boolean(p.ok) && !safeHttpUrl
+                ? "Refused non-http(s) Observatory URL"
+                : typeof p.message === "string"
+                  ? p.message
+                  : "",
           };
         } catch (err) {
           return {
@@ -939,45 +946,40 @@ export default Plugin.define({
         }
       },
 
-      async shareCollegiumDraft(input, caller): Promise<ShareCollegiumDraftResult> {
+      async previewCollegiumDraft(input, caller): Promise<PreviewCollegiumDraftResult> {
         const combined = combineSignals(caller.signal, ctx.signal);
-        const preview = input.previewOnly !== false;
         try {
           const { target } = resolveTargetForMain(ctx, input.serverId);
-          const spec = buildShareCollegiumDraftSpec(target, {
+          const spec = buildPreviewCollegiumDraftSpec(target, {
             profile: input.profile,
             draftId: input.draftId,
-            previewOnly: preview,
-            confirmPersonalData: input.confirmPersonalData,
           });
           const res = await runCommandSpec(spec, {
             signal: combined.signal,
-            timeoutMs: 20_000,
+            timeoutMs: 12_000,
           });
-          const text = (res.stdout || res.stderr || "").trim();
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `draft preview exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "collegium draft preview");
           return {
-            ok: res.exitCode === 0,
-            draftId: input.draftId,
-            preview,
-            sent: !preview && res.exitCode === 0,
-            usedPty: spec.usedPty,
-            message:
-              res.exitCode === 0
-                ? preview
-                  ? `Preview ready for draft ${input.draftId}`
-                  : `Shared draft ${input.draftId} to Collegium`
-                : text || `collegium share exited ${res.exitCode}`,
-            output: text.slice(0, 6000),
+            ok: Boolean(p.ok),
+            draftId: typeof p.draftId === "string" ? p.draftId : input.draftId,
+            project: typeof p.project === "string" ? p.project : "",
+            lesson: typeof p.lesson === "string" ? p.lesson : "",
+            excerpt: typeof p.excerpt === "string" ? p.excerpt : "",
+            command: typeof p.command === "string" ? p.command : `collegium share --draft ${input.draftId}`,
+            message: typeof p.message === "string" ? p.message : "",
           };
         } catch (err) {
           return {
             ok: false,
             draftId: input.draftId,
-            preview,
-            sent: false,
-            usedPty: !preview,
+            project: "",
+            lesson: "",
+            excerpt: "",
+            command: `collegium share --draft ${input.draftId}`,
             message: err instanceof Error ? err.message : String(err),
-            output: "",
           };
         } finally {
           combined.cleanup();
@@ -1340,8 +1342,11 @@ export default Plugin.define({
           refreshingHealth={refreshingHealth}
           onRefreshHealth={() => void refreshHealth({ force: true })}
           openExternalUrl={(url) => {
-            ctx.system?.openExternal(url);
+            if (/^https?:\/\/\S+$/i.test(url.trim())) {
+              ctx.system?.openExternal(url.trim());
+            }
           }}
+          copyText={(text) => ctx.system?.copy(text)}
           combineSignals={combineSignals}
         />
       ),

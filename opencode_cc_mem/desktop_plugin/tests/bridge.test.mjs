@@ -659,6 +659,13 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   );
   assert.equal(colStatus.ok, true);
   assert.equal("token" in colStatus, false);
+  assert.equal("shareCollegiumDraft" in providedImpl, false);
+  assert.equal("previewCollegiumDraft" in providedImpl, true);
+  const badPreview = await providedImpl.previewCollegiumDraft(
+    { draftId: "--help" },
+    { window: 1, signal: ac.signal },
+  );
+  assert.equal(badPreview.ok, false);
 
   // Verify setup() registers Command (with enabled), 2 Slots (session.header + window.bottom), and Panel cleanly.
   const abortedSignals = [];

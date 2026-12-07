@@ -127,14 +127,14 @@ export interface OpenCollegiumObserveResult {
   readonly message: string;
 }
 
-export interface ShareCollegiumDraftResult {
+export interface PreviewCollegiumDraftResult {
   readonly ok: boolean;
   readonly draftId: string;
-  readonly preview: boolean;
-  readonly sent: boolean;
-  readonly usedPty: boolean;
+  readonly project: string;
+  readonly lesson: string;
+  readonly excerpt: string;
+  readonly command: string;
   readonly message: string;
-  readonly output: string;
 }
 
 const NOTEBOOK_COMMON_HEAD = [
@@ -153,14 +153,28 @@ const NOTEBOOK_COMMON_HEAD = [
   "except Exception:",
   "    yaml = None",
   "",
+  "def _confined_file(fp, root_real):",
+  "    try:",
+  "        if fp.is_symlink() or not fp.is_file():",
+  "            return False",
+  "        rp = fp.resolve()",
+  "        return rp == root_real or root_real in rp.parents",
+  "    except OSError:",
+  "        return False",
+  "",
   "def _resolve_proj(lane_arg):",
-  "    lane_name = lane_arg or 'front'",
+  "    lane_name = (lane_arg or 'front').strip()",
+  "    if not lane_name or '/' in lane_name or '\\\\' in lane_name or '..' in lane_name:",
+  "        raise ValueError(f'invalid lane identifier: {lane_arg}')",
   "    try:",
   "        from router_runner import front",
   "        p = front.lane_project(None, lane_name)",
   "        return lane_name, pathlib.Path(p).resolve()",
   "    except Exception:",
-  "        cand = (code_dir / 'projects' / lane_name).resolve()",
+  "        projects_real = (code_dir / 'projects').resolve()",
+  "        cand = (projects_real / lane_name).resolve()",
+  "        if cand != projects_real and projects_real not in cand.parents:",
+  "            raise ValueError(f'lane path escapes projects root: {lane_arg}')",
   "        return lane_name, cand",
   "",
   "def _parse_doc(text):",
@@ -212,13 +226,14 @@ const NOTEBOOK_COMMON_HEAD = [
   "        ('workspace', code_dir / '.opencode' / 'skills'),",
   "    ]",
   "    for scope, sdir in roots:",
-  "        if not sdir.is_dir():",
+  "        if sdir.is_symlink() or not sdir.is_dir():",
   "            continue",
+  "        sdir_real = sdir.resolve()",
   "        for child in sorted(sdir.iterdir(), key=lambda p: p.name):",
-  "            if not child.is_dir():",
+  "            if child.is_symlink() or not child.is_dir():",
   "                continue",
   "            skill_md = child / 'SKILL.md'",
-  "            if not skill_md.is_file():",
+  "            if not _confined_file(skill_md, sdir_real):",
   "                continue",
   "            sid = f'{scope}:{child.name}'",
   "            if sid in seen_ids:",
@@ -227,9 +242,10 @@ const NOTEBOOK_COMMON_HEAD = [
   "            rel = f'{scope}/.opencode/skills/{child.name}/SKILL.md'",
   "            records.append((sid, child.name, skill_md, rel, scope))",
   "    rules_dir = code_dir / 'rules'",
-  "    if rules_dir.is_dir():",
+  "    if not rules_dir.is_symlink() and rules_dir.is_dir():",
+  "        rules_real = rules_dir.resolve()",
   "        for rf in sorted(rules_dir.glob('*.md'), key=lambda p: p.name):",
-  "            if not rf.is_file():",
+  "            if not _confined_file(rf, rules_real):",
   "                continue",
   "            sid = f'rule:{rf.stem}'",
   "            if sid in seen_ids:",
@@ -244,10 +260,11 @@ const NOTEBOOK_COMMON_HEAD = [
   "    sub = 'entries' if tier == 'entries' else 'staging'",
   "    tdir = proj_dir / '.magnolia' / sub",
   "    out = []",
-  "    if not tdir.is_dir():",
+  "    if tdir.is_symlink() or not tdir.is_dir():",
   "        return out",
+  "    tdir_real = tdir.resolve()",
   "    for f in sorted(tdir.glob('*.md'), key=lambda p: p.name, reverse=True):",
-  "        if f.name == 'INDEX.md' or not f.is_file():",
+  "        if f.name == 'INDEX.md' or not _confined_file(f, tdir_real):",
   "            continue",
   "        out.append((f.name, f.name, f, f'.magnolia/{sub}/{f.name}', tier))",
   "    return out",
@@ -452,13 +469,19 @@ const STAGING_ACT_LINES = [
   "except Exception as exc:",
   "    _out(False, 'unavailable', f'compchem_memory unavailable: {exc}')",
   "",
+  "staging_real = (proj_dir / '.magnolia' / 'staging').resolve()",
   "target = None",
   "for sid, _name, fp, _rel, _sc in _tier_records(proj_dir, 'staging'):",
   "    if sid == entry_id:",
   "        target = fp",
   "        break",
   "if target is None:",
+  "    raw_cand = (proj_dir / '.magnolia' / 'staging' / entry_id)",
+  "    if raw_cand.is_symlink():",
+  "        _out(False, 'error', f'Refusing symlinked staging entry: {entry_id}')",
   "    _out(False, 'not_found', f'Staging entry not found: {entry_id}')",
+  "if target.is_symlink() or staging_real not in target.resolve().parents:",
+  "    _out(False, 'error', f'Staging entry escapes staging directory: {target.name}')",
   "",
   "mgr = ProjectManager(GLOBAL_BASE)",
   "",
@@ -512,27 +535,42 @@ const STAGING_ACT_LINES = [
 export const STAGING_ACT_PY = STAGING_ACT_LINES.join("\n");
 
 const COLLEGIUM_PROBE_LINES = [
-  "import json, os, pathlib, shutil, subprocess, sys",
+  "import json, os, pathlib, re, shutil, subprocess, sys",
   "",
   "mode = sys.argv[2]",
   "profile_arg = sys.argv[3] if len(sys.argv) > 3 else ''",
-  "page_arg = sys.argv[4] if len(sys.argv) > 4 else 'index'",
+  "arg4 = sys.argv[4] if len(sys.argv) > 4 else 'index'",
   "",
   "def _find_cli():",
-  "    for cand in (shutil.which('collegium'), str(pathlib.Path.home() / '.local' / 'bin' / 'collegium'), '/home/tjiang/git/collegium/.venv/bin/collegium'):",
+  "    cands = [os.environ.get('COLLEGIUM_BIN'), shutil.which('collegium'), str(pathlib.Path.home() / '.local' / 'bin' / 'collegium')]",
+  "    for cand in cands:",
   "        if cand and pathlib.Path(cand).is_file():",
   "            return cand",
   "    return ''",
+  "",
+  "def _cli_python(cli_bin):",
+  "    if cli_bin:",
+  "        try:",
+  "            first = pathlib.Path(cli_bin).read_text(encoding='utf-8', errors='replace').splitlines()[0].strip()",
+  "            if first.startswith('#!'):",
+  "                toks = first[2:].strip().split()",
+  "                if toks:",
+  "                    exe = shutil.which(toks[1]) if toks[0].endswith('/env') and len(toks) > 1 else toks[0]",
+  "                    if exe and pathlib.Path(exe).is_file() and 'python' in pathlib.Path(exe).name.lower():",
+  "                        return exe",
+  "        except Exception:",
+  "            pass",
+  "    return sys.executable",
   "",
   "def _profiles():",
   "    pdir = pathlib.Path.home() / '.config' / 'collegium' / 'profiles'",
   "    if not pdir.is_dir():",
   "        return []",
-  "    return sorted(p.stem for p in pdir.glob('*.json') if p.is_file())",
+  "    return sorted(p.stem for p in pdir.glob('*.json') if p.is_file() and not p.is_symlink())",
   "",
   "def _load_profile_meta(name):",
   "    p = pathlib.Path.home() / '.config' / 'collegium' / 'profiles' / f'{name}.json'",
-  "    if not p.is_file():",
+  "    if p.is_symlink() or not p.is_file():",
   "        return None",
   "    try:",
   "        d = json.loads(p.read_text(encoding='utf-8'))",
@@ -544,6 +582,22 @@ const COLLEGIUM_PROBE_LINES = [
   "    except Exception:",
   "        return None",
   "",
+  "def _parse_drafts_stdout(stdout):",
+  "    drafts = []",
+  "    pat = re.compile(r'^(\\S+)\\s+project\\s+(\\S+)\\s+drafted\\s+([0-9-]+\\s+[0-9:]+\\s+UTC)\\s+kept\\s+until\\s+([0-9-]+)$')",
+  "    for raw in stdout.splitlines():",
+  "        m = pat.match(raw.strip())",
+  "        if not m:",
+  "            continue",
+  "        drafts.append({",
+  "            'draftId': m.group(1),",
+  "            'project': m.group(2),",
+  "            'lesson': 'Prepared draft (click Preview to inspect before typing send in terminal)',",
+  "            'source': f'kept until {m.group(4)}',",
+  "            'createdAt': m.group(3),",
+  "        })",
+  "    return drafts",
+  "",
   "cli_bin = _find_cli()",
   "profiles = _profiles()",
   "active_profile = profile_arg or os.environ.get('COLLEGIUM_PROFILE') or ('default' if 'default' in profiles else (profiles[0] if profiles else 'default'))",
@@ -553,20 +607,9 @@ const COLLEGIUM_PROBE_LINES = [
   "    drafts = []",
   "    if cli_bin and meta is not None:",
   "        try:",
-  "            cp = subprocess.run([cli_bin, '--profile', active_profile, 'drafts', 'list', '--json'], capture_output=True, text=True, timeout=5)",
-  "            if cp.returncode == 0 and cp.stdout.strip():",
-  "                parsed = json.loads(cp.stdout)",
-  "                raw_list = parsed.get('drafts', parsed) if isinstance(parsed, dict) else parsed",
-  "                if isinstance(raw_list, list):",
-  "                    for d in raw_list[:50]:",
-  "                        if isinstance(d, dict):",
-  "                            drafts.append({",
-  "                                'draftId': str(d.get('draft_id') or d.get('id') or ''),",
-  "                                'project': str(d.get('project') or ''),",
-  "                                'lesson': str(d.get('lesson') or d.get('title') or ''),",
-  "                                'source': str(d.get('source') or ''),",
-  "                                'createdAt': str(d.get('created_at') or ''),",
-  "                            })",
+  "            cp = subprocess.run([cli_bin, '--profile', active_profile, 'drafts', 'list'], capture_output=True, text=True, timeout=5)",
+  "            if cp.returncode == 0 and cp.stdout:",
+  "                drafts = _parse_drafts_stdout(cp.stdout)[:50]",
   "        except Exception:",
   "            pass",
   "    msg = ''",
@@ -590,24 +633,69 @@ const COLLEGIUM_PROBE_LINES = [
   "elif mode == 'observe':",
   "    meta = _load_profile_meta(active_profile)",
   "    if meta is None:",
-  "        print(json.dumps({'ok': False, 'url': '', 'page': page_arg, 'memberId': '', 'message': f\"No signed-in profile '{active_profile}'; run 'collegium login' first.\"}))",
+  "        print(json.dumps({'ok': False, 'url': '', 'page': arg4, 'memberId': '', 'message': f\"No signed-in profile '{active_profile}'; run 'collegium login' first.\"}))",
   "        raise SystemExit(0)",
   "    if meta['kind'] in ('agent', 'tool'):",
-  "        print(json.dumps({'ok': False, 'url': '', 'page': page_arg, 'memberId': meta['memberId'], 'message': 'Observatory requires a person profile (not agent/tool).'}))",
+  "        print(json.dumps({'ok': False, 'url': '', 'page': arg4, 'memberId': meta['memberId'], 'message': 'Observatory requires a person profile (not agent/tool).'}))",
   "        raise SystemExit(0)",
-  "    src_path = '/home/tjiang/git/collegium/src'",
-  "    if pathlib.Path(src_path).is_dir() and src_path not in sys.path:",
-  "        sys.path.insert(0, src_path)",
+  "    col_py = _cli_python(cli_bin)",
+  "    helper = '\\n'.join([",
+  "        'import json, sys',",
+  "        'from collegium import cli as _ccli',",
+  "        'name, page = sys.argv[1], sys.argv[2]',",
+  "        'prof = _ccli.load_profile(name)',",
+  "        'tok = _ccli.token_of(prof, name)',",
+  "        'with _ccli.Client(prof.server_url, tok, **_ccli._trust(prof)) as client:',",
+  "        '    ticket = client.observe_ticket(page).ticket',",
+  "        'url = f\"{prof.server_url.rstrip(\"/\")}/observe/enter/{ticket}\"',",
+  "        'print(json.dumps({\"ok\": True, \"url\": url}))',",
+  "    ])",
   "    try:",
-  "        from collegium import cli as _ccli",
-  "        prof = _ccli.load_profile(active_profile)",
-  "        tok = _ccli.token_of(prof, active_profile)",
-  "        with _ccli.Client(prof.server_url, tok, **_ccli._trust(prof)) as client:",
-  "            ticket = client.observe_ticket(page_arg).ticket",
-  "        url = f\"{prof.server_url.rstrip('/')}/observe/enter/{ticket}\"",
-  "        print(json.dumps({'ok': True, 'url': url, 'page': page_arg, 'memberId': meta['memberId'], 'message': f'Minted 1-minute Observatory sign-in link for {page_arg}'}))",
+  "        cp = subprocess.run([col_py, '-', active_profile, arg4], input=helper, capture_output=True, text=True, timeout=10)",
+  "        if cp.returncode != 0:",
+  "            raise RuntimeError((cp.stderr or cp.stdout or f'exited {cp.returncode}').strip())",
+  "        res = json.loads((cp.stdout or '{}').strip().splitlines()[-1])",
+  "        url = str(res.get('url') or '')",
+  "        if not (url.startswith('https://') or url.startswith('http://')):",
+  "            raise RuntimeError('Observatory URL must be http(s)')",
+  "        print(json.dumps({'ok': True, 'url': url, 'page': arg4, 'memberId': meta['memberId'], 'message': f'Opened Observatory ({arg4}) in browser'}))",
   "    except Exception as exc:",
-  "        print(json.dumps({'ok': False, 'url': '', 'page': page_arg, 'memberId': meta['memberId'], 'message': str(exc)}))",
+  "        print(json.dumps({'ok': False, 'url': '', 'page': arg4, 'memberId': meta['memberId'], 'message': str(exc)}))",
+  "elif mode == 'preview_draft':",
+  "    meta = _load_profile_meta(active_profile)",
+  "    prof_flag = f'--profile {active_profile} ' if active_profile != 'default' else ''",
+  "    cmd_hint = f'collegium {prof_flag}share --draft {arg4}'",
+  "    if meta is None:",
+  "        print(json.dumps({'ok': False, 'draftId': arg4, 'project': '', 'lesson': '', 'excerpt': '', 'command': cmd_hint, 'message': f\"No signed-in profile '{active_profile}'.\"}))",
+  "        raise SystemExit(0)",
+  "    col_py = _cli_python(cli_bin)",
+  "    helper = '\\n'.join([",
+  "        'import json, sys',",
+  "        'from collegium import cli as _ccli, cli_member as _cmem, drafts as _cdrafts',",
+  "        'name, draft_id = sys.argv[1], sys.argv[2]',",
+  "        'prof = _ccli.load_profile(name)',",
+  "        'holders = _cmem.draft_holders(name, prof)',",
+  "        'holder = next((h for h in holders if _cdrafts.holds(h, draft_id)), name)',",
+  "        'd = _cdrafts.read_draft(holder, draft_id, profile=prof)',",
+  "        'cmd = _cdrafts.share_hint(name, prof, draft_id)',",
+  "        'print(json.dumps({\"ok\": True, \"project\": str(d.project_id), \"lesson\": str(d.lesson), \"excerpt\": str(d.text)[:4000], \"command\": str(cmd)}))',",
+  "    ])",
+  "    try:",
+  "        cp = subprocess.run([col_py, '-', active_profile, arg4], input=helper, capture_output=True, text=True, timeout=8)",
+  "        if cp.returncode != 0:",
+  "            raise RuntimeError((cp.stderr or cp.stdout or f'exited {cp.returncode}').strip())",
+  "        res = json.loads((cp.stdout or '{}').strip().splitlines()[-1])",
+  "        print(json.dumps({",
+  "            'ok': True,",
+  "            'draftId': arg4,",
+  "            'project': str(res.get('project') or ''),",
+  "            'lesson': str(res.get('lesson') or ''),",
+  "            'excerpt': str(res.get('excerpt') or ''),",
+  "            'command': str(res.get('command') or cmd_hint),",
+  "            'message': 'Run the command below in your terminal and type send to publish (H1 enforced).',",
+  "        }))",
+  "    except Exception as exc:",
+  "        print(json.dumps({'ok': False, 'draftId': arg4, 'project': '', 'lesson': '', 'excerpt': '', 'command': cmd_hint, 'message': str(exc)}))",
 ];
 
 export const COLLEGIUM_PROBE_PY = COLLEGIUM_PROBE_LINES.join("\n");
@@ -714,38 +802,23 @@ export function buildOpenCollegiumObserveSpec(
   );
 }
 
-const COLLEGIUM_RUN_EXPR =
-  "import pathlib,shutil,subprocess,sys;" +
-  "b=next((c for c in (shutil.which('collegium'),str(pathlib.Path.home()/'.local/bin/collegium'),'/home/tjiang/git/collegium/.venv/bin/collegium') if c and pathlib.Path(c).is_file()),'');" +
-  "sys.stderr.write('collegium CLI not found\\n') if not b else None;" +
-  "raise SystemExit(127 if not b else subprocess.call([b]+sys.argv[1:]))";
-
-// Collegium H1 boundary: preview runs without --yes; sending (--yes) MUST allocate
-// a real terminal PTY (`requirePty: true`) from Electron main(ctx) outside agent runs.
-export function buildShareCollegiumDraftSpec(
+// Collegium H1 boundary: never bypasses Collegium's typed terminal word check
+// (--draft forbids --yes); previews the stored draft locally and returns the
+// exact terminal command for the human operator to run and type confirmation.
+export function buildPreviewCollegiumDraftSpec(
   target: BridgeTarget,
   params: {
     readonly profile?: string;
     readonly draftId: string;
-    readonly previewOnly?: boolean;
-    readonly confirmPersonalData?: boolean;
   },
 ): CommandSpec {
   const draftId = assertIdentifier(params.draftId, "draftId");
   const profile = params.profile ? assertIdentifier(params.profile, "profile") : "";
-  const preview = params.previewOnly !== false;
-  const argv = [target.pythonBin, "-c", COLLEGIUM_RUN_EXPR];
-  if (profile) {
-    argv.push("--profile", profile);
-  }
-  argv.push("share", "--draft", draftId);
-  if (!preview) {
-    argv.push("--yes");
-    if (params.confirmPersonalData) {
-      argv.push("--confirm-personal-data");
-    }
-  }
-  return buildTargetCommand(target, argv, { requirePty: !preview });
+  return buildTargetCommand(
+    target,
+    [target.pythonBin, "-", "stdin", "preview_draft", profile, draftId],
+    { requirePty: false, stdinText: COLLEGIUM_PROBE_PY },
+  );
 }
 
 export function parseLastJsonLine(stdout: string, label: string): Record<string, unknown> {

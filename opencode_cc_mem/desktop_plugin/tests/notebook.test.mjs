@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -39,22 +39,14 @@ test("D4 notebook & collegium Python probes stay ASCII and enforce H1 PTY on sha
   }
 
   const target = { mode: "local", repoRoot: REPO_ROOT, pythonBin: PYTHON_BIN };
-  const previewSpec = notebook.buildShareCollegiumDraftSpec(target, {
+  const previewSpec = notebook.buildPreviewCollegiumDraftSpec(target, {
     draftId: "drf_1234",
-    previewOnly: true,
   });
-  assert.equal(previewSpec.usedPty, false);
   assert.equal(previewSpec.args.includes("--yes"), false);
-
-  const sendSpec = notebook.buildShareCollegiumDraftSpec(target, {
-    draftId: "drf_1234",
-    previewOnly: false,
-  });
-  assert.equal(sendSpec.usedPty, true);
-  assert.equal(sendSpec.args.includes("--yes"), true);
   assert.throws(() =>
-    notebook.buildShareCollegiumDraftSpec(target, { draftId: "--help", previewOnly: false }),
+    notebook.buildPreviewCollegiumDraftSpec(target, { draftId: "--help" }),
   );
+  assert.equal("buildShareCollegiumDraftSpec" in notebook, false);
 });
 
 test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium no-token status", () => {
@@ -90,7 +82,7 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
         "observed_in_sessions: [ses_test_1]",
         "---",
         "",
-        "Use cutoff `0.9` nm during Equilibration step 1.",
+        "Use w_air = 0.01 for flexref weights_params during Equilibration step 1.",
         "",
       ].join("\n"),
       "utf8",
@@ -153,7 +145,7 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
     assert.equal(readParsed.title, "Keep ligand restraint cutoff tight");
     assert.deepEqual(readParsed.tags, ["gromacs", "restraint"]);
     assert.deepEqual(readParsed.sessions, ["ses_test_1"]);
-    assert.match(readParsed.bodyMarkdown, /Use cutoff `0\.9` nm/);
+    assert.match(readParsed.bodyMarkdown, /Use w_air = 0\.01/);
 
     // 3) Read skill entry
     const skillRead = runSpec(notebook.buildReadNotebookEntrySpec(target, { lane: "front", tier: "skills", entryId: "workspace:docking-site-definition" }));
@@ -198,7 +190,81 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
       assert.equal(rejectParsed.status, "rejected");
       assert.equal(existsSync(join(stagingDir, entryTwo)), false);
       assert.ok(readdirSync(join(projDir, ".magnolia", "archive")).includes(entryTwo));
+
+      // Conflict detection -> conflict_hold -> confirm_acknowledge
+      const entryConflict = "20261207_010303_conflict_ligand_cutoff.md";
+      writeFileSync(
+        join(stagingDir, entryConflict),
+        [
+          "---",
+          "id: '20261207_010303'",
+          "title: Keep ligand restraint cutoff loose",
+          "type: parameter_guidance",
+          "confidence: 0.85",
+          "observation_count: 1",
+          "source: opencode_distill",
+          "tags: [gromacs, restraint]",
+          "tools: [execute]",
+          "observed_in_sessions: [ses_test_2]",
+          "---",
+          "",
+          "Use w_air = 0.25 for flexref weights_params during Equilibration step 1.",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const conflictHold = notebook.parseLastJsonLine(
+        runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: entryConflict, action: "confirm" })).stdout,
+        "confirm conflict hold",
+      );
+      assert.equal(conflictHold.ok, false);
+      assert.equal(conflictHold.status, "conflict_hold");
+      assert.ok(conflictHold.conflictCandidates.length >= 1);
+
+      const ackConfirm = notebook.parseLastJsonLine(
+        runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: entryConflict, action: "confirm_acknowledge" })).stdout,
+        "confirm acknowledge",
+      );
+      assert.equal(ackConfirm.ok, true, ackConfirm.message);
+      assert.equal(ackConfirm.status, "confirmed");
+      assert.equal(existsSync(join(entriesDir, entryConflict)), true);
     }
+
+    // 4b) B2 symlink escape confinement across staging, entries, skills, and rules
+    const outsideSecret = join(tempRoot, "outside-note.md");
+    writeFileSync(outsideSecret, "---\ntitle: SECRET_OUTSIDE\n---\nDO_NOT_LEAK\n", "utf8");
+    const symEntry = "20261207_999999_escape.md";
+    symlinkSync(outsideSecret, join(stagingDir, symEntry));
+    symlinkSync(outsideSecret, join(entriesDir, symEntry));
+    symlinkSync(outsideSecret, join(rulesDir, "escape-rule.md"));
+    const symSkillDir = join(codeDir, ".opencode", "skills", "escape-skill");
+    mkdirSync(symSkillDir, { recursive: true });
+    symlinkSync(outsideSecret, join(symSkillDir, "SKILL.md"));
+
+    for (const tier of ["staging", "entries", "skills"]) {
+      const listed = notebook.parseLastJsonLine(
+        runSpec(notebook.buildListNotebookSpec(target, { lane: "front", tier })).stdout,
+        `list ${tier} with symlinks`,
+      );
+      assert.equal(listed.entries.some((e) => e.id.includes("escape")), false);
+    }
+    for (const [tier, badId] of [
+      ["staging", symEntry],
+      ["entries", symEntry],
+      ["skills", "rule:escape-rule"],
+      ["skills", "workspace:escape-skill"],
+    ]) {
+      const readBad = notebook.parseLastJsonLine(
+        runSpec(notebook.buildReadNotebookEntrySpec(target, { lane: "front", tier, entryId: badId })).stdout,
+        `reject symlink read ${tier}:${badId}`,
+      );
+      assert.equal(readBad.ok, false);
+    }
+    const actBad = notebook.parseLastJsonLine(
+      runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: symEntry, action: "confirm" })).stdout,
+      "reject symlink staging action",
+    );
+    assert.equal(actBad.ok, false);
 
     // 5) Real project_magnolia-front staging read-only check
     if (existsSync(`${FRONT_ROOT}/opencode_cc_mem/projects/front/.magnolia/staging`)) {
@@ -228,6 +294,61 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
     assert.equal(colParsed.ok, true);
     assert.equal(colParsed.configured, false);
     assert.equal("token" in colParsed, false);
+
+    // 7) B1 real collegium drafts list parser + unconfigured preview guard
+    const fakeHome = join(tempRoot, "fake-col-home");
+    const profDir = join(fakeHome, ".config", "collegium", "profiles");
+    const binDir = join(tempRoot, "fake-bin");
+    mkdirSync(profDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(
+      join(profDir, "default.json"),
+      JSON.stringify({ member_id: "mem_alice", server_url: "https://hub.example.org", kind: "person" }),
+      "utf8",
+    );
+    const fakeCli = join(binDir, "collegium");
+    writeFileSync(
+      fakeCli,
+      [
+        "#!/bin/sh",
+        'if [ "$3" = "drafts" ] && [ "$4" = "list" ]; then',
+        '  echo "drf_7890  project front  drafted 2026-12-07 10:15 UTC  kept until 2026-12-14"',
+        "  exit 0",
+        "fi",
+        "exit 2",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeCli, 0o755);
+
+    const mockColOut = spawnSync(colSpec.command, colSpec.args, {
+      cwd: colSpec.cwd,
+      input: colSpec.stdinText,
+      encoding: "utf8",
+      env: { ...process.env, HOME: fakeHome, COLLEGIUM_BIN: fakeCli },
+    });
+    assert.equal(mockColOut.status, 0, mockColOut.stderr);
+    const mockColParsed = notebook.parseLastJsonLine(mockColOut.stdout, "mock collegium drafts list");
+    assert.equal(mockColParsed.configured, true);
+    assert.equal(mockColParsed.memberId, "mem_alice");
+    assert.equal(mockColParsed.drafts.length, 1);
+    assert.equal(mockColParsed.drafts[0].draftId, "drf_7890");
+    assert.equal(mockColParsed.drafts[0].project, "front");
+    assert.equal(mockColParsed.drafts[0].createdAt, "2026-12-07 10:15 UTC");
+    assert.equal(mockColParsed.drafts[0].source, "kept until 2026-12-14");
+
+    const unconfPreviewSpec = notebook.buildPreviewCollegiumDraftSpec(target, { draftId: "drf_7890" });
+    const unconfPreviewOut = spawnSync(unconfPreviewSpec.command, unconfPreviewSpec.args, {
+      cwd: unconfPreviewSpec.cwd,
+      input: unconfPreviewSpec.stdinText,
+      encoding: "utf8",
+      env: { ...process.env, HOME: tempRoot, COLLEGIUM_BIN: fakeCli },
+    });
+    assert.equal(unconfPreviewOut.status, 0, unconfPreviewOut.stderr);
+    const unconfPreviewParsed = notebook.parseLastJsonLine(unconfPreviewOut.stdout, "preview draft unconfigured");
+    assert.equal(unconfPreviewParsed.ok, false);
+    assert.equal(unconfPreviewParsed.command, "collegium share --draft drf_7890");
+    assert.equal(unconfPreviewParsed.command.includes("--yes"), false);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

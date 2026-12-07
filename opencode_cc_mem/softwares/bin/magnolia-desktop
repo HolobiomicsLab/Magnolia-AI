@@ -261,7 +261,11 @@ kill_tracked_or_opencode_port() {
 }
 
 stop_stack() {
-  log "stopping Magnolia Desktop serve on :$PORT${SKIP_DAEMONS:+ (daemons skipped)}${SKIP_DAEMONS:- and tools daemon on :$COMPCHEM_TOOLS_PORT}…"
+  if [ "$SKIP_DAEMONS" = "1" ]; then
+    log "stopping Magnolia Desktop serve on :$PORT (daemons skipped)…"
+  else
+    log "stopping Magnolia Desktop serve on :$PORT and tools daemon on :$COMPCHEM_TOOLS_PORT…"
+  fi
   kill_tracked_or_opencode_port TERM "$PORT"
   local waited=0
   while [ "$waited" -lt 20 ]; do

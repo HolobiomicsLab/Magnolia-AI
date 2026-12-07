@@ -20,8 +20,8 @@ import type {
   MemoryTier,
   NotebookEntrySummary,
   OpenCollegiumObserveResult,
+  PreviewCollegiumDraftResult,
   ReadNotebookEntryResult,
-  ShareCollegiumDraftResult,
   StagingEntryAction,
 } from "./notebook.js";
 import type {
@@ -181,16 +181,14 @@ export interface WatchBridgeClient {
     },
     options?: { readonly signal?: AbortSignal },
   ): Promise<OpenCollegiumObserveResult>;
-  shareCollegiumDraft(
+  previewCollegiumDraft(
     input: {
       readonly serverId?: string;
       readonly profile?: string;
       readonly draftId: string;
-      readonly previewOnly?: boolean;
-      readonly confirmPersonalData?: boolean;
     },
     options?: { readonly signal?: AbortSignal },
-  ): Promise<ShareCollegiumDraftResult>;
+  ): Promise<PreviewCollegiumDraftResult>;
 }
 
 export interface WatchPanelProps {
@@ -209,6 +207,7 @@ export interface WatchPanelProps {
   readonly refreshingHealth: () => boolean;
   readonly onRefreshHealth: () => void;
   readonly openExternalUrl?: (url: string) => void;
+  readonly copyText?: (text: string) => void;
   readonly combineSignals: (
     a?: AbortSignal,
     b?: AbortSignal,
@@ -444,11 +443,15 @@ export function WatchPanel(props: WatchPanelProps) {
   const [collegiumStatus, setCollegiumStatus] = createSignal<GetCollegiumStatusResult | null>(null);
   const [collegiumProfile, setCollegiumProfile] = createSignal("");
   const [collegiumBusy, setCollegiumBusy] = createSignal(false);
-  const [collegiumNotice, setCollegiumNotice] = createSignal<{ readonly ok: boolean; readonly text: string; readonly url?: string } | null>(null);
-  const [shareOutput, setShareOutput] = createSignal<ShareCollegiumDraftResult | null>(null);
+  const [collegiumNotice, setCollegiumNotice] = createSignal<{ readonly ok: boolean; readonly text: string } | null>(null);
+  const [previewDraft, setPreviewDraft] = createSignal<PreviewCollegiumDraftResult | null>(null);
 
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
+  const diagnosticsInFlight = new Set<AbortController>();
+  const stagingInFlight = new Set<AbortController>();
+  const collegiumStatusInFlight = new Set<AbortController>();
+  const collegiumActionInFlight = new Set<AbortController>();
   const artifactListInFlight = new Set<AbortController>();
   const artifactReadInFlight = new Set<AbortController>();
   const notebookListInFlight = new Set<AbortController>();
@@ -458,12 +461,21 @@ export function WatchPanel(props: WatchPanelProps) {
   let artifactReadSeq = 0;
   let notebookListSeq = 0;
   let notebookReadSeq = 0;
+  let collegiumStatusSeq = 0;
+  let notebookSearchTimer: ReturnType<typeof setTimeout> | null = null;
 
   const abortControllers = (set: Set<AbortController>) => {
     for (const controller of set) {
       controller.abort();
     }
     set.clear();
+  };
+
+  const clearNotebookSearchTimer = () => {
+    if (notebookSearchTimer !== null) {
+      clearTimeout(notebookSearchTimer);
+      notebookSearchTimer = null;
+    }
   };
 
   const abortPolls = () => abortControllers(pollInFlight);
@@ -474,6 +486,7 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   const abortNotebookInFlight = () => {
+    clearNotebookSearchTimer();
     abortControllers(notebookListInFlight);
     abortControllers(notebookReadInFlight);
   };
@@ -481,6 +494,10 @@ export function WatchPanel(props: WatchPanelProps) {
   const abortAllInFlight = () => {
     abortPolls();
     abortControllers(actionInFlight);
+    abortControllers(diagnosticsInFlight);
+    abortControllers(stagingInFlight);
+    abortControllers(collegiumStatusInFlight);
+    abortControllers(collegiumActionInFlight);
     abortArtifactsInFlight();
     abortNotebookInFlight();
   };
@@ -618,8 +635,11 @@ export function WatchPanel(props: WatchPanelProps) {
           res.artifacts[0];
         void openArtifact(preferred);
       } else {
+        abortControllers(artifactReadInFlight);
+        artifactReadSeq += 1;
         setSelectedArtifactPath("");
         setArtifactContent(null);
+        setArtifactReading(false);
       }
     } catch (err) {
       if (isCurrentRun(controller, serverId) && mySeq === artifactListSeq) {
@@ -706,6 +726,8 @@ export function WatchPanel(props: WatchPanelProps) {
       } else if (res.entries.length > 0) {
         void openNotebookEntry(res.entries[0]);
       } else {
+        abortControllers(notebookReadInFlight);
+        notebookReadSeq += 1;
         setSelectedNotebookId("");
         setNotebookDetail(null);
       }
@@ -724,9 +746,11 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const refreshCollegium = async (profileOverride?: string) => {
     if (typeof props.bridge.getCollegiumStatus !== "function") return;
+    abortControllers(collegiumStatusInFlight);
+    const mySeq = ++collegiumStatusSeq;
     const serverId = props.serverId;
     const controller = new AbortController();
-    actionInFlight.add(controller);
+    collegiumStatusInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     try {
       const res = await props.bridge.getCollegiumStatus(
@@ -736,7 +760,7 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, serverId) || mySeq !== collegiumStatusSeq) return;
       setCollegiumStatus(res);
       if (!collegiumProfile() && res.profile) {
         setCollegiumProfile(res.profile);
@@ -745,7 +769,7 @@ export function WatchPanel(props: WatchPanelProps) {
       // ignore transient status errors
     } finally {
       combined.cleanup();
-      actionInFlight.delete(controller);
+      collegiumStatusInFlight.delete(controller);
     }
   };
 
@@ -753,7 +777,7 @@ export function WatchPanel(props: WatchPanelProps) {
     if (stagingBusy() || typeof props.bridge.actStagingEntry !== "function") return;
     const serverId = props.serverId;
     const controller = new AbortController();
-    actionInFlight.add(controller);
+    stagingInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setStagingBusy(true);
     try {
@@ -789,9 +813,9 @@ export function WatchPanel(props: WatchPanelProps) {
       }
     } finally {
       combined.cleanup();
-      actionInFlight.delete(controller);
+      stagingInFlight.delete(controller);
       if (!props.rootSignal.aborted && props.serverId === serverId) {
-        setStagingBusy(false);
+        setStagingBusy(stagingInFlight.size > 0);
       }
     }
   };
@@ -800,7 +824,7 @@ export function WatchPanel(props: WatchPanelProps) {
     if (collegiumBusy() || typeof props.bridge.openCollegiumObserve !== "function") return;
     const serverId = props.serverId;
     const controller = new AbortController();
-    actionInFlight.add(controller);
+    collegiumActionInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setCollegiumBusy(true);
     try {
@@ -820,7 +844,6 @@ export function WatchPanel(props: WatchPanelProps) {
         setCollegiumNotice({
           ok: true,
           text: `${res.message} (${res.memberId || collegiumProfile() || "member"})`,
-          url: res.url,
         });
       } else {
         setCollegiumNotice({ ok: false, text: res.message || "Failed to open Observatory" });
@@ -831,50 +854,55 @@ export function WatchPanel(props: WatchPanelProps) {
       }
     } finally {
       combined.cleanup();
-      actionInFlight.delete(controller);
+      collegiumActionInFlight.delete(controller);
       if (!props.rootSignal.aborted && props.serverId === serverId) {
-        setCollegiumBusy(false);
+        setCollegiumBusy(collegiumActionInFlight.size > 0);
       }
     }
   };
 
-  const runShareDraft = async (draftId: string, previewOnly: boolean) => {
-    if (collegiumBusy() || typeof props.bridge.shareCollegiumDraft !== "function") return;
+  const runPreviewDraft = async (draftId: string) => {
+    if (collegiumBusy() || typeof props.bridge.previewCollegiumDraft !== "function") return;
     const serverId = props.serverId;
     const controller = new AbortController();
-    actionInFlight.add(controller);
+    collegiumActionInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setCollegiumBusy(true);
     try {
-      const res = await props.bridge.shareCollegiumDraft(
+      const res = await props.bridge.previewCollegiumDraft(
         {
           serverId,
           profile: collegiumProfile() || undefined,
           draftId,
-          previewOnly,
         },
         { signal: combined.signal },
       );
       if (!isCurrentRun(controller, serverId)) return;
-      setShareOutput(res);
+      setPreviewDraft(res);
       setCollegiumNotice({
         ok: res.ok,
-        text: `${res.message}${res.usedPty ? " (H1 PTY verified)" : ""}`,
+        text: res.ok ? `Loaded preview for ${res.draftId}` : res.message,
       });
-      if (res.sent) {
-        void refreshCollegium();
-      }
     } catch (err) {
       if (isCurrentRun(controller, serverId)) {
         setCollegiumNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
       }
     } finally {
       combined.cleanup();
-      actionInFlight.delete(controller);
+      collegiumActionInFlight.delete(controller);
       if (!props.rootSignal.aborted && props.serverId === serverId) {
-        setCollegiumBusy(false);
+        setCollegiumBusy(collegiumActionInFlight.size > 0);
       }
     }
+  };
+
+  const copyCollegiumCommand = (command: string) => {
+    if (!command || typeof props.copyText !== "function") return;
+    props.copyText(command);
+    setCollegiumNotice({
+      ok: true,
+      text: "Copied H1 terminal command to clipboard. Run it in an interactive terminal.",
+    });
   };
 
   const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
@@ -929,10 +957,16 @@ export function WatchPanel(props: WatchPanelProps) {
     void props.serverId;
     untrack(() => {
       watchSeq += 1;
+      artifactListSeq += 1;
+      artifactReadSeq += 1;
+      notebookListSeq += 1;
+      notebookReadSeq += 1;
+      collegiumStatusSeq += 1;
       abortAllInFlight();
       setSnapshot(null);
       setWatchError("");
       setPollingWatch(false);
+      setActionBusy(false);
       setActionNotice(null);
       setFetchedDetail(null);
       setSelectedLane("");
@@ -951,11 +985,15 @@ export function WatchPanel(props: WatchPanelProps) {
       setSelectedNotebookId("");
       setNotebookDetail(null);
       setNotebookList(null);
+      setNotebookLoading(false);
       setNotebookError("");
+      setStagingBusy(false);
       setStagingNotice(null);
       setCollegiumStatus(null);
+      setCollegiumProfile("");
+      setCollegiumBusy(false);
       setCollegiumNotice(null);
-      setShareOutput(null);
+      setPreviewDraft(null);
       void refreshWatch({ force: true });
     });
   });
@@ -975,6 +1013,7 @@ export function WatchPanel(props: WatchPanelProps) {
     artifactReadSeq += 1;
     notebookListSeq += 1;
     notebookReadSeq += 1;
+    collegiumStatusSeq += 1;
     if (activeDragCleanup) {
       activeDragCleanup();
       activeDragCleanup = null;
@@ -1084,7 +1123,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const runProbe = async () => {
     const serverId = props.serverId;
     const controller = new AbortController();
-    actionInFlight.add(controller);
+    diagnosticsInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setProbing(true);
     try {
@@ -1104,9 +1143,9 @@ export function WatchPanel(props: WatchPanelProps) {
       }
     } finally {
       combined.cleanup();
-      actionInFlight.delete(controller);
+      diagnosticsInFlight.delete(controller);
       if (isCurrentRun(controller, serverId)) {
-        setProbing(false);
+        setProbing(diagnosticsInFlight.size > 0);
       }
     }
   };
@@ -1114,7 +1153,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const runGate = async () => {
     const serverId = props.serverId;
     const controller = new AbortController();
-    actionInFlight.add(controller);
+    diagnosticsInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setTesting(true);
     try {
@@ -1130,9 +1169,9 @@ export function WatchPanel(props: WatchPanelProps) {
       }
     } finally {
       combined.cleanup();
-      actionInFlight.delete(controller);
+      diagnosticsInFlight.delete(controller);
       if (isCurrentRun(controller, serverId)) {
-        setTesting(false);
+        setTesting(diagnosticsInFlight.size > 0);
       }
     }
   };
@@ -1511,6 +1550,9 @@ export function WatchPanel(props: WatchPanelProps) {
             value={currentLane()}
             onChange={(e: Event) => {
               const nextLane = (e.target as HTMLSelectElement).value;
+              abortArtifactsInFlight();
+              artifactListSeq += 1;
+              artifactReadSeq += 1;
               setSelectedLane(nextLane);
               setSelectedGoalId("");
               setFetchedDetail(null);
@@ -1518,15 +1560,8 @@ export function WatchPanel(props: WatchPanelProps) {
               setArtifactWorkItem("");
               setSelectedArtifactPath("");
               setArtifactContent(null);
-              setSelectedNotebookId("");
-      setNotebookDetail(null);
-      setNotebookList(null);
-      setNotebookError("");
-      setStagingNotice(null);
-      setCollegiumStatus(null);
-      setCollegiumNotice(null);
-      setShareOutput(null);
-      void refreshWatch({ force: true });
+              setArtifactReading(false);
+              void refreshWatch({ force: true });
               if (viewTab() === "artifacts") {
                 void refreshArtifacts({ lane: nextLane, workItemId: "", force: true });
               }
@@ -1564,15 +1599,7 @@ export function WatchPanel(props: WatchPanelProps) {
               value={currentGoalId()}
               onChange={(e: Event) => {
                 setSelectedGoalId((e.target as HTMLSelectElement).value);
-                setSelectedNotebookId("");
-      setNotebookDetail(null);
-      setNotebookList(null);
-      setNotebookError("");
-      setStagingNotice(null);
-      setCollegiumStatus(null);
-      setCollegiumNotice(null);
-      setShareOutput(null);
-      void refreshWatch({ force: true });
+                void refreshWatch({ force: true });
               }}
               style={{
                 flex: "1 1 150px",
@@ -1701,15 +1728,7 @@ export function WatchPanel(props: WatchPanelProps) {
                         variant="contrast"
                         onClick={() => {
                           setStatusFilter("all");
-                          setSelectedNotebookId("");
-      setNotebookDetail(null);
-      setNotebookList(null);
-      setNotebookError("");
-      setStagingNotice(null);
-      setCollegiumStatus(null);
-      setCollegiumNotice(null);
-      setShareOutput(null);
-      void refreshWatch({ force: true });
+                          void refreshWatch({ force: true });
                         }}
                       >
                         Show Pending ({lanePending()})
@@ -1730,18 +1749,18 @@ export function WatchPanel(props: WatchPanelProps) {
                           size="small"
                           variant="neutral"
                           onClick={() => {
+                            abortArtifactsInFlight();
+                            artifactListSeq += 1;
+                            artifactReadSeq += 1;
                             setSelectedLane(gl.name);
                             setSelectedGoalId("");
                             setFetchedDetail(null);
-                            setSelectedNotebookId("");
-      setNotebookDetail(null);
-      setNotebookList(null);
-      setNotebookError("");
-      setStagingNotice(null);
-      setCollegiumStatus(null);
-      setCollegiumNotice(null);
-      setShareOutput(null);
-      void refreshWatch({ force: true });
+                            setArtifactsList(null);
+                            setArtifactWorkItem("");
+                            setSelectedArtifactPath("");
+                            setArtifactContent(null);
+                            setArtifactReading(false);
+                            void refreshWatch({ force: true });
                           }}
                         >
                           Switch to {gl.name} ({gl.goalCount} goals)
@@ -1943,15 +1962,7 @@ export function WatchPanel(props: WatchPanelProps) {
               value={statusFilter()}
               onChange={(e: Event) => {
                 setStatusFilter((e.target as HTMLSelectElement).value as JobStatusFilter);
-                setSelectedNotebookId("");
-      setNotebookDetail(null);
-      setNotebookList(null);
-      setNotebookError("");
-      setStagingNotice(null);
-      setCollegiumStatus(null);
-      setCollegiumNotice(null);
-      setShareOutput(null);
-      void refreshWatch({ force: true });
+                void refreshWatch({ force: true });
               }}
               style={{
                 padding: "2px 6px",
@@ -2012,15 +2023,7 @@ export function WatchPanel(props: WatchPanelProps) {
                             onClick={() => {
                               setSelectedGoalId(j.goalId || "");
                               setViewTab("watch");
-                              setSelectedNotebookId("");
-      setNotebookDetail(null);
-      setNotebookList(null);
-      setNotebookError("");
-      setStagingNotice(null);
-      setCollegiumStatus(null);
-      setCollegiumNotice(null);
-      setShareOutput(null);
-      void refreshWatch({ force: true });
+                              void refreshWatch({ force: true });
                             }}
                           >
                             {j.pendingNonce ? "Review in Watch ->" : "Inspect Goal ->"}
@@ -2509,6 +2512,20 @@ export function WatchPanel(props: WatchPanelProps) {
                   <Show when={doc()?.ok ? doc() : null}>
                     {(loadedDoc) => (
                       <>
+                        <Show when={loadedDoc().truncated}>
+                          <div
+                            style={{
+                              padding: "4px 7px",
+                              "border-radius": "4px",
+                              "font-size": "10.5px",
+                              border: "1px solid rgba(217,119,6,0.45)",
+                              background: "rgba(217,119,6,0.10)",
+                              color: "#b45309",
+                            }}
+                          >
+                            Truncated preview (showing initial slice of {formatBytes(loadedDoc().sizeBytes)}).
+                          </div>
+                        </Show>
                         <Show when={isStructureArtifact(loadedDoc().ext, loadedDoc().category) && !showRawArtifact()}>
                           <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "center" }}>
                             <select
@@ -2744,7 +2761,11 @@ export function WatchPanel(props: WatchPanelProps) {
                         }}
                       >
                         <For each={collegiumStatus()?.profiles ?? []}>
-                          {(p) => <option value={p}>{p}</option>}
+                          {(p) => (
+                            <option value={p} selected={p === collegiumProfile()}>
+                              {p}
+                            </option>
+                          )}
                         </For>
                       </select>
                     </Show>
@@ -2788,22 +2809,9 @@ export function WatchPanel(props: WatchPanelProps) {
                         "font-size": "11px",
                         border: cn().ok ? "1px solid rgba(22,163,74,0.45)" : "1px solid rgba(220,38,38,0.45)",
                         background: cn().ok ? "rgba(22,163,74,0.08)" : "rgba(220,38,38,0.08)",
-                        display: "flex",
-                        "flex-direction": "column",
-                        gap: "3px",
                       }}
                     >
                       <span>{cn().text}</span>
-                      <Show when={cn().url}>
-                        <a
-                          href={cn().url}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{ "font-family": "monospace", "font-size": "10px", "word-break": "break-all" }}
-                        >
-                          {cn().url}
-                        </a>
-                      </Show>
                     </div>
                   )}
                 </Show>
@@ -2835,19 +2843,11 @@ export function WatchPanel(props: WatchPanelProps) {
                           <div style={{ display: "flex", gap: "4px", "flex-shrink": 0 }}>
                             <props.ui.Button
                               size="small"
-                              variant="ghost"
+                              variant="neutral"
                               busy={collegiumBusy()}
-                              onClick={() => void runShareDraft(d.draftId, true)}
+                              onClick={() => void runPreviewDraft(d.draftId)}
                             >
-                              Preview
-                            </props.ui.Button>
-                            <props.ui.Button
-                              size="small"
-                              variant="contrast"
-                              busy={collegiumBusy()}
-                              onClick={() => void runShareDraft(d.draftId, false)}
-                            >
-                              Share (PTY)
+                              Preview &amp; Command
                             </props.ui.Button>
                           </div>
                         </div>
@@ -2856,8 +2856,52 @@ export function WatchPanel(props: WatchPanelProps) {
                   </div>
                 </Show>
 
-                <Show when={shareOutput()?.output}>
-                  <pre style={{ ...monoPreStyle, "max-height": "160px" }}>{shareOutput()?.output}</pre>
+                <Show when={previewDraft()}>
+                  {(pd) => (
+                    <div
+                      style={{
+                        display: "flex",
+                        "flex-direction": "column",
+                        gap: "5px",
+                        padding: "6px 7px",
+                        "border-radius": "4px",
+                        border: "1px solid var(--border-weak-base, rgba(128,128,128,0.28))",
+                      }}
+                    >
+                      <Show when={pd().command}>
+                        <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                          <code
+                            style={{
+                              "font-size": "10.5px",
+                              "font-family": "monospace",
+                              padding: "2px 5px",
+                              "border-radius": "3px",
+                              background: "rgba(128,128,128,0.14)",
+                              flex: "1 1 auto",
+                              "word-break": "break-all",
+                            }}
+                          >
+                            {pd().command}
+                          </code>
+                          <Show when={typeof props.copyText === "function"}>
+                            <props.ui.Button
+                              size="small"
+                              variant="contrast"
+                              onClick={() => copyCollegiumCommand(pd().command)}
+                            >
+                              Copy Command
+                            </props.ui.Button>
+                          </Show>
+                        </div>
+                        <div style={{ "font-size": "10px", opacity: 0.75 }}>
+                          H1 rule: run in an interactive terminal and type the confirmation phrase to publish.
+                        </div>
+                      </Show>
+                      <Show when={pd().excerpt}>
+                        <pre style={{ ...monoPreStyle, "max-height": "160px" }}>{pd().excerpt}</pre>
+                      </Show>
+                    </div>
+                  )}
                 </Show>
               </div>
 
@@ -2871,6 +2915,9 @@ export function WatchPanel(props: WatchPanelProps) {
                       value={notebookLane()}
                       onChange={(e: Event) => {
                         const next = (e.target as HTMLSelectElement).value;
+                        abortNotebookInFlight();
+                        notebookListSeq += 1;
+                        notebookReadSeq += 1;
                         setNotebookLane(next);
                         setSelectedNotebookId("");
                         setNotebookDetail(null);
@@ -2888,7 +2935,7 @@ export function WatchPanel(props: WatchPanelProps) {
                     >
                       <For each={scopeChoices()}>
                         {(sc) => (
-                          <option value={sc}>
+                          <option value={sc} selected={sc === notebookLane()}>
                             {sc === "front" ? "Front Desk (front)" : `lane: ${sc}`}
                           </option>
                         )}
@@ -2939,6 +2986,9 @@ export function WatchPanel(props: WatchPanelProps) {
                         <button
                           type="button"
                           onClick={() => {
+                            abortNotebookInFlight();
+                            notebookListSeq += 1;
+                            notebookReadSeq += 1;
                             setNotebookTier(t.id);
                             setSelectedNotebookId("");
                             setNotebookDetail(null);
@@ -2975,7 +3025,11 @@ export function WatchPanel(props: WatchPanelProps) {
                   value={notebookQuery()}
                   onInput={(e: Event) => {
                     setNotebookQuery((e.target as HTMLInputElement).value);
-                    void refreshNotebook({ force: true });
+                    clearNotebookSearchTimer();
+                    notebookSearchTimer = setTimeout(() => {
+                      notebookSearchTimer = null;
+                      void refreshNotebook({ force: true });
+                    }, 180);
                   }}
                   style={{
                     padding: "4px 7px",
