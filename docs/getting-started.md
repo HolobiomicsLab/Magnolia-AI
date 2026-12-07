@@ -424,10 +424,12 @@ Run `MAGNOLIA_MCP_SKILLS=1 magnolia doctor PROJECT` to check the OpenCode versio
 the recorded flag, the running service's flag on Linux, and the project's MCP
 connections and skill listings.
 
-To turn it off, unset `MAGNOLIA_MCP_SKILLS`: the side file is then ignored. The flag
-stays recorded in the service until you remove it with
-`opencode service unset env OPENCODE_FLAGS`, which removes every recorded flag and,
-like any change to the service's environment, stops a running service.
+Unset `MAGNOLIA_MCP_SKILLS` to make Magnolia ignore the side file. The flag stays
+recorded in the OpenCode service until you run `magnolia service mcp-skills off`,
+which turns off only `mcp_skills` and keeps the other flags. Changing the flags
+stops the service for every project, so the command refuses while the service
+runs unless you pass `--restart`. `magnolia doctor` warns while the switch is off
+and the service still has the flag enabled.
 
 A withdrawn skill stays loadable until its server reconnects or the OpenCode service
 restarts. Use `magnolia service mcp-reconnect collegium --project <dir>` to refresh

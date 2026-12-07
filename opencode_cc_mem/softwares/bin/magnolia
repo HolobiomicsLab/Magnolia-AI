@@ -94,6 +94,7 @@ Usage: magnolia [--profile NAME] [setup] [--critic] <project>
        magnolia doctor [project]
        magnolia service [status|restart|start|stop]
        magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]
+       magnolia service mcp-skills off [--restart]
        magnolia memory set <model> [--provider P]
        magnolia memory status
 
@@ -816,6 +817,17 @@ print(",".join(flags))
 PY
 }
 
+_without_mcp_skills_flag() {
+    "$PYTHON_CMD" - "$1" <<'PY'
+import sys
+
+flags = [flag for flag in sys.argv[1].split(",") if flag.strip() != "mcp_skills"]
+if any(flag.strip() == "all" for flag in flags):
+    flags.append("-mcp_skills")
+print(",".join(flags))
+PY
+}
+
 # Persist OPENCODE_DB in OpenCode v2's service config when unset so even a bare
 # `opencode service restart` or reboot stays on Magnolia's isolated v2 database.
 _ensure_v2_service_db() {
@@ -1040,20 +1052,83 @@ _cmd_mcp_reconnect() {
     _opencode_service_api reconnect "$directory" "$server" "$server_url"
 }
 
+_cmd_mcp_skills() {
+    local restart=0 oc_bin current remaining status
+    if [ "${1:-}" != "off" ]; then
+        echo "Usage: magnolia service mcp-skills off [--restart]" >&2
+        return 1
+    fi
+    shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --restart) restart=1 ;;
+            *) echo "error: unknown mcp-skills off option '$1'." >&2; return 1 ;;
+        esac
+        shift
+    done
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+        echo "error: 'magnolia service' requires OpenCode v2 (MAGNOLIA_OPENCODE_V2=1)." >&2
+        return 1
+    fi
+    if ! oc_bin="$(_find_opencode_v2_bin)"; then
+        echo "error: opencode v2 binary not found (install opencode or set MAGNOLIA_OPENCODE_V2_BIN)" >&2
+        return 1
+    fi
+    if ! current="$("$oc_bin" service get env OPENCODE_FLAGS 2>/dev/null)"; then
+        echo "error: could not read persisted OpenCode service OPENCODE_FLAGS." >&2
+        return 1
+    fi
+    current="${current%$'\r'}"
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+        echo "note: MAGNOLIA_MCP_SKILLS=1 is still set. A launch or 'magnolia service start|restart' with it records the flag again." >&2
+    fi
+    if ! _has_mcp_skills_flag "$current"; then
+        echo "mcp_skills is not recorded as enabled in the OpenCode service's OPENCODE_FLAGS. There is nothing to remove."
+        return 0
+    fi
+
+    remaining="$(_without_mcp_skills_flag "$current")" || return 1
+    status="$("$oc_bin" service status 2>/dev/null)" || status=""
+    if [ "$status" != "stopped" ] && [ "$restart" = "0" ]; then
+        echo "error: the OpenCode service is not stopped. Removing the flag stops it for every project." >&2
+        echo "  when no other project is at work, run: magnolia service mcp-skills off --restart" >&2
+        return 1
+    fi
+    if [ -z "$remaining" ]; then
+        set -- unset env OPENCODE_FLAGS
+    else
+        set -- set env OPENCODE_FLAGS "$remaining"
+    fi
+    if ! "$oc_bin" service "$@" >/dev/null 2>&1; then
+        echo "error: could not remove mcp_skills from OpenCode service OPENCODE_FLAGS." >&2
+        return 1
+    fi
+    if [ -z "$remaining" ]; then
+        echo "Removed mcp_skills. No flags remain recorded in the OpenCode service's OPENCODE_FLAGS."
+    else
+        echo "Disabled mcp_skills. The OpenCode service's OPENCODE_FLAGS now contains '$remaining'."
+    fi
+    if [ "$status" != "stopped" ]; then
+        MAGNOLIA_MCP_SKILLS=0 cmd_service restart
+    fi
+}
+
 # Manage the OpenCode v2 background service with Magnolia's OPENCODE_DB and env.
 cmd_service() {
     local action="${1:-status}"
     case "$action" in
         status|restart|start|stop) ;;
         mcp-reconnect) shift; _cmd_mcp_reconnect "$@"; return $? ;;
+        mcp-skills) shift; _cmd_mcp_skills "$@"; return $? ;;
         -h|--help)
             echo "Usage: magnolia service [status|restart|start|stop]"
             echo "       magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]"
+            echo "       magnolia service mcp-skills off [--restart]"
             echo "Manage the OpenCode v2 background daemon with Magnolia's OPENCODE_DB."
             return 0
             ;;
         *)
-            echo "error: unknown service action '$action' (expected status|restart|start|stop|mcp-reconnect)" >&2
+            echo "error: unknown service action '$action' (expected status|restart|start|stop|mcp-reconnect|mcp-skills)" >&2
             return 1
             ;;
     esac
@@ -1093,6 +1168,12 @@ _doctor_mcp_skills_env() {
     local oc_bin="$1" persisted="" running
     [ -n "$oc_bin" ] && [ -x "$oc_bin" ] || return 0
     persisted="$("$oc_bin" service get env OPENCODE_FLAGS 2>/dev/null)" || persisted=""
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" != "1" ]; then
+        if _has_mcp_skills_flag "$persisted"; then
+            _warn "OpenCode service OPENCODE_FLAGS still has mcp_skills recorded while MAGNOLIA_MCP_SKILLS is off — run: magnolia service mcp-skills off"
+        fi
+        return 0
+    fi
     if _has_mcp_skills_flag "$persisted"; then
         _ok "OpenCode service OPENCODE_FLAGS has mcp_skills persisted"
     else
@@ -1210,7 +1291,7 @@ cmd_doctor() {
             _fail "MCP skills require OpenCode 2.4.4 or newer in v2 mode (found ${oc_ver:-unknown} in v1 mode)"
         fi
     fi
-    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ] && [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ]; then
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ]; then
         _doctor_mcp_skills_env "$oc_bin"
     fi
 
