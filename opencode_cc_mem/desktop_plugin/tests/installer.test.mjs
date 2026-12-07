@@ -91,7 +91,7 @@ test("D5 install-magnolia-desktop.sh installs pinned v2.3.0 from tarball, links 
     const tarRes = spawnSync("tar", ["-czf", tarball, "-C", tarStage, "opencode"], { encoding: "utf8" });
     assert.equal(tarRes.status, 0, tarRes.stderr);
 
-    // 4) Dry-run leaves disk clean
+    // 4) --opencode-tarball + --dry-run succeeds without --skip-opencode and leaves disk clean
     const dryRes = spawnSync(
       "bash",
       [
@@ -102,6 +102,8 @@ test("D5 install-magnolia-desktop.sh installs pinned v2.3.0 from tarball, links 
         PYTHON_BIN,
         "--opencode-bin",
         fakeOpencodeBin,
+        "--opencode-tarball",
+        tarball,
         "--bin-dir",
         fakeBinDir,
         "--applications-dir",
@@ -110,7 +112,6 @@ test("D5 install-magnolia-desktop.sh installs pinned v2.3.0 from tarball, links 
         fakeStateDir,
         "--db",
         fakeDbPath,
-        "--skip-opencode",
         "--no-build",
         "--no-win-sync",
         "--desktop-entry",
@@ -119,10 +120,52 @@ test("D5 install-magnolia-desktop.sh installs pinned v2.3.0 from tarball, links 
       ],
       { encoding: "utf8", env: { ...process.env, HOME: fakeHome } },
     );
-    assert.equal(dryRes.status, 0, dryRes.stderr);
+    assert.equal(dryRes.status, 0, `${dryRes.stdout}\n${dryRes.stderr}`);
     assert.match(dryRes.stdout, /launcher_link:/);
+    assert.match(dryRes.stdout, /opencode_tarball:/);
     assert.equal(existsSync(fakeStateDir), false);
     assert.equal(existsSync(fakeAppsDir), false);
+
+    // 4b) Wrong-version tarball is rejected BEFORE mutating existing OPENCODE_BIN
+    const badTarStage = join(tempRoot, "bad-tar-stage");
+    mkdirSync(badTarStage, { recursive: true });
+    writeFileSync(join(badTarStage, "opencode"), "#!/bin/sh\necho 'opencode v1.9.0'\n", "utf8");
+    chmodSync(join(badTarStage, "opencode"), 0o755);
+    const badTarball = join(tempRoot, "opencode-v1.9.0.tar.gz");
+    assert.equal(spawnSync("tar", ["-czf", badTarball, "-C", badTarStage, "opencode"]).status, 0);
+    mkdirSync(dirname(fakeOpencodeBin), { recursive: true });
+    const sentinel = "#!/bin/sh\necho 'sentinel'\n";
+    writeFileSync(fakeOpencodeBin, sentinel, "utf8");
+    chmodSync(fakeOpencodeBin, 0o755);
+    const badTarRes = spawnSync(
+      "bash",
+      [
+        INSTALLER,
+        "--repo-root",
+        targetRepo,
+        "--python",
+        PYTHON_BIN,
+        "--opencode-bin",
+        fakeOpencodeBin,
+        "--opencode-tarball",
+        badTarball,
+        "--bin-dir",
+        fakeBinDir,
+        "--applications-dir",
+        fakeAppsDir,
+        "--state-dir",
+        fakeStateDir,
+        "--db",
+        fakeDbPath,
+        "--no-build",
+        "--no-win-sync",
+        "--allow-nonmaster",
+      ],
+      { encoding: "utf8", env: { ...process.env, HOME: fakeHome } },
+    );
+    assert.notEqual(badTarRes.status, 0);
+    assert.match(badTarRes.stderr, /expected pinned v2\.3\.0/i);
+    assert.equal(readFileSync(fakeOpencodeBin, "utf8"), sentinel);
 
     // 5) Full idempotent install (tarball extract + symlink + .desktop + configure-only)
     const runInstall = () =>
@@ -159,9 +202,11 @@ test("D5 install-magnolia-desktop.sh installs pinned v2.3.0 from tarball, links 
     const second = runInstall();
     assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
 
-    // Verify pinned opencode v2.3.0 extracted + symlinked
+    // Verify pinned opencode v2.3.0 extracted + symlinked (absolute target per S1)
     assert.equal(lstatSync(fakeOpencodeBin).isSymbolicLink(), true);
-    assert.match(readlinkSync(fakeOpencodeBin), /opencode-2\.3\.0\/opencode$/);
+    const resolvedTarget = readlinkSync(fakeOpencodeBin);
+    assert.equal(resolvedTarget.startsWith("/"), true);
+    assert.match(resolvedTarget, /opencode-2\.3\.0\/opencode$/);
 
     // Verify launcher symlink
     const launcherLink = join(fakeBinDir, "magnolia-desktop");

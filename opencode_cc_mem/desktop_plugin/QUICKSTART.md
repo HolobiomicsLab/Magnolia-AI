@@ -6,26 +6,25 @@ Run Project Magnolia in **OpenCode Desktop** with live Watch approvals, offline 
 
 ## 1. One-Time Setup
 
+Before running setup, install or download the pinned **OpenCode `v2.3.0` CLI** release archive from `https://github.com/sst/opencode/releases/tag/v2.3.0` (the installer verifies and links `v2.3.0` — it does not download binaries automatically; see `docs/getting-started.md` for SHA-256 verification). Pass `--opencode-tarball /path/to/opencode-linux-<arch>.tar.gz` once, or pre-place `opencode` at `~/.local/share/magnolia-v2/bin/opencode`.
+
 ### Option A — Windows (OpenCode Desktop) + WSL2 (Ubuntu)
 
 1. Install **OpenCode Desktop** (`v2.3.0+` / `v2.4.3+`) on Windows and ensure **WSL2 (Ubuntu)** contains your Magnolia checkout.
 2. In your WSL2 terminal (or via PowerShell using `scripts/Install-MagnoliaDesktop.ps1`), run:
    ```bash
    cd /path/to/project_magnolia/opencode_cc_mem/desktop_plugin
-   bash scripts/install-magnolia-desktop.sh
+   bash scripts/install-magnolia-desktop.sh --opencode-tarball /path/to/opencode-linux-x64.tar.gz
    ```
-   This pins OpenCode CLI `v2.3.0`, builds `magnolia.desktop`, links `~/.local/bin/magnolia-desktop`, creates your isolated v2 config, and updates Windows `%USERPROFILE%\.config\opencode\opencode.json` (with `.bak` backup).
+   (Omit `--opencode-tarball` if `~/.local/share/magnolia-v2/bin/opencode` already has `v2.3.0`.) This installs the pinned OpenCode CLI `v2.3.0` into `~/.local/share/magnolia-v2/bin/opencode`, builds `magnolia.desktop`, links `~/.local/bin/magnolia-desktop`, creates your isolated v2 config, and updates Windows `%USERPROFILE%\.config\opencode\opencode.json` (with `.bak` backup).
 
 ### Option B — Linux Workstation
 
 ```bash
 cd /path/to/project_magnolia/opencode_cc_mem/desktop_plugin
-bash scripts/install-magnolia-desktop.sh
+bash scripts/install-magnolia-desktop.sh --opencode-tarball /path/to/opencode-linux-x64.tar.gz
 ```
-This builds the plugin, links `~/.local/bin/magnolia-desktop`, and installs a **Magnolia Desktop** entry in your desktop application menu.
-
-> [!NOTE]
-> Working offline? Pass `--opencode-tarball /path/to/opencode-v2.3.0.tar.gz` to install the pinned OpenCode `v2.3.0` CLI from a local archive. Run `bash scripts/install-magnolia-desktop.sh --check` at any time to verify every prerequisite.
+This installs pinned OpenCode `v2.3.0` (or verifies an existing install), builds the plugin, links `~/.local/bin/magnolia-desktop`, and installs a **Magnolia Desktop** entry in your desktop application menu. Run `bash scripts/install-magnolia-desktop.sh --check` at any time to verify every prerequisite.
 
 ---
 

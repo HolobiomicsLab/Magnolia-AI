@@ -33,6 +33,8 @@ SELF_REPO_ROOT="$(cd "$PLUGIN_DIR/../.." && pwd)"
 
 REPO_ROOT="${MAGNOLIA_REPO_ROOT:-$SELF_REPO_ROOT}"
 PYTHON_BIN="${MAGNOLIA_PYTHON:-}"
+PYTHON_EXPLICIT=0
+[ -n "$PYTHON_BIN" ] && PYTHON_EXPLICIT=1
 PROJECT="${MAGNOLIA_DESKTOP_PROJECT:-front}"
 OPENCODE_BIN="${OPENCODE_BIN:-${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}}"
 OPENCODE_VERSION="2.3.0"
@@ -92,7 +94,7 @@ is_wsl() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo-root)        shift; [ $# -gt 0 ] || die "--repo-root requires a value"; REPO_ROOT="$1" ;;
-    --python)           shift; [ $# -gt 0 ] || die "--python requires a value"; PYTHON_BIN="$1" ;;
+    --python)           shift; [ $# -gt 0 ] || die "--python requires a value"; PYTHON_BIN="$1"; PYTHON_EXPLICIT=1 ;;
     --project)          shift; [ $# -gt 0 ] || die "--project requires a value"; PROJECT="$1" ;;
     --opencode-bin)     shift; [ $# -gt 0 ] || die "--opencode-bin requires a value"; OPENCODE_BIN="$1" ;;
     --opencode-tarball) shift; [ $# -gt 0 ] || die "--opencode-tarball requires a value"; OPENCODE_TARBALL="$1" ;;
@@ -133,6 +135,13 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 if [ -n "$PYTHON_BIN" ] && [ "${PYTHON_BIN#*/}" = "$PYTHON_BIN" ]; then
   PYTHON_BIN="$(command -v "$PYTHON_BIN" 2>/dev/null || echo "$PYTHON_BIN")"
+fi
+
+if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
+  OPENCODE_BIN="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$OPENCODE_BIN")"
+  BIN_DIR="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$BIN_DIR")"
+elif [ "${OPENCODE_BIN#/}" = "$OPENCODE_BIN" ]; then
+  OPENCODE_BIN="$PWD/$OPENCODE_BIN"
 fi
 
 LAUNCHER_SRC="$SELF_REPO_ROOT/opencode_cc_mem/softwares/bin/magnolia-desktop"
@@ -186,34 +195,38 @@ fi
 [ -x "$LAUNCHER_SRC" ] || record_issue "launcher not executable: $LAUNCHER_SRC"
 [ -f "$PLUGIN_DIR/assets/3Dmol-min.js" ] || record_issue "vendored 3Dmol asset missing at $PLUGIN_DIR/assets/3Dmol-min.js"
 
-if [ -n "$OPENCODE_TARBALL" ] && [ "$CHECK_ONLY" != "1" ] && [ "$DRY_RUN" != "1" ]; then
-  [ -f "$OPENCODE_TARBALL" ] || die "opencode tarball not found: $OPENCODE_TARBALL"
-  target_store="$(dirname "$(dirname "$OPENCODE_BIN")")/opencode-${OPENCODE_VERSION}"
-  tmp_extract="$(mktemp -d)"
-  trap 'rm -rf "$tmp_extract"' EXIT
-  log "extracting pinned opencode $OPENCODE_VERSION from $OPENCODE_TARBALL..."
-  tar -xzf "$OPENCODE_TARBALL" -C "$tmp_extract"
-  found_bin="$(find "$tmp_extract" -maxdepth 4 -type f -name opencode | head -n 1 || true)"
-  [ -n "$found_bin" ] || die "no 'opencode' executable found inside archive $OPENCODE_TARBALL"
-  mkdir -p "$target_store" "$(dirname "$OPENCODE_BIN")"
-  install -m 0755 "$found_bin" "$target_store/opencode"
-  ln -sfn "$target_store/opencode" "$OPENCODE_BIN"
-  rm -rf "$tmp_extract"
-  trap - EXIT
+if [ -n "$OPENCODE_TARBALL" ] && [ ! -f "$OPENCODE_TARBALL" ]; then
+  record_issue "opencode tarball not found: $OPENCODE_TARBALL"
 fi
 
+check_opencode_binary() {
+  local bin_path="$1" label="$2"
+  local actual_ver
+  actual_ver="$("$bin_path" --version 2>/dev/null | head -n 1 || true)"
+  if [[ "$actual_ver" =~ (^|[[:space:]])v?${OPENCODE_VERSION}([^0-9]|$) ]]; then
+    log "${label} OK: $bin_path ($actual_ver)"
+    return 0
+  fi
+  if [ "$label" = "opencode tarball binary" ]; then
+    record_issue "tarball binary at $OPENCODE_TARBALL reports '${actual_ver:-unknown}', expected pinned v${OPENCODE_VERSION}"
+    return 1
+  fi
+  if [[ "$actual_ver" =~ (^|[[:space:]])v?2\. ]]; then
+    warn "opencode binary at $bin_path reports '$actual_ver' (expected pinned ${OPENCODE_VERSION})"
+    return 0
+  fi
+  record_issue "opencode binary at $bin_path reports '${actual_ver:-unknown}', expected v${OPENCODE_VERSION}"
+  return 1
+}
+
 if [ "$SKIP_OPENCODE" != "1" ]; then
-  if [ ! -x "$OPENCODE_BIN" ]; then
-    record_issue "pinned OpenCode v${OPENCODE_VERSION} binary missing at $OPENCODE_BIN (pass --opencode-tarball <archive> or set OPENCODE_BIN)"
+  if [ -n "$OPENCODE_TARBALL" ] && [ "$CHECK_ONLY" != "1" ]; then
+    # Dry-run or install with tarball: defer extraction until all prerequisites pass.
+    :
+  elif [ ! -x "$OPENCODE_BIN" ]; then
+    record_issue "pinned OpenCode v${OPENCODE_VERSION} binary missing at $OPENCODE_BIN; download opencode v${OPENCODE_VERSION} from https://github.com/sst/opencode/releases/tag/v${OPENCODE_VERSION} and re-run with --opencode-tarball <archive> (or set OPENCODE_BIN)"
   else
-    ACTUAL_VER="$("$OPENCODE_BIN" --version 2>/dev/null | head -n 1 || true)"
-    if [[ "$ACTUAL_VER" =~ (^|[[:space:]])v?${OPENCODE_VERSION}([^0-9]|$) ]]; then
-      log "opencode binary OK: $OPENCODE_BIN ($ACTUAL_VER)"
-    elif [[ "$ACTUAL_VER" =~ (^|[[:space:]])v?2\. ]]; then
-      warn "opencode binary at $OPENCODE_BIN reports '$ACTUAL_VER' (expected pinned ${OPENCODE_VERSION})"
-    else
-      record_issue "opencode binary at $OPENCODE_BIN reports '${ACTUAL_VER:-unknown}', expected v${OPENCODE_VERSION}"
-    fi
+    check_opencode_binary "$OPENCODE_BIN" "opencode binary" || true
   fi
 fi
 
@@ -239,6 +252,7 @@ if [ "$DRY_RUN" = "1" ]; then
   printf '  python_bin:        %s\n' "$PYTHON_BIN"
   printf '  project:           %s\n' "$PROJECT"
   printf '  opencode_bin:      %s\n' "$OPENCODE_BIN"
+  [ -n "$OPENCODE_TARBALL" ] && printf '  opencode_tarball:  %s\n' "$OPENCODE_TARBALL"
   printf '  launcher_link:     %s/magnolia-desktop -> %s\n' "$BIN_DIR" "$LAUNCHER_SRC"
   printf '  desktop_entry:     %s (%s/magnolia-desktop.desktop)\n' "$DESKTOP_ENTRY" "$APPS_DIR"
   printf '  sync_win_config:   %s\n' "$WIN_SYNC"
@@ -247,6 +261,25 @@ if [ "$DRY_RUN" = "1" ]; then
   cfg_args=(--repo-root "$REPO_ROOT" --plugin-dir "$PLUGIN_DIR" --python "$PYTHON_BIN" --project "$PROJECT" --state-dir "$STATE_DIR" --db "$DB_PATH" --dry-run)
   [ "$ALLOW_NONMASTER" = "1" ] && cfg_args+=(--allow-nonmaster)
   exec "$LAUNCHER_SRC" "${cfg_args[@]}"
+fi
+
+if [ "$SKIP_OPENCODE" != "1" ] && [ -n "$OPENCODE_TARBALL" ]; then
+  target_store="$(dirname "$(dirname "$OPENCODE_BIN")")/opencode-${OPENCODE_VERSION}"
+  tmp_extract="$(mktemp -d)"
+  trap 'rm -rf "$tmp_extract"' EXIT
+  log "validating pinned opencode $OPENCODE_VERSION archive $OPENCODE_TARBALL..."
+  tar -xzf "$OPENCODE_TARBALL" -C "$tmp_extract"
+  found_bin="$(find "$tmp_extract" -maxdepth 4 -type f -name opencode | head -n 1 || true)"
+  [ -n "$found_bin" ] || die "no 'opencode' executable found inside archive $OPENCODE_TARBALL"
+  chmod 0755 "$found_bin"
+  if ! check_opencode_binary "$found_bin" "opencode tarball binary"; then
+    die "aborting before modifying $OPENCODE_BIN"
+  fi
+  mkdir -p "$target_store" "$(dirname "$OPENCODE_BIN")"
+  install -m 0755 "$found_bin" "$target_store/opencode"
+  ln -sfn "$target_store/opencode" "$OPENCODE_BIN"
+  rm -rf "$tmp_extract"
+  trap - EXIT
 fi
 
 if [ "$NO_BUILD" = "1" ]; then
@@ -271,12 +304,16 @@ log "installed launcher symlink: $BIN_DIR/magnolia-desktop -> $LAUNCHER_SRC"
 if [ "$DESKTOP_ENTRY" = "1" ]; then
   mkdir -p "$APPS_DIR"
   DESKTOP_FILE="$APPS_DIR/magnolia-desktop.desktop"
-  "$PYTHON_BIN" - "$DESKTOP_FILE" "$BIN_DIR/magnolia-desktop" "$REPO_ROOT" "$PROJECT" "$ALLOW_NONMASTER" <<'PY'
+  "$PYTHON_BIN" - "$DESKTOP_FILE" "$BIN_DIR/magnolia-desktop" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$PYTHON_EXPLICIT" "$PROJECT" "$ALLOW_NONMASTER" <<'PY'
 import pathlib, sys
-out, launcher, repo_root, project, allow_nonmaster = sys.argv[1:6]
+out, launcher, repo_root, plugin_dir, python_bin, py_explicit, project, allow_nonmaster = sys.argv[1:9]
 def q(s):
     return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
 exec_parts = [q(launcher), "--repo-root", q(repo_root), "--project", q(project)]
+if plugin_dir != str(pathlib.Path(repo_root) / "opencode_cc_mem" / "desktop_plugin"):
+    exec_parts.extend(["--plugin-dir", q(plugin_dir)])
+if py_explicit == "1":
+    exec_parts.extend(["--python", q(python_bin)])
 if allow_nonmaster == "1":
     exec_parts.append("--allow-nonmaster")
 content = "\n".join([
@@ -309,6 +346,17 @@ cfg_args=(
 [ "$WIN_SYNC" = "1" ] && cfg_args+=(--sync-win-config)
 "$LAUNCHER_SRC" "${cfg_args[@]}"
 
+NEXT_FLAGS="--repo-root \"$REPO_ROOT\" --project \"$PROJECT\""
+if [ "$PLUGIN_DIR" != "$REPO_ROOT/opencode_cc_mem/desktop_plugin" ]; then
+  NEXT_FLAGS="$NEXT_FLAGS --plugin-dir \"$PLUGIN_DIR\""
+fi
+if [ "$PYTHON_EXPLICIT" = "1" ]; then
+  NEXT_FLAGS="$NEXT_FLAGS --python \"$PYTHON_BIN\""
+fi
+if [ "$ALLOW_NONMASTER" = "1" ]; then
+  NEXT_FLAGS="$NEXT_FLAGS --allow-nonmaster"
+fi
+
 printf '\n'
 log "Magnolia Desktop installation complete!"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
@@ -316,13 +364,11 @@ if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
 fi
 if is_wsl; then
   printf '  Next (WSL2 + Windows OpenCode Desktop):\n'
-  printf '    1. Start server in WSL: magnolia-desktop --repo-root "%s" --project "%s"%s\n' \
-    "$REPO_ROOT" "$PROJECT" "$([ "$ALLOW_NONMASTER" = "1" ] && printf ' --allow-nonmaster')"
+  printf '    1. Start server in WSL: magnolia-desktop %s\n' "$NEXT_FLAGS"
   printf '    2. Open OpenCode Desktop on Windows and connect to http://127.0.0.1:4096\n'
   printf '    3. Check plugin UI in an active session: Front Desk badge, HealthDots strip, and Magnolia Watch panel.\n'
 else
   printf '  Next (Linux Desktop):\n'
-  printf '    Run: magnolia-desktop --repo-root "%s" --project "%s"%s\n' \
-    "$REPO_ROOT" "$PROJECT" "$([ "$ALLOW_NONMASTER" = "1" ] && printf ' --allow-nonmaster')"
+  printf '    Run: magnolia-desktop %s\n' "$NEXT_FLAGS"
   printf '    Or launch "Magnolia Desktop" from your application menu.\n'
 fi

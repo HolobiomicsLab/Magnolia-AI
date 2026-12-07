@@ -9,7 +9,7 @@ OpenCode v2.3.0+ server + `./gui-experimental` Desktop plugin (**Milestones D0â€
 - **Workspace chrome (D1):**
   - `session.header`: `Front Desk` (green) vs. `Dev Mode` / `<lane>` (amber) indicator + **Magnolia Front** panel toggle
   - `window.bottom`: `HealthDots` bar (`v2`, `Tools`, `Memory`, `Perspicacite`, `Cluster`) with 15s polling and circular refresh control
-  - Side panel tabs (**D1â€“D4**): **Watch**, **Jobs & Rounds**, **Artifacts** (offline vendored 3Dmol + sortable CSV/TSV + images + reports + resizable panes), **Notebook** (3-tier Project/Staging/Skills + H1 Collegium Observatory & draft preview), and **Diagnostics**
+  - Side panel tabs (**D1â€“D4**): **Watch**, **Jobs & Rounds**, **Artifacts** (offline vendored 3Dmol + CSV/TSV + images + reports + resizable panes), **Notebook** (3-tier Project/Staging/Skills + H1 Collegium Observatory & draft preview), and **Diagnostics**
 - **Supported topologies:**
   - `local`: Linux Desktop + local Magnolia repo
   - `wsl`: Windows OpenCode Desktop -> WSL2 (`wsl.exe --cd ... --exec ...`)
@@ -17,12 +17,14 @@ OpenCode v2.3.0+ server + `./gui-experimental` Desktop plugin (**Milestones D0â€
 
 ## One-Command Install (`install-magnolia-desktop.sh`)
 
+Expects OpenCode `v2.3.0` pre-installed at `~/.local/share/magnolia-v2/bin/opencode` (see `docs/getting-started.md`) or passed via `--opencode-tarball <archive>`:
+
 ```bash
 cd opencode_cc_mem/desktop_plugin
-bash scripts/install-magnolia-desktop.sh
+bash scripts/install-magnolia-desktop.sh --opencode-tarball /path/to/opencode-linux-<arch>.tar.gz
 ```
 
-See [QUICKSTART.md](QUICKSTART.md) for the 1-page Linux & Windows+WSL2 scientist walkthrough. Useful installer flags: `--check` (preflight audit), `--dry-run`, `--opencode-tarball <archive>` (offline OpenCode v2.3.0 install), `--sync-win-config` / `--no-win-sync`, `--project <lane>`, `--allow-nonmaster`.
+See [QUICKSTART.md](QUICKSTART.md) for the 1-page Linux & Windows+WSL2 scientist walkthrough. Useful installer flags: `--check` (preflight audit), `--dry-run`, `--opencode-tarball <archive>`, `--sync-win-config` / `--no-win-sync`, `--project <lane>`, `--allow-nonmaster`.
 
 ## Manual Build & Test
 
