@@ -22,6 +22,8 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 
 const MAX_PAYLOAD_CHARS = 256_000
+const DIGEST_NAME = "front-inbox-digest.md"
+const DIGEST_MARKER = "magnolia-front-inbox-digest"
 const cache = new Map<string, { key: string; text: string }>()
 
 function readCached(path: string): string {
@@ -142,6 +144,18 @@ function projectPayload(directory: string, project: string): string {
   return out
 }
 
+/**
+ * Unread front work (replies, approvals, blocked items) as metadata only.
+ * The reducer writes front-inbox-digest.md; an empty inbox removes the file,
+ * so the next turn injects nothing. Full reply text is read later as
+ * untrusted content through `front inbox`/`front wait`, never here.
+ */
+function digestPayload(directory: string, project: string): string {
+  const text = readCached(join(projectStore(directory, project), DIGEST_NAME))
+  if (!text.trim()) return ""
+  return `<!-- ${DIGEST_MARKER} -->\n[FRONT INBOX DIGEST — unread front work]\n${text.trim()}`
+}
+
 export default {
   id: "magnolia-boot-context",
 
@@ -177,6 +191,18 @@ export default {
           (part: any) => typeof part?.text === "string" && part.text.includes(marker),
         )
         if (!already) event.system.push({ type: "text", text })
+
+        // Trailing, separate part: the digest never joins the static boot
+        // context, and it stops appearing as soon as the inbox is acked.
+        const digest = digestPayload(directory, project)
+        if (digest) {
+          const digestMarker = `<!-- ${DIGEST_MARKER} -->`
+          const digestAlready = event.system.some(
+            (part: any) =>
+              typeof part?.text === "string" && part.text.includes(digestMarker),
+          )
+          if (!digestAlready) event.system.push({ type: "text", text: digest })
+        }
       } catch {
         /* never break a model request */
       }

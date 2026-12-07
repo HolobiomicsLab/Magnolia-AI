@@ -31,9 +31,15 @@ import subprocess
 import sys
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:  # Linux/WSL; the front runs there. A missing flock only loses the guard.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from campaign_runner.factory import build_runner
 from campaign_runner.models import CampaignError
@@ -69,9 +75,17 @@ from .taskpacks import (
 
 ROOT = Path(__file__).resolve().parents[1]
 FOCUS_NAME = "front-focus.json"
-WAIT_DEFAULT = 90
+# The front must return to the user immediately (2026-12-07 review). A caller
+# that really wants to block passes --wait 90 explicitly.
+WAIT_DEFAULT = 0
+WAIT_EXPLICIT_DEFAULT = 90
 WAIT_MAX = 100
 POLL_SECONDS = 2.0
+# front inbox: metadata projection for the boot digest. Keep it small.
+DIGEST_NAME = "front-inbox-digest.md"
+DIGEST_MAX_BYTES = 2048
+DIGEST_MAX_LINES = 40
+BOOTSTRAP_CAP = 20  # historical replies shown per lane on a cold seen file
 
 
 class FrontError(Exception):
@@ -141,12 +155,37 @@ def _seen_ids(root: str | Path | None, lane: str) -> set[str]:
     return set(_seen(root).get(lane, []))
 
 
-def _mark_seen(root: str | Path | None, lane: str, message_id: str) -> None:
+def inbox_lock_path(root: str | Path | None = None) -> Path:
+    return front_home(root) / ".magnolia" / "front-inbox.lock"
+
+
+@contextmanager
+def _inbox_lock(root: str | Path | None):
+    """One lock for front-seen.json + the digest. `front inbox` (ack) and the
+    digest reducer are the writers; the boot plugin only reads the digest."""
+    path = inbox_lock_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _mark_seen_locked(root: str | Path | None, lane: str, message_id: str) -> None:
     data = _seen(root)
     ids = data.setdefault(lane, [])
     if message_id not in ids:
         ids.append(message_id)
     _write_atomic(seen_path(root), json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def _mark_seen(root: str | Path | None, lane: str, message_id: str) -> None:
+    with _inbox_lock(root):
+        _mark_seen_locked(root, lane, message_id)
 
 
 def lane_project(root: str | Path | None, lane: str) -> Path:
@@ -293,6 +332,10 @@ def send(
         }
     finally:
         runtime.close()
+        # Outbox/approval changed -> rebuild the boot-context digest after the
+        # lane DB is closed (no nested connection while the digest reducer
+        # opens every lane).
+        refresh_digest(root)
 
 
 def _reply_row(
@@ -352,7 +395,7 @@ def wait(
     thread: str,
     since: str,
     *,
-    timeout: int = WAIT_DEFAULT,
+    timeout: int = WAIT_EXPLICIT_DEFAULT,
     root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Wait for the next reply of a thread, after ``since`` (a run or message id)."""
@@ -369,13 +412,13 @@ def wait(
         if not events:
             raise FrontError(f"no work item for thread {thread}", 3)
         work_item_id = events[0]["work_item_id"]
-        return {
-            "reply": _wait_for_reply(
-                runtime, project, work_item_id, since_at, timeout, root
-            )
-        }
+        reply = _wait_for_reply(
+            runtime, project, work_item_id, since_at, timeout, root
+        )
+        return {"reply": reply}
     finally:
         runtime.close()
+        refresh_digest(root)
 
 
 def _since_timestamp(runtime: AlwaysOnRuntime, since: str) -> str:
@@ -1228,11 +1271,240 @@ def _change_command(args: argparse.Namespace) -> dict[str, Any]:
     return change_report(args.lane, args.work_item, thread=args.thread)
 
 
+def digest_path(root: str | Path | None = None) -> Path:
+    return front_home(root) / ".magnolia" / DIGEST_NAME
+
+
+def _entry(
+    *,
+    entry_id: str,
+    category: str,
+    lane: str,
+    work_item: str | None,
+    run: str | None,
+    thread: str | None,
+    at: str | None,
+    path: str | None,
+    kind: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": entry_id,
+        "category": category,
+        "lane": lane,
+        "thread": thread or "",
+        "work_item": work_item or "",
+        "run": run or "",
+        "at": at or "",
+        "path": path or "",
+        "kind": kind or "",
+    }
+
+
+def _lane_inbox_entries(
+    root: str | Path | None, lane: str, seen: set[str]
+) -> list[dict[str, Any]]:
+    """Unread metadata for one lane. Bodies are never copied: the digest is a
+    pointer list, the full reply stays in its file (untrusted content)."""
+    runtime, _project = open_runtime(root, lane)
+    entries: list[dict[str, Any]] = []
+    try:
+        rows = runtime.store.all(
+            "ao_outbox",
+            "lane = ? AND state IN ('pending','sent') ORDER BY created_at DESC",
+            (lane,),
+        )
+        replies = 0
+        for row in rows:
+            message_id = row.get("message_id") or ""
+            if not message_id or message_id in seen:
+                continue
+            if replies >= BOOTSTRAP_CAP:
+                break  # cold seen file: show the newest page, not history
+            replies += 1
+            work_item = runtime.store.get(
+                "work_items", "work_item_id", row.get("work_item_id") or ""
+            ) or {}
+            entries.append(
+                _entry(
+                    entry_id=message_id,
+                    category="reply",
+                    lane=lane,
+                    work_item=row.get("work_item_id"),
+                    run=row.get("run_id"),
+                    thread=work_item.get("thread_id"),
+                    at=row.get("created_at"),
+                    path=row.get("destination"),
+                    kind=row.get("kind"),
+                )
+            )
+        for approval in runtime.status().get("pending_approvals", []):
+            entry_id = f"approval:{approval['work_item_id']}"
+            if entry_id in seen:
+                continue
+            work_item = runtime.store.get(
+                "work_items", "work_item_id", approval["work_item_id"]
+            ) or {}
+            entries.append(
+                _entry(
+                    entry_id=entry_id,
+                    category="approval",
+                    lane=lane,
+                    work_item=approval["work_item_id"],
+                    run=work_item.get("job_run_id"),
+                    thread=work_item.get("thread_id"),
+                    at=work_item.get("updated_at") or work_item.get("created_at"),
+                    path=None,
+                    kind="approval",
+                )
+            )
+        blocked = runtime.store.all(
+            "work_items",
+            "project = ? AND state IN ('failed','waiting_human')",
+            (lane,),
+        )
+        for work_item in blocked:
+            entry_id = f"blocked:{work_item['work_item_id']}"
+            if entry_id in seen:
+                continue
+            entries.append(
+                _entry(
+                    entry_id=entry_id,
+                    category="blocked",
+                    lane=lane,
+                    work_item=work_item.get("work_item_id"),
+                    run=work_item.get("job_run_id"),
+                    thread=work_item.get("thread_id"),
+                    at=work_item.get("updated_at") or work_item.get("created_at"),
+                    path=None,
+                    kind=work_item.get("state"),
+                )
+            )
+    finally:
+        runtime.close()
+    return entries
+
+
+def _collect_inbox(
+    root: str | Path | None, lane: str | None = None
+) -> list[dict[str, Any]]:
+    if lane:
+        names = [lane]
+    else:
+        names = [row["name"] for row in lanes(root)]
+    entries: list[dict[str, Any]] = []
+    for name in names:
+        try:
+            entries.extend(_lane_inbox_entries(root, name, _seen_ids(root, name)))
+        except FrontError:
+            if lane:
+                raise  # an explicit lane that cannot be opened is an error
+            continue  # discovered lane without always_on: nothing to report
+    entries.sort(key=lambda row: row.get("at") or "", reverse=True)
+    return entries
+
+
+def _digest_text(entries: list[dict[str, Any]]) -> str:
+    def build(limit: int) -> str:
+        lines = [
+            "# Front inbox digest",
+            f"updated: {_now()}",
+            f"unread: {len(entries)}",
+            "",
+        ]
+        for row in entries[:limit]:
+            lines.append(
+                "- [{category}] lane={lane} id={id} thread={thread} "
+                "work_item={work_item} run={run} at={at} path={path}".format(**row)
+            )
+        if len(entries) > limit:
+            lines.append(f"- ... {len(entries) - limit} more (run: front inbox)")
+        lines.append("")
+        lines.append("ack: python -m router_runner.front inbox ack --id <id>")
+        return "\n".join(lines) + "\n"
+
+    limit = min(DIGEST_MAX_LINES, len(entries))
+    text = build(limit)
+    while len(text.encode("utf-8")) > DIGEST_MAX_BYTES and limit > 1:
+        limit -= 1
+        text = build(limit)
+    return text
+
+
+def refresh_digest(root: str | Path | None = None) -> Path:
+    """Deterministic metadata projection for magnolia-boot-context.ts.
+    No reply prose. Empty inbox -> no file, so the next turn injects nothing."""
+    path = digest_path(root)
+    entries = _collect_inbox(root)
+    if not entries:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return path
+    text = _digest_text(entries)
+    try:
+        current = path.read_text(encoding="utf-8")
+    except OSError:
+        current = ""
+    if current != text:
+        with _inbox_lock(root):
+            _write_atomic(path, text)
+    return path
+
+
+def inbox(
+    *,
+    lane: str | None = None,
+    ack: list[str] | None = None,
+    ack_all: bool = False,
+    root: str | Path | None = None,
+) -> dict[str, Any]:
+    """List unread completions/proposals/blocked items across lanes.
+    Read-only by default: seen state changes only on an explicit ack."""
+    ack = list(ack or [])
+    entries = _collect_inbox(root, lane)
+    live = {row["id"] for row in entries}
+    acked: list[str] = []
+    if ack_all or ack:
+        todo = live if ack_all else ack
+        unknown = [entry_id for entry_id in todo if entry_id not in live]
+        if unknown:
+            raise FrontError(
+                "unknown inbox id(s): " + ", ".join(sorted(unknown)), 2
+            )
+        by_lane: dict[str, list[str]] = {}
+        for row in entries:
+            if row["id"] in todo:
+                by_lane.setdefault(row["lane"], []).append(row["id"])
+        with _inbox_lock(root):
+            for name, ids in by_lane.items():
+                for entry_id in ids:
+                    _mark_seen_locked(root, name, entry_id)
+        acked = sorted(todo)
+        entries = [row for row in entries if row["id"] not in todo]
+    refresh_digest(root)
+    return {
+        "ok": True,
+        "lane": lane or "",
+        "unread": len(entries),
+        "entries": entries,
+        "acked": acked,
+        "digest": str(digest_path(root)),
+    }
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m router_runner.front")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("lanes")
+
+    inbox_cmd = sub.add_parser("inbox")
+    inbox_cmd.add_argument("--lane")
+    inbox_cmd.add_argument("--ack", action="append", default=[], metavar="ID")
+    inbox_cmd.add_argument(
+        "--all", action="store_true", dest="ack_all", help="ack every listed item"
+    )
 
     say = sub.add_parser("say")
     say.add_argument("--lane", required=True)
@@ -1245,7 +1517,8 @@ def _parser() -> argparse.ArgumentParser:
     wait_cmd.add_argument("--lane", required=True)
     wait_cmd.add_argument("--thread", required=True)
     wait_cmd.add_argument("--since", required=True)
-    wait_cmd.add_argument("--timeout", type=int, default=WAIT_DEFAULT)
+    # Blocking is explicit for `wait`; only `say` defaults to no wait.
+    wait_cmd.add_argument("--timeout", type=int, default=WAIT_EXPLICIT_DEFAULT)
 
     approve_cmd = sub.add_parser("approve")
     approve_cmd.add_argument("--lane", required=True)
@@ -1330,6 +1603,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "lanes":
             result: Any = {"lanes": lanes()}
+        elif args.command == "inbox":
+            result = inbox(
+                lane=args.lane, ack=args.ack, ack_all=args.ack_all
+            )
         elif args.command == "say":
             text = args.text_file.read_text(encoding="utf-8")
             result = send(
