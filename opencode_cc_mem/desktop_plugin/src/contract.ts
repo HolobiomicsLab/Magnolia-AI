@@ -526,9 +526,23 @@ export const PreviewCollegiumDraftOutput = Schema.Struct({
 // only explicit human approval methods use the PTY wrapper (`requirePty: true`),
 // artifact reads stay strictly confined to the resolved lane directory,
 // and no generic caller-controlled CLI runner is exposed.
+export const PollMolViewInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+});
+
+// Command payloads are opaque at the IPC boundary; the renderer validates each
+// one with validateMolViewCommand (mol_view.ts) before applying it.
+export const PollMolViewOutput = Schema.Struct({
+  commands: Schema.Array(Schema.Unknown),
+});
+
 export const MagnoliaBridgeIpc = Ipc.define({
   id: "magnolia.desktop.bridge",
   methods: {
+    pollMolViewCommands: {
+      input: PollMolViewInput,
+      output: PollMolViewOutput,
+    },
     probeEnvironment: {
       input: ProbeInput,
       output: ProbeOutput,

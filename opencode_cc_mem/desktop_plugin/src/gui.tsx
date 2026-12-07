@@ -54,6 +54,10 @@ import {
   type ReadNotebookEntryResult,
 } from "./notebook.js";
 import { WatchPanel } from "./watch_panel.js";
+import {
+  buildMolViewTailSpec,
+  parseMolViewTailStdout,
+} from "./mol_view.js";
 
 const WATCH_TAB_ID = "watch";
 const HEALTH_POLL_MS = 15_000;
@@ -288,6 +292,9 @@ export default Plugin.define({
   },
 
   main(ctx) {
+    // D6: byte offset into the view-command JSONL written by the server-side
+    // magnolia_view_structure tool (see index.ts).
+    let molViewOffset = 0;
     const executeWatchAction = async (
       serverId: string | undefined,
       actionLabel: string,
@@ -319,6 +326,24 @@ export default Plugin.define({
     };
 
     ctx.provide(MagnoliaBridgeIpc, {
+      async pollMolViewCommands(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const res = await runCommandSpec(
+            buildMolViewTailSpec(target, molViewOffset),
+            { signal: combined.signal, timeoutMs: 10_000 },
+          );
+          if (res.exitCode !== 0) return { commands: [] };
+          const parsed = parseMolViewTailStdout(res.stdout);
+          molViewOffset = parsed.offset;
+          return { commands: [...parsed.commands] };
+        } catch {
+          return { commands: [] };
+        } finally {
+          combined.cleanup();
+        }
+      },
       async probeEnvironment(input, caller) {
         const combined = combineSignals(caller.signal, ctx.signal);
         try {
@@ -995,6 +1020,7 @@ export default Plugin.define({
         }
       },
     });
+
   },
 
   setup(ctx) {
@@ -1356,6 +1382,10 @@ export default Plugin.define({
             }
           }}
           copyText={(text) => ctx.system?.copy(text)}
+          insertChatText={(text) => {
+            const screen = ctx.screen.current();
+            if (screen) screen.composer.insert(text);
+          }}
           combineSignals={combineSignals}
         />
       ),

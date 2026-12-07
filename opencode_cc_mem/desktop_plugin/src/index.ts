@@ -1,10 +1,326 @@
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Plugin } from "@opencode/plugin";
+import {
+  MOL_COLOR_SCHEMES,
+  MOL_GEOMETRY_PY,
+  MOL_PICK_MODES,
+  MOL_STYLE_MODES,
+  MOL_VIEW_COMMANDS_RELPATH,
+  measurementLabel,
+  parseMolGeometryStdout,
+  vicinityLabel,
+  type MolGeometryOp,
+  type MolPickMode,
+  type MolViewCommand,
+} from "./mol_view.js";
+import { assertSafeRelPath } from "./artifacts.js";
 
 // D1 server plugin anchor: type-only @opencode/plugin import keeps dist/index.js
 // zero-dependency at runtime so local/Windows registration needs no node_modules.
+// D6 adds the magnolia_view_structure tool: exact geometry through a Python
+// probe plus declarative view commands appended to a JSONL file that the
+// Desktop main process tail-reads (no eval, whitelist only).
+
+function optionString(
+  options: Record<string, unknown> | undefined,
+  key: string,
+): string {
+  const v = options?.[key];
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function resolveRepoRoot(options: Record<string, unknown> | undefined): string {
+  return (
+    optionString(options, "repoRoot") ||
+    (process.env.MAGNOLIA_REPO_ROOT || "").trim() ||
+    process.cwd()
+  );
+}
+
+function resolvePythonBin(
+  options: Record<string, unknown> | undefined,
+  repoRoot: string,
+): string {
+  const explicit =
+    optionString(options, "pythonBin") ||
+    (process.env.MAGNOLIA_PYTHON || "").trim();
+  if (explicit) return explicit;
+  const venv = join(repoRoot, ".venv", "bin", "python3");
+  return existsSync(venv) ? venv : "python3";
+}
+
+function runGeometryProbe(params: {
+  readonly pythonBin: string;
+  readonly repoRoot: string;
+  readonly relPath: string;
+  readonly op: MolGeometryOp;
+  readonly selectors: unknown;
+  readonly signal?: AbortSignal;
+}): Promise<string> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      params.pythonBin,
+      [
+        "-",
+        "stdin",
+        params.repoRoot,
+        params.relPath,
+        params.op,
+        JSON.stringify(params.selectors),
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      rejectPromise(new Error("geometry probe timed out after 20 s"));
+    }, 20_000);
+    const onAbort = () => {
+      child.kill("SIGKILL");
+    };
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout.on("data", (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      rejectPromise(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onAbort);
+      if (code !== 0) {
+        rejectPromise(
+          new Error(stderr.trim() || `geometry probe exited ${code}`),
+        );
+        return;
+      }
+      resolvePromise(stdout);
+    });
+    child.stdin.on("error", () => {
+      // EPIPE when the probe exits early; the close handler reports it.
+    });
+    child.stdin.write(MOL_GEOMETRY_PY);
+    child.stdin.end();
+  });
+}
+
 const plugin: Plugin.Plugin = {
   id: "magnolia.desktop",
-  setup(_ctx) {},
+  setup(ctx) {
+    const options = ctx.options as Record<string, unknown> | undefined;
+    const repoRoot = resolveRepoRoot(options);
+    const pythonBin = resolvePythonBin(options, repoRoot);
+    const commandsPath = join(repoRoot, MOL_VIEW_COMMANDS_RELPATH);
+
+    const pushViewCommand = (cmd: MolViewCommand): string => {
+      mkdirSync(dirname(commandsPath), { recursive: true });
+      appendFileSync(commandsPath, JSON.stringify(cmd) + "\n", {
+        encoding: "utf8",
+      });
+      return "View command recorded; the open structure preview applies it within ~2 s.";
+    };
+
+    ctx.tool
+      .transform((editor) => {
+        editor.add({
+          name: "magnolia_view_structure",
+          description:
+            "Control the OpenCode Desktop 3Dmol structure preview and compute exact molecular geometry. " +
+            "Actions: measure_distance / measure_angle / measure_dihedral (needs atoms: 2/3/4 selectors, each " +
+            "{chain,resi,atom} for PDB or {index} 0-based / {serial}), show_vicinity (resi, optional chain, " +
+            "radius<=50), clear_vicinity, focus_residue (resi, optional chain), set_style (styleMode, " +
+            "colorScheme), set_pick_mode (mode). path is the structure file relative to the repository root " +
+            "(e.g. projects/<lane>/runs/<run>/pose.pdb). Measurements return exact values in Angstrom/degrees " +
+            "and are drawn in the preview; view actions update the preview without reloading the structure.",
+          input: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              path: { type: "string" },
+              action: {
+                type: "string",
+                enum: [
+                  "measure_distance",
+                  "measure_angle",
+                  "measure_dihedral",
+                  "show_vicinity",
+                  "clear_vicinity",
+                  "focus_residue",
+                  "set_style",
+                  "set_pick_mode",
+                ],
+              },
+              atoms: {
+                type: "array",
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    index: { type: "integer" },
+                    serial: { type: "integer" },
+                    chain: { type: "string" },
+                    resi: { type: "integer" },
+                    atom: { type: "string" },
+                  },
+                },
+              },
+              styleMode: { type: "string", enum: [...MOL_STYLE_MODES] },
+              colorScheme: { type: "string", enum: [...MOL_COLOR_SCHEMES] },
+              resi: { type: "integer" },
+              chain: { type: "string" },
+              radius: { type: "number" },
+              mode: { type: "string", enum: [...MOL_PICK_MODES] },
+            },
+            required: ["path", "action"],
+          },
+          execute: async (rawInput, context) => {
+            const args = (rawInput ?? {}) as Record<string, unknown>;
+            const action = typeof args.action === "string" ? args.action : "";
+            try {
+              const relPath = assertSafeRelPath(
+                typeof args.path === "string" ? args.path : "",
+              );
+              const chain =
+                typeof args.chain === "string" ? args.chain.slice(0, 4) : "";
+              const resi =
+                typeof args.resi === "number" && Number.isSafeInteger(args.resi)
+                  ? args.resi
+                  : null;
+              if (action === "set_style") {
+                if (
+                  !MOL_STYLE_MODES.includes(
+                    args.styleMode as (typeof MOL_STYLE_MODES)[number],
+                  )
+                ) {
+                  return { content: "ERROR: invalid styleMode" };
+                }
+                if (
+                  !MOL_COLOR_SCHEMES.includes(
+                    args.colorScheme as (typeof MOL_COLOR_SCHEMES)[number],
+                  )
+                ) {
+                  return { content: "ERROR: invalid colorScheme" };
+                }
+                return {
+                  content: pushViewCommand({
+                    kind: "style",
+                    styleMode: args.styleMode as (typeof MOL_STYLE_MODES)[number],
+                    colorScheme: args.colorScheme as (typeof MOL_COLOR_SCHEMES)[number],
+                  }),
+                };
+              }
+              if (action === "set_pick_mode") {
+                if (!MOL_PICK_MODES.includes(args.mode as MolPickMode)) {
+                  return { content: "ERROR: invalid mode" };
+                }
+                return {
+                  content: pushViewCommand({
+                    kind: "pick_mode",
+                    mode: args.mode as MolPickMode,
+                  }),
+                };
+              }
+              if (action === "clear_vicinity") {
+                return { content: pushViewCommand({ kind: "clear_vicinity" }) };
+              }
+              if (action === "focus_residue") {
+                if (resi === null) {
+                  return { content: "ERROR: resi (integer) is required" };
+                }
+                return {
+                  content: pushViewCommand({ kind: "focus", resi, chain }),
+                };
+              }
+              if (action === "show_vicinity") {
+                if (resi === null) {
+                  return { content: "ERROR: resi (integer) is required" };
+                }
+                const radius =
+                  typeof args.radius === "number" && Number.isFinite(args.radius)
+                    ? args.radius
+                    : 5;
+                if (radius <= 0 || radius > 50) {
+                  return { content: "ERROR: radius must be in (0, 50]" };
+                }
+                const stdout = await runGeometryProbe({
+                  pythonBin,
+                  repoRoot,
+                  relPath,
+                  op: "vicinity",
+                  selectors: { chain, resi, radius },
+                  signal: context.signal,
+                });
+                const parsed = parseMolGeometryStdout(stdout);
+                if (!parsed.ok) return { content: `ERROR: ${parsed.message}` };
+                const vicinity = { resi, chain, radius };
+                pushViewCommand({ kind: "vicinity", vicinity });
+                return {
+                  content:
+                    `${vicinityLabel({ vicinity, atomCount: parsed.atomCount })} in ${relPath}. ` +
+                    `Residues: ${parsed.residues.join(", ") || "none"}${parsed.truncated ? " (truncated)" : ""}. ` +
+                    "The preview highlights these atoms as sticks.",
+                };
+              }
+              const mode =
+                action === "measure_distance"
+                  ? "distance"
+                  : action === "measure_angle"
+                    ? "angle"
+                    : action === "measure_dihedral"
+                      ? "dihedral"
+                      : null;
+              if (!mode) return { content: `ERROR: unknown action ${action}` };
+              const selectors = Array.isArray(args.atoms) ? args.atoms : [];
+              const needed = mode === "distance" ? 2 : mode === "angle" ? 3 : 4;
+              if (selectors.length !== needed) {
+                return {
+                  content: `ERROR: ${action} needs exactly ${needed} atom selectors`,
+                };
+              }
+              const stdout = await runGeometryProbe({
+                pythonBin,
+                repoRoot,
+                relPath,
+                op: mode,
+                selectors,
+                signal: context.signal,
+              });
+              const parsed = parseMolGeometryStdout(stdout);
+              if (!parsed.ok) return { content: `ERROR: ${parsed.message}` };
+              const unit =
+                mode === "distance" ? ("angstrom" as const) : ("degree" as const);
+              pushViewCommand({
+                kind: "measure",
+                mode,
+                atoms: parsed.atoms,
+                value: parsed.value,
+                unit,
+              });
+              return {
+                content:
+                  `${measurementLabel({ mode, atoms: parsed.atoms, value: parsed.value })} ` +
+                  `(${unit === "angstrom" ? "Angstrom" : "degrees"}, ${relPath}). ` +
+                  "The preview draws this measurement.",
+              };
+            } catch (err) {
+              return {
+                content: `ERROR: magnolia_view_structure failed: ${err instanceof Error ? err.message : String(err)}`,
+              };
+            }
+          },
+        });
+      })
+      .catch((err) => {
+        console.error("magnolia_view_structure registration failed", err);
+      });
+  },
 };
 
 export default plugin;

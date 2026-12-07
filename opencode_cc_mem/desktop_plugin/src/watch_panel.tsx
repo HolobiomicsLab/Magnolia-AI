@@ -12,6 +12,15 @@ import {
   type ReadArtifactResult,
 } from "./artifacts.js";
 import type { HealthProbeResult, WorkspaceMode } from "./health.js";
+import {
+  measurementLabel,
+  molEventChatText,
+  validateMolViewCommand,
+  validateMolViewEvent,
+  vicinityLabel,
+  type MolViewEvent,
+  type MolVicinity,
+} from "./mol_view.js";
 import type {
   ActStagingEntryResult,
   CollegiumObservePage,
@@ -142,6 +151,10 @@ export interface WatchBridgeClient {
     readonly script: string;
     readonly message: string;
   }>;
+  pollMolViewCommands(
+    input: { readonly serverId?: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly commands: readonly unknown[] }>;
   listNotebook(
     input: {
       readonly serverId?: string;
@@ -208,6 +221,7 @@ export interface WatchPanelProps {
   readonly onRefreshHealth: () => void;
   readonly openExternalUrl?: (url: string) => void;
   readonly copyText?: (text: string) => void;
+  readonly insertChatText?: (text: string) => void;
   readonly combineSignals: (
     a?: AbortSignal,
     b?: AbortSignal,
@@ -2231,6 +2245,67 @@ export function WatchPanel(props: WatchPanelProps) {
           });
 
           const doc = () => artifactContent();
+          // D6: interactive viewer state (picks/measurements from the sandboxed
+          // iframe) and declarative commands from magnolia_view_structure.
+          const [molVicinity, setMolVicinity] = createSignal<MolVicinity | null>(null);
+          const [molEvents, setMolEvents] = createSignal<readonly MolViewEvent[]>([]);
+          let molFrame: HTMLIFrameElement | undefined;
+
+          const molEventLabel = (ev: MolViewEvent): string => {
+            if (ev.type === "measurement") return measurementLabel(ev);
+            if (ev.type === "vicinity") return vicinityLabel(ev);
+            if (ev.type === "pick") {
+              return `Picked ${ev.atom.chain || "-"}:${ev.atom.resi} ${ev.atom.atom}`;
+            }
+            return "Cleared measurements and labels";
+          };
+
+          const onMolMessage = (ev: MessageEvent) => {
+            if (!molFrame || ev.source !== molFrame.contentWindow) return;
+            const parsed = validateMolViewEvent(ev.data);
+            if (!parsed) return;
+            setMolEvents((prev) => [...prev.slice(-5), parsed]);
+          };
+          window.addEventListener("message", onMolMessage);
+
+          createEffect(() => {
+            // Reset per-structure viewer state when another artifact opens.
+            selectedArtifactPath();
+            setMolEvents([]);
+            setMolVicinity(null);
+          });
+
+          const molCommandTimer = setInterval(() => {
+            if (!molSrcDoc() || typeof props.bridge.pollMolViewCommands !== "function") return;
+            void props.bridge
+              .pollMolViewCommands({ serverId: props.serverId })
+              .then((res) => {
+                for (const raw of res.commands) {
+                  const cmd = validateMolViewCommand(raw);
+                  if (!cmd) continue;
+                  if (cmd.kind === "style") {
+                    setMolStyle(cmd.styleMode);
+                    setMolColor(cmd.colorScheme);
+                  } else if (cmd.kind === "vicinity") {
+                    setMolVicinity(cmd.vicinity);
+                  } else if (cmd.kind === "clear_vicinity") {
+                    setMolVicinity(null);
+                  } else {
+                    molFrame?.contentWindow?.postMessage(
+                      { source: "magnolia.mol.host", command: cmd },
+                      "*",
+                    );
+                  }
+                }
+              })
+              .catch(() => {});
+          }, 1500);
+
+          onCleanup(() => {
+            window.removeEventListener("message", onMolMessage);
+            clearInterval(molCommandTimer);
+          });
+
           const molSrcDoc = createMemo(() => {
             const currentDoc = doc();
             const script3dmol = molScript();
@@ -2244,6 +2319,7 @@ export function WatchPanel(props: WatchPanelProps) {
               label: currentDoc.name,
               styleMode: molStyle(),
               colorScheme: molColor(),
+              vicinity: molVicinity(),
             });
           });
 
@@ -2632,6 +2708,9 @@ export function WatchPanel(props: WatchPanelProps) {
                             }
                           >
                             <iframe
+                              ref={(el) => {
+                                molFrame = el;
+                              }}
                               sandbox="allow-scripts"
                               srcdoc={molSrcDoc()}
                               title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
@@ -2644,6 +2723,42 @@ export function WatchPanel(props: WatchPanelProps) {
                                 "pointer-events": draggingResize() ? "none" : "auto",
                               }}
                             />
+                          </Show>
+                          <Show when={molEvents().length > 0}>
+                            <div style={{ display: "flex", "flex-direction": "column", gap: "3px", "margin-top": "5px" }}>
+                              <For each={molEvents()}>
+                                {(ev) => (
+                                  <div style={{ display: "flex", "align-items": "center", gap: "6px", "font-size": "11px", "flex-wrap": "wrap" }}>
+                                    <span style={{ color: "#fbbf24", "font-family": "monospace" }}>
+                                      {molEventLabel(ev)}
+                                    </span>
+                                    <Show when={props.insertChatText}>
+                                      {(insert) => (
+                                        <button
+                                          type="button"
+                                          aria-label="Insert in Chat"
+                                          title="Insert this selection or measurement into the chat composer"
+                                          onClick={() =>
+                                            insert()(molEventChatText(ev, doc()?.name ?? ""))
+                                          }
+                                          style={{
+                                            "font-size": "10.5px",
+                                            padding: "1px 7px",
+                                            "border-radius": "4px",
+                                            border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                            background: "transparent",
+                                            color: "inherit",
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          Insert in Chat
+                                        </button>
+                                      )}
+                                    </Show>
+                                  </div>
+                                )}
+                              </For>
+                            </div>
                           </Show>
                         </Show>
 
