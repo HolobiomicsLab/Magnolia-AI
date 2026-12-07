@@ -681,6 +681,10 @@ test("Phase 2 ack parser handles pretty-printed front inbox JSON and validates i
   assert.equal(parsed.ok, true);
   assert.equal(parsed.unread, 0);
   assert.equal(assertInboxAckId(" aom_1 "), "aom_1");
+  assert.equal(
+    assertInboxAckId("blocked:wi_1:2026-12-07T22:00:00.123456+00:00"),
+    "blocked:wi_1:2026-12-07T22:00:00.123456+00:00",
+  );
   for (const bad of ["", "-x", "a b", "a;b", "x".repeat(200)]) {
     assert.throws(() => assertInboxAckId(bad), /invalid inbox id/);
   }

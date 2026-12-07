@@ -1073,7 +1073,8 @@ export function parseWatchPollStdout(
   };
 }
 
-const INBOX_ACK_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+// '+' is required: [blocked] ids embed an ISO-8601 stamp (+00:00).
+const INBOX_ACK_ID_RE = /^[A-Za-z0-9_.:+-]{1,160}$/;
 
 /** Validated message id for `front inbox --ack`; rejects argparse-hostile ids. */
 export function assertInboxAckId(id: string): string {
