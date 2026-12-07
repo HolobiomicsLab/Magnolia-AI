@@ -1354,10 +1354,12 @@ def _lane_inbox_entries(
             "lane = ? AND state IN ('pending','sent') ORDER BY created_at DESC",
             (lane,),
         )
-        unread_work_items = {
-            row.get("work_item_id")
-            for row in rows
-            if row.get("message_id") not in seen
+        # A work item with ANY outbox row is already represented by that reply
+        # (question/error/reply), whether the row is unread or already acked.
+        # Using "unread only" made a waiting_human/failed item reappear as
+        # [blocked] immediately after its reply was acked (P0-B5, 2026-12-07).
+        covered_work_items = {
+            row.get("work_item_id") for row in rows if row.get("work_item_id")
         }
         replies = 0
         for row in rows:
@@ -1412,8 +1414,8 @@ def _lane_inbox_entries(
         )
         for work_item in blocked:
             work_item_id = work_item["work_item_id"]
-            if work_item_id in unread_work_items:
-                continue  # already listed as an unread reply (no duplicate)
+            if work_item_id in covered_work_items:
+                continue  # its reply/question/error already covers it
             stamp = work_item.get("updated_at") or work_item.get("created_at") or ""
             entry_id = f"blocked:{work_item_id}:{stamp}"
             if entry_id in seen:

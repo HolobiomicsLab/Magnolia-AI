@@ -142,6 +142,24 @@ def test_inbox_lane_filter_and_unknown_lane(tmp_path):
         front.inbox(lane="missing", root=tmp_path)
 
 
+def test_acking_a_waiting_human_reply_does_not_resurrect_blocked(tmp_path):
+    """P0-B5: the reply and the blocked state describe one event. Acking the
+    reply must clear the inbox, not create a [blocked] item for a second ack."""
+    _setup(tmp_path)
+    _send_and_approve(tmp_path)
+    _reply(tmp_path, "FINAL ANSWER: need input\nalways-on-status: waiting-human\n")
+
+    first = front.inbox(root=tmp_path)
+    assert first["unread"] == 1
+    assert first["entries"][0]["category"] == "reply"
+    entry_id = first["entries"][0]["id"]
+
+    acked = front.inbox(ack=[entry_id], root=tmp_path)
+    assert acked["unread"] == 0
+    assert front.inbox(root=tmp_path)["unread"] == 0
+    assert not front.digest_path(tmp_path).exists()
+
+
 def test_lane_completion_refreshes_digest_without_a_front_command(tmp_path):
     """P0-B1: when the always-on runtime finalizes a run, the digest must
     appear even if the front never calls inbox/send again."""
