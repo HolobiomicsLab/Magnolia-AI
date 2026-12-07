@@ -227,7 +227,7 @@ PY
             || fail "invalid side file is ignored ($rejected)" "render changed"
     done
     rm -f "$SIDE"
-    printf '{"servers":{}}\n' > "$ROOT/elsewhere.json"
+    printf '%s\n' '{"servers":{"elsewhere":{"type":"local","command":["collegium"],"enabled":true}}}' > "$ROOT/elsewhere.json"
     ln -s "$ROOT/elsewhere.json" "$SIDE"
     run --print-env demo
     assert_eq "$RC" 0 "symlinked side file is nonfatal"
@@ -304,8 +304,9 @@ test_doctor() {
     : > "$STUB_STATE/requests"
     MAGNOLIA_MCP_SKILLS=1 run doctor demo
     assert_eq "$RC" 0 "doctor ignores disabled and template names"
-    assert_eq "$(grep -c 'disabled-one' "$STUB_STATE/requests")" 0 "disabled server is not checked"
-    assert_eq "$(grep -c 'compchem-tools' "$STUB_STATE/requests")" 0 "template name is not checked"
+    assert_eq "$(printf '%s\n' "$OUT" | grep -c "MCP skills server 'disabled-one'")" 0 "disabled server is not checked"
+    assert_eq "$(printf '%s\n' "$OUT" | grep -c "MCP skills server 'compchem-tools'")" 0 "template name is not checked"
+    assert_match "$OUT" '\[OK\].*collegium.*connected' "doctor checks the enabled server"
 }
 
 test_reconnect() {
@@ -359,10 +360,16 @@ test_reconnect() {
     assert_match "$OUT" 'loopback' "HTTPS to another host is refused before any request"
     OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "https://"
     assert_eq "$RC" 1 "an empty host fails"
+    assert_match "$OUT" 'loopback|query|fragment|user' "an empty host is refused for a URL reason"
     OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "http://127.0.0.1:9/?x=1"
     assert_eq "$RC" 1 "a query string fails"
+    assert_match "$OUT" 'query|fragment|user|loopback' "a query string is refused for a URL reason"
+    OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "http://127.0.0.1:9/#frag"
+    assert_eq "$RC" 1 "a fragment fails"
+    assert_match "$OUT" 'fragment|query|user|loopback' "a fragment is refused for a URL reason"
     OPENCODE_SERVER_PASSWORD="$PASSWORD" run service mcp-reconnect collegium --project "$physical" --server-url "http://user:pass@127.0.0.1:9"
     assert_eq "$RC" 1 "user information fails"
+    assert_match "$OUT" 'user|loopback' "user information is refused for a URL reason"
     assert_eq "$(wc -l < "$STUB_STATE/requests" | tr -d ' ')" 0 "refused names and URLs send nothing"
     run service mcp-reconnect collegium
     assert_eq "$RC" 1 "missing project fails"
