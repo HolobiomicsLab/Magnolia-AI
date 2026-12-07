@@ -60,6 +60,8 @@ test("D3 buildSandboxedMolHtml isolates scripts, strips CDNs, and escapes </scri
   assert.doesNotMatch(html, /<script[^>]+src=/i);
   assert.doesNotMatch(html, /<\/script><script>/i);
   assert.ok(html.includes("\\u003c/script\\u003e"));
+  assert.ok(html.includes("colorscheme: 'chain'"));
+  assert.equal(html.includes("color: 'chain'"), false);
 });
 
 test("D3 parseDelimitedTable handles quoted CSV, TSV, and row caps", () => {

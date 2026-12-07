@@ -693,7 +693,7 @@ export function buildSandboxedMolHtml(params: {
     "      return;",
     "    }",
     "    var colorSpec = {};",
-    "    if (cfg.colorScheme === 'chain') colorSpec = { color: 'chain' };",
+    "    if (cfg.colorScheme === 'chain') colorSpec = { colorscheme: 'chain' };",
     "    else if (cfg.colorScheme === 'spectrum') colorSpec = { color: 'spectrum' };",
     "    else if (cfg.colorScheme === 'ss') colorSpec = { colorscheme: 'ssJmol' };",
     "    else if (cfg.colorScheme === 'bfactor') colorSpec = { colorscheme: { prop: 'b', gradient: 'roygb', min: 0, max: 100 } };",
