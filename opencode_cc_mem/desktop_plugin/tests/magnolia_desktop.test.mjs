@@ -361,11 +361,14 @@ echo "PIDFILE:$(cat "${join(stateDir, "serve-19496.pid")}"):$$"
     const writtenServeCfg = JSON.parse(readFileSync(writtenServeCfgPath, "utf8"));
     assert.equal(writtenServeCfg.plugins[0].options.serveConfigPath, writtenServeCfgPath);
 
-    // Stopping another port (:19497) leaves serve-19496.pid untouched.
+    // Stopping another port (:19497) leaves serve-19496.pid and live tools daemons untouched.
     const stopOther = spawnSync(
       "bash",
-      [LAUNCHER, "--repo-root", repo, "--state-dir", stateDir, "--port", "19497", "--stop"],
-      { encoding: "utf8" },
+      [LAUNCHER, "--repo-root", repo, "--state-dir", stateDir, "--port", "19497", "--skip-daemons", "--stop"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, COMPCHEM_TOOLS_PORT: "19498" },
+      },
     );
     assert.equal(stopOther.status, 0, stopOther.stderr);
     assert.equal(existsSync(join(stateDir, "serve-19496.pid")), true);
