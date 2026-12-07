@@ -527,7 +527,11 @@ const WATCH_POLL_LINES = [
   "    except OSError:",
   "        return None",
   "",
-  "if importlib.util.find_spec('router_runner.front') is None:",
+  "try:",
+  "    front_available = importlib.util.find_spec('router_runner.front') is not None",
+  "except ModuleNotFoundError:",
+  "    front_available = False",
+  "if not front_available:",
   "    print(json.dumps({",
   "        'ok': True,",
   "        'checkedAt': checked_at,",
@@ -541,8 +545,8 @@ const WATCH_POLL_LINES = [
   "        'jobs': [],",
   "        'totalJobs': 0,",
   "        'pendingCount': 0,",
-  "        'inboxDigest': inbox_digest,",
-  "        'inboxEntries': inbox_entries,",
+  "        'inboxDigest': '',",
+  "        'inboxEntries': [],",
   "    }))",
   "    raise SystemExit(0)",
   "",
@@ -1066,5 +1070,45 @@ export function parseWatchPollStdout(
           path: typeof row.path === "string" ? row.path : "",
         }))
       : [],
+  };
+}
+
+const INBOX_ACK_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+
+/** Validated message id for `front inbox --ack`; rejects argparse-hostile ids. */
+export function assertInboxAckId(id: string): string {
+  const value = id.trim();
+  if (!INBOX_ACK_ID_RE.test(value) || value.startsWith("-")) {
+    throw new Error(`invalid inbox id: ${JSON.stringify(id).slice(0, 80)}`);
+  }
+  return value;
+}
+
+/**
+ * `front inbox` prints pretty-printed multi-line JSON (indent=2). Parse the
+ * whole payload, or the first `{`..last `}` span if a launcher prefixed text.
+ */
+export function parseFrontInboxAckStdout(stdout: string): {
+  readonly ok: boolean;
+  readonly unread: number;
+  readonly message: string;
+} {
+  const text = stdout.trim();
+  if (!text) throw new Error("front inbox returned empty stdout");
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start < 0 || end <= start) {
+      throw new Error("front inbox returned non-JSON stdout");
+    }
+    parsed = JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>;
+  }
+  return {
+    ok: Boolean(parsed.ok),
+    unread: typeof parsed.unread === "number" ? parsed.unread : 0,
+    message: typeof parsed.message === "string" ? parsed.message : "",
   };
 }

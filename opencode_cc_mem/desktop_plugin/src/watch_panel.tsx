@@ -977,19 +977,20 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const ackInboxEntry = async (entryId: string) => {
     if (!entryId || ackingInboxId()) return;
+    const serverId = props.serverId;
     setAckingInboxId(entryId);
     setInboxNotice("");
     try {
-      const res = await props.bridge.ackFrontInbox({
-        serverId: props.serverId,
-        ids: [entryId],
-      });
+      const res = await props.bridge.ackFrontInbox({ serverId, ids: [entryId] });
+      if (props.serverId !== serverId) return; // server switched mid-request
       setInboxNotice(res.ok ? `Acked ${entryId}` : res.message);
       if (res.ok) await refreshWatch({ force: true });
     } catch (err) {
-      setInboxNotice(err instanceof Error ? err.message : String(err));
+      if (props.serverId === serverId) {
+        setInboxNotice(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setAckingInboxId("");
+      if (props.serverId === serverId) setAckingInboxId("");
     }
   };
 
@@ -1035,6 +1036,8 @@ export function WatchPanel(props: WatchPanelProps) {
       setCollegiumBusy(false);
       setCollegiumNotice(null);
       setPreviewDraft(null);
+      setAckingInboxId("");
+      setInboxNotice("");
       void refreshWatch({ force: true });
     });
   });

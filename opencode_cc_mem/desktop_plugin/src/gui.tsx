@@ -19,12 +19,14 @@ import {
   type WorkspaceMode,
 } from "./health.js";
 import {
+  assertInboxAckId,
   buildApproveGoalSpec,
   buildApproveWorkItemSpec,
   buildControlGoalSpec,
   buildControlWorkItemSpec,
   buildRejectGoalSpec,
   buildWatchPollSpec,
+  parseFrontInboxAckStdout,
   parseWatchActionResult,
   parseWatchPollStdout,
   type PollWatchResult,
@@ -548,7 +550,8 @@ export default Plugin.define({
             .filter(
               (id): id is string => typeof id === "string" && id.trim().length > 0,
             )
-            .slice(0, 100);
+            .slice(0, 100)
+            .map((id) => assertInboxAckId(id));
           if (ids.length === 0) {
             return { ok: false, unread: 0, message: "no inbox ids to ack" };
           }
@@ -566,12 +569,14 @@ export default Plugin.define({
               message: res.stderr.trim() || `front inbox exited ${res.exitCode}`,
             };
           }
-          const last = res.stdout.trim().split(/\r?\n/).pop() || "{}";
-          const parsed = JSON.parse(last) as Record<string, unknown>;
+          // front inbox prints pretty-printed multi-line JSON.
+          const parsed = parseFrontInboxAckStdout(res.stdout);
           return {
-            ok: Boolean(parsed.ok),
-            unread: typeof parsed.unread === "number" ? parsed.unread : 0,
-            message: `acked ${ids.length} item(s)`,
+            ok: parsed.ok,
+            unread: parsed.unread,
+            message: `acked ${ids.length} item(s)${
+              parsed.message ? `: ${parsed.message}` : ""
+            }`,
           };
         } catch (err) {
           return {

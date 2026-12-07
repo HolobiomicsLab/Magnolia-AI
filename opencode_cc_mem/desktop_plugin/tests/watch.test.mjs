@@ -21,6 +21,7 @@ import {
 } from "../dist/bridge.js";
 import {
   assertIdentifier,
+  assertInboxAckId,
   assertNonce,
   assertRound,
   buildApproveGoalSpec,
@@ -30,6 +31,7 @@ import {
   buildRejectGoalSpec,
   buildWatchPollSpec,
   normalizeReason,
+  parseFrontInboxAckStdout,
   parseWatchActionResult,
   parseWatchPollStdout,
   WATCH_POLL_PY,
@@ -667,4 +669,43 @@ test("Phase 2 watch poll carries the metadata-only front inbox digest", () => {
   assert.equal(withEntries.inboxEntries[0].id, "aom_1");
   assert.equal(withEntries.inboxEntries[0].workItem, "wi_1");
   assert.equal(withEntries.inboxEntries[0].path, "/tmp/reply.md");
+});
+
+test("Phase 2 ack parser handles pretty-printed front inbox JSON and validates ids", () => {
+  const pretty = JSON.stringify(
+    { ok: true, unread: 0, entries: [], acked: ["aom_1"], digest: "/x" },
+    null,
+    2,
+  );
+  const parsed = parseFrontInboxAckStdout(pretty);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.unread, 0);
+  assert.equal(assertInboxAckId(" aom_1 "), "aom_1");
+  for (const bad of ["", "-x", "a b", "a;b", "x".repeat(200)]) {
+    assert.throws(() => assertInboxAckId(bad), /invalid inbox id/);
+  }
+});
+
+test("Phase 2 watch poll survives a repoRoot without router_runner.front", () => {
+  const root = mkdtempSync(join(tmpdir(), "magnolia-p2-no-front-"));
+  try {
+    mkdirSync(join(root, "opencode_cc_mem"), { recursive: true });
+    const spec = buildWatchPollSpec(
+      { mode: "local", repoRoot: root, pythonBin: PYTHON_BIN },
+      {},
+    );
+    const res = spawnSync(spec.command, spec.args, {
+      cwd: spec.cwd,
+      input: spec.stdinText,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = parseWatchPollStdout(res.stdout, "local");
+    assert.equal(parsed.frontAvailable, false);
+    assert.equal(parsed.inboxDigest, "");
+    assert.deepEqual(parsed.inboxEntries, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
