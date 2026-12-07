@@ -639,6 +639,20 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   assert.ok(["up", "down", "disabled"].includes(healthRes.perspicacite.state));
   assert.ok(["up", "down", "na"].includes(healthRes.cluster.state));
 
+  const molAsset = await providedImpl.loadViewerAsset(
+    { asset: "3dmol" },
+    { window: 1, signal: ac.signal },
+  );
+  assert.equal(molAsset.ok, true);
+  assert.ok(molAsset.script.length > 500_000);
+
+  const badArtifactRead = await providedImpl.readArtifact(
+    { lane: "front", relPath: "../../etc/passwd" },
+    { window: 1, signal: ac.signal },
+  );
+  assert.equal(badArtifactRead.ok, false);
+  assert.match(badArtifactRead.message, /\.\.|traversal|relative/i);
+
   // Verify setup() registers Command (with enabled), 2 Slots (session.header + window.bottom), and Panel cleanly.
   const abortedSignals = [];
   const healthResolvers = [];

@@ -1,4 +1,16 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import {
+  buildSandboxedMolHtml,
+  inferMolFormat,
+  isStructureArtifact,
+  parseDelimitedTable,
+  type ArtifactCategory,
+  type ArtifactEntry,
+  type ListArtifactsResult,
+  type MolColorScheme,
+  type MolStyleMode,
+  type ReadArtifactResult,
+} from "./artifacts.js";
 import type { HealthProbeResult, WorkspaceMode } from "./health.js";
 import type {
   JobStatusFilter,
@@ -91,11 +103,39 @@ export interface WatchBridgeClient {
     },
     options?: { readonly signal?: AbortSignal },
   ): Promise<WatchActionResult>;
+  listArtifacts(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly goalId?: string;
+      readonly workItemId?: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ListArtifactsResult>;
+  readArtifact(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly relPath: string;
+      readonly maxBytes?: number;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ReadArtifactResult>;
+  loadViewerAsset(
+    input: { readonly asset: "3dmol" },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly asset: string;
+    readonly script: string;
+    readonly message: string;
+  }>;
 }
 
 export interface WatchPanelProps {
   readonly ui: {
     readonly Button: any;
+    readonly Markdown?: any;
   };
   readonly t: (key: string) => string;
   readonly rootSignal: AbortSignal;
@@ -113,7 +153,7 @@ export interface WatchPanelProps {
   ) => { readonly signal: AbortSignal; cleanup(): void };
 }
 
-type WatchViewTab = "watch" | "jobs" | "diagnostics";
+type WatchViewTab = "watch" | "jobs" | "artifacts" | "diagnostics";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -304,23 +344,196 @@ export function WatchPanel(props: WatchPanelProps) {
   const [probing, setProbing] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
 
+  const [artifactsList, setArtifactsList] = createSignal<ListArtifactsResult | null>(null);
+  const [artifactsLoading, setArtifactsLoading] = createSignal(false);
+  const [artifactsError, setArtifactsError] = createSignal("");
+  const [artifactCategory, setArtifactCategory] = createSignal<"all" | ArtifactCategory>("all");
+  const [artifactQuery, setArtifactQuery] = createSignal("");
+  const [artifactWorkItem, setArtifactWorkItem] = createSignal("");
+  const [selectedArtifactPath, setSelectedArtifactPath] = createSignal("");
+  const [artifactContent, setArtifactContent] = createSignal<ReadArtifactResult | null>(null);
+  const [artifactReading, setArtifactReading] = createSignal(false);
+  const [molScript, setMolScript] = createSignal("");
+  const [molScriptError, setMolScriptError] = createSignal("");
+  const [molStyle, setMolStyle] = createSignal<MolStyleMode>("cartoon");
+  const [molColor, setMolColor] = createSignal<MolColorScheme>("chain");
+  const [showRawArtifact, setShowRawArtifact] = createSignal(false);
+
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
+  const artifactListInFlight = new Set<AbortController>();
+  const artifactReadInFlight = new Set<AbortController>();
   let watchSeq = 0;
+  let artifactListSeq = 0;
+  let artifactReadSeq = 0;
 
-  const abortPolls = () => {
-    for (const controller of pollInFlight) {
+  const abortControllers = (set: Set<AbortController>) => {
+    for (const controller of set) {
       controller.abort();
     }
-    pollInFlight.clear();
+    set.clear();
+  };
+
+  const abortPolls = () => abortControllers(pollInFlight);
+
+  const abortArtifactsInFlight = () => {
+    abortControllers(artifactListInFlight);
+    abortControllers(artifactReadInFlight);
   };
 
   const abortAllInFlight = () => {
     abortPolls();
-    for (const controller of actionInFlight) {
-      controller.abort();
+    abortControllers(actionInFlight);
+    abortArtifactsInFlight();
+  };
+
+  const formatBytes = (n: number): string => {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const ensureMolScriptLoaded = async (signal: AbortSignal): Promise<string> => {
+    if (molScript()) return molScript();
+    if (typeof props.bridge.loadViewerAsset !== "function") {
+      setMolScriptError("Viewer asset loader unavailable");
+      return "";
     }
-    actionInFlight.clear();
+    try {
+      const res = await props.bridge.loadViewerAsset({ asset: "3dmol" }, { signal });
+      if (!res.ok || !res.script) {
+        setMolScriptError(res.message || "Failed to load bundled 3Dmol.js");
+        return "";
+      }
+      setMolScriptError("");
+      setMolScript(res.script);
+      return res.script;
+    } catch (err) {
+      if (!signal.aborted) {
+        setMolScriptError(err instanceof Error ? err.message : String(err));
+      }
+      return "";
+    }
+  };
+
+  const openArtifact = async (entry: ArtifactEntry) => {
+    const lane = snap()?.selectedLane || selectedLane();
+    if (!lane || typeof props.bridge.readArtifact !== "function") return;
+    abortControllers(artifactReadInFlight);
+    const mySeq = ++artifactReadSeq;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    artifactReadInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setSelectedArtifactPath(entry.relPath);
+    setShowRawArtifact(false);
+    setArtifactReading(true);
+
+    if (isStructureArtifact(entry.ext, entry.category)) {
+      const fmt = inferMolFormat(entry.ext || entry.relPath);
+      if (fmt === "sdf" || fmt === "mol" || fmt === "mol2" || fmt === "xyz") {
+        setMolStyle("ball_stick");
+        setMolColor("element");
+      } else {
+        setMolStyle("cartoon");
+        setMolColor("chain");
+      }
+    }
+
+    try {
+      const [doc] = await Promise.all([
+        props.bridge.readArtifact(
+          { serverId, lane, relPath: entry.relPath },
+          { signal: combined.signal },
+        ),
+        isStructureArtifact(entry.ext, entry.category)
+          ? ensureMolScriptLoaded(combined.signal)
+          : Promise.resolve(""),
+      ]);
+      if (!isCurrentRun(controller, serverId) || mySeq !== artifactReadSeq) return;
+      setArtifactContent(doc);
+    } catch (err) {
+      if (isCurrentRun(controller, serverId) && mySeq === artifactReadSeq) {
+        setArtifactContent({
+          ok: false,
+          lane,
+          relPath: entry.relPath,
+          name: entry.name,
+          ext: entry.ext,
+          category: entry.category,
+          mime: "text/plain",
+          encoding: "utf8",
+          content: "",
+          sizeBytes: entry.sizeBytes,
+          truncated: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      combined.cleanup();
+      artifactReadInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setArtifactReading(artifactReadInFlight.size > 0);
+      }
+    }
+  };
+
+  const refreshArtifacts = async (opts: { readonly lane?: string; readonly workItemId?: string; readonly force?: boolean } = {}) => {
+    const lane = opts.lane ?? (snap()?.selectedLane || selectedLane());
+    if (!lane || typeof props.bridge.listArtifacts !== "function") return;
+    if (!opts.force && artifactListInFlight.size > 0) return;
+    if (opts.force) {
+      abortControllers(artifactListInFlight);
+    }
+    const mySeq = ++artifactListSeq;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    artifactListInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setArtifactsLoading(true);
+    setArtifactsError("");
+    try {
+      const res = await props.bridge.listArtifacts(
+        {
+          serverId,
+          lane,
+          goalId: selectedGoalId() || snap()?.activeGoal?.goalId || undefined,
+          workItemId: (opts.workItemId ?? artifactWorkItem()) || undefined,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId) || mySeq !== artifactListSeq) return;
+      setArtifactsList(res);
+      if (!res.ok) {
+        setArtifactsError(res.message || "Failed to list artifacts");
+      }
+      const curPath = selectedArtifactPath();
+      const stillExists = res.artifacts.find((a) => a.relPath === curPath);
+      if (stillExists) {
+        if (!artifactContent() || artifactContent()!.relPath !== stillExists.relPath) {
+          void openArtifact(stillExists);
+        }
+      } else if (res.artifacts.length > 0) {
+        const preferred =
+          res.artifacts.find((a) => a.category === "structure") ||
+          res.artifacts.find((a) => a.category === "report" || a.category === "image") ||
+          res.artifacts[0];
+        void openArtifact(preferred);
+      } else {
+        setSelectedArtifactPath("");
+        setArtifactContent(null);
+      }
+    } catch (err) {
+      if (isCurrentRun(controller, serverId) && mySeq === artifactListSeq) {
+        setArtifactsError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      combined.cleanup();
+      artifactListInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setArtifactsLoading(artifactListInFlight.size > 0);
+      }
+    }
   };
 
   const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
@@ -387,6 +600,13 @@ export function WatchPanel(props: WatchPanelProps) {
       setGate("Not tested yet");
       setProbing(false);
       setTesting(false);
+      setArtifactsList(null);
+      setArtifactsError("");
+      setArtifactsLoading(false);
+      setArtifactWorkItem("");
+      setSelectedArtifactPath("");
+      setArtifactContent(null);
+      setArtifactReading(false);
       void refreshWatch({ force: true });
     });
   });
@@ -402,6 +622,8 @@ export function WatchPanel(props: WatchPanelProps) {
 
   onCleanup(() => {
     watchSeq += 1;
+    artifactListSeq += 1;
+    artifactReadSeq += 1;
     clearInterval(pollTimer);
     abortAllInFlight();
   });
@@ -839,6 +1061,16 @@ export function WatchPanel(props: WatchPanelProps) {
         <button type="button" style={tabButtonStyle("jobs")} onClick={() => setViewTab("jobs")}>
           Jobs & Rounds ({snap()?.totalJobs ?? 0})
         </button>
+        <button
+          type="button"
+          style={tabButtonStyle("artifacts")}
+          onClick={() => {
+            setViewTab("artifacts");
+            void refreshArtifacts({ force: true });
+          }}
+        >
+          Artifacts{artifactsList() ? ` (${artifactsList()!.artifacts.length})` : ""}
+        </button>
         <button type="button" style={tabButtonStyle("diagnostics")} onClick={() => setViewTab("diagnostics")}>
           Diagnostics
         </button>
@@ -858,7 +1090,14 @@ export function WatchPanel(props: WatchPanelProps) {
               setSelectedLane(nextLane);
               setSelectedGoalId("");
               setFetchedDetail(null);
+              setArtifactsList(null);
+              setArtifactWorkItem("");
+              setSelectedArtifactPath("");
+              setArtifactContent(null);
               void refreshWatch({ force: true });
+              if (viewTab() === "artifacts") {
+                void refreshArtifacts({ lane: nextLane, workItemId: "", force: true });
+              }
             }}
             style={{
               flex: "1 1 110px",
@@ -1396,6 +1635,19 @@ export function WatchPanel(props: WatchPanelProps) {
                             Fetch
                           </props.ui.Button>
                         </Show>
+                        <props.ui.Button
+                          size="small"
+                          variant="ghost"
+                          onClick={() => {
+                            setArtifactWorkItem(j.workItemId);
+                            setSelectedArtifactPath("");
+                            setArtifactContent(null);
+                            setViewTab("artifacts");
+                            void refreshArtifacts({ lane, workItemId: j.workItemId, force: true });
+                          }}
+                        >
+                          Artifacts -&gt;
+                        </props.ui.Button>
                       </div>
                       <Show when={fetchedDetail()?.workItemId === j.workItemId}>
                         <pre style={monoPreStyle}>{fetchedDetail()?.json}</pre>
@@ -1477,7 +1729,421 @@ export function WatchPanel(props: WatchPanelProps) {
         </Show>
       </Show>
 
-      {/* TAB 3: DIAGNOSTICS (D0/D1 preserved) */}
+      {/* TAB 3: ARTIFACTS (D3 isolated viewer + 3Dmol) */}
+      <Show when={viewTab() === "artifacts"}>
+        {(() => {
+          const filteredArtifacts = createMemo(() => {
+            const items = artifactsList()?.artifacts ?? [];
+            const cat = artifactCategory();
+            const wi = artifactWorkItem().trim().toLowerCase();
+            const q = artifactQuery().trim().toLowerCase();
+            return items.filter((item) => {
+              if (cat !== "all" && item.category !== cat) return false;
+              if (wi && !item.relPath.toLowerCase().includes(wi) && !item.runId.toLowerCase().includes(wi)) {
+                return false;
+              }
+              if (q && !item.name.toLowerCase().includes(q) && !item.relPath.toLowerCase().includes(q)) {
+                return false;
+              }
+              return true;
+            });
+          });
+
+          const doc = () => artifactContent();
+          const molSrcDoc = createMemo(() => {
+            const currentDoc = doc();
+            const script3dmol = molScript();
+            if (!currentDoc || !currentDoc.ok || !script3dmol || !isStructureArtifact(currentDoc.ext, currentDoc.category)) {
+              return "";
+            }
+            return buildSandboxedMolHtml({
+              script3dmol,
+              structureText: currentDoc.content,
+              format: inferMolFormat(currentDoc.ext || currentDoc.relPath),
+              label: currentDoc.name,
+              styleMode: molStyle(),
+              colorScheme: molColor(),
+            });
+          });
+
+          const parsedTable = createMemo(() => {
+            const currentDoc = doc();
+            if (!currentDoc || !currentDoc.ok || currentDoc.category !== "table") return null;
+            const delim = currentDoc.ext === ".tsv" ? "\t" : ",";
+            return parseDelimitedTable(currentDoc.content, delim, 200);
+          });
+
+          const formattedDataText = createMemo(() => {
+            const currentDoc = doc();
+            if (!currentDoc || !currentDoc.ok) return "";
+            if (currentDoc.ext === ".json" && !currentDoc.truncated) {
+              try {
+                return JSON.stringify(JSON.parse(currentDoc.content), null, 2);
+              } catch {
+                return currentDoc.content;
+              }
+            }
+            return currentDoc.content;
+          });
+
+          const categories: ReadonlyArray<{ readonly id: "all" | ArtifactCategory; readonly label: string }> = [
+            { id: "all", label: "All" },
+            { id: "structure", label: "3D" },
+            { id: "report", label: "Reports" },
+            { id: "table", label: "Tables" },
+            { id: "image", label: "Images" },
+            { id: "patch", label: "Patches" },
+            { id: "log", label: "Logs" },
+          ];
+
+          return (
+            <>
+              <div style={cardStyle}>
+                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                  <strong>
+                    Lane Artifacts ({filteredArtifacts().length}
+                    {artifactsList() ? ` / ${artifactsList()!.artifacts.length}` : ""})
+                  </strong>
+                  <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                    <Show when={artifactWorkItem()}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setArtifactWorkItem("");
+                          void refreshArtifacts({ workItemId: "", force: true });
+                        }}
+                        style={{
+                          padding: "2px 6px",
+                          "font-size": "10.5px",
+                          "border-radius": "9999px",
+                          border: "1px solid rgba(37,99,235,0.45)",
+                          background: "rgba(37,99,235,0.12)",
+                          color: "inherit",
+                          cursor: "pointer",
+                        }}
+                        title="Clear run filter"
+                      >
+                        run: {artifactWorkItem()} ×
+                      </button>
+                    </Show>
+                    <RefreshIconButton
+                      ui={props.ui}
+                      title="Refresh artifacts"
+                      spinning={artifactsLoading()}
+                      onClick={() => void refreshArtifacts({ force: true })}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
+                  <For each={categories}>
+                    {(c) => (
+                      <button
+                        type="button"
+                        onClick={() => setArtifactCategory(c.id)}
+                        style={{
+                          padding: "2px 7px",
+                          "border-radius": "9999px",
+                          "font-size": "10.5px",
+                          border:
+                            artifactCategory() === c.id
+                              ? "1px solid var(--border-strong-base, rgba(128,128,128,0.6))"
+                              : "1px solid var(--border-weak-base, rgba(128,128,128,0.28))",
+                          background: artifactCategory() === c.id ? "rgba(128,128,128,0.2)" : "transparent",
+                          color: "inherit",
+                          cursor: "pointer",
+                        }}
+                      >
+                        {c.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
+
+                <input
+                  type="text"
+                  aria-label="Filter artifacts by name or path"
+                  placeholder="Filter artifacts (e.g. .pdb, .sdf, report.md, round)…"
+                  value={artifactQuery()}
+                  onInput={(e: Event) => setArtifactQuery((e.target as HTMLInputElement).value)}
+                  style={{
+                    padding: "4px 7px",
+                    "font-size": "11px",
+                    "border-radius": "4px",
+                    border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                    background: "transparent",
+                    color: "inherit",
+                  }}
+                />
+
+                <Show when={artifactsError()}>
+                  <div style={{ "font-size": "11px", color: "#dc2626" }}>{artifactsError()}</div>
+                </Show>
+
+                <Show
+                  when={filteredArtifacts().length > 0}
+                  fallback={
+                    <div style={{ "font-size": "11px", opacity: 0.75 }}>
+                      {artifactsLoading()
+                        ? "Scanning lane artifacts…"
+                        : "No artifacts matching the current lane / filter."}
+                    </div>
+                  }
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      "flex-direction": "column",
+                      gap: "4px",
+                      "max-height": "170px",
+                      overflow: "auto",
+                    }}
+                  >
+                    <For each={filteredArtifacts()}>
+                      {(item) => {
+                        const isSelected = () => selectedArtifactPath() === item.relPath;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => void openArtifact(item)}
+                            style={{
+                              "text-align": "left",
+                              padding: "5px 7px",
+                              "border-radius": "4px",
+                              border: isSelected()
+                                ? "1px solid rgba(37,99,235,0.65)"
+                                : "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                              background: isSelected() ? "rgba(37,99,235,0.12)" : "transparent",
+                              color: "inherit",
+                              cursor: "pointer",
+                              display: "flex",
+                              "flex-direction": "column",
+                              gap: "2px",
+                            }}
+                          >
+                            <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                              <span style={{ "font-family": "monospace", "font-size": "11px", "font-weight": 600 }}>
+                                {item.name}
+                              </span>
+                              <span style={{ "font-size": "10px", opacity: 0.78 }}>
+                                {item.category} · {formatBytes(item.sizeBytes)}
+                              </span>
+                            </div>
+                            <span style={{ "font-family": "monospace", "font-size": "10px", opacity: 0.72, "word-break": "break-all" }}>
+                              {item.relPath}
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+
+              <Show when={selectedArtifactPath()}>
+                <div style={cardStyle}>
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
+                      <strong style={{ "font-family": "monospace", "font-size": "11.5px" }}>
+                        {doc()?.name || selectedArtifactPath()}
+                      </strong>
+                      <span style={{ "font-size": "10px", opacity: 0.72, "font-family": "monospace" }}>
+                        {doc()?.message || (artifactReading() ? "Reading artifact…" : "")}
+                      </span>
+                    </div>
+                    <Show when={doc()?.ok && doc()?.encoding === "utf8"}>
+                      <button
+                        type="button"
+                        onClick={() => setShowRawArtifact((v) => !v)}
+                        style={{
+                          padding: "2px 7px",
+                          "border-radius": "4px",
+                          "font-size": "10.5px",
+                          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                          background: showRawArtifact() ? "rgba(128,128,128,0.2)" : "transparent",
+                          color: "inherit",
+                          cursor: "pointer",
+                        }}
+                      >
+                        {showRawArtifact() ? "Rendered" : "Raw Text"}
+                      </button>
+                    </Show>
+                  </div>
+
+                  <Show when={doc() && !doc()!.ok}>
+                    <div style={{ "font-size": "11px", color: "#dc2626" }}>{doc()!.message}</div>
+                  </Show>
+
+                  <Show when={doc()?.ok ? doc() : null}>
+                    {(loadedDoc) => (
+                      <>
+                        <Show when={isStructureArtifact(loadedDoc().ext, loadedDoc().category) && !showRawArtifact()}>
+                          <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "center" }}>
+                            <select
+                              aria-label="3Dmol representation style"
+                              value={molStyle()}
+                              onChange={(e: Event) => setMolStyle((e.target as HTMLSelectElement).value as MolStyleMode)}
+                              style={{
+                                padding: "2px 6px",
+                                "font-size": "11px",
+                                "border-radius": "4px",
+                                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                background: "transparent",
+                                color: "inherit",
+                              }}
+                            >
+                              <option value="cartoon">Cartoon + Ligands</option>
+                              <option value="ball_stick">Ball &amp; Stick</option>
+                              <option value="stick">Stick</option>
+                              <option value="sphere">Sphere</option>
+                              <option value="line">Line</option>
+                              <option value="surface">VDW Surface</option>
+                            </select>
+                            <select
+                              aria-label="3Dmol color scheme"
+                              value={molColor()}
+                              onChange={(e: Event) => setMolColor((e.target as HTMLSelectElement).value as MolColorScheme)}
+                              style={{
+                                padding: "2px 6px",
+                                "font-size": "11px",
+                                "border-radius": "4px",
+                                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                background: "transparent",
+                                color: "inherit",
+                              }}
+                            >
+                              <option value="chain">Color: Chain</option>
+                              <option value="spectrum">Color: Spectrum</option>
+                              <option value="element">Color: Element</option>
+                              <option value="ss">Color: Sec. Structure</option>
+                              <option value="bfactor">Color: B-factor / pLDDT</option>
+                            </select>
+                            <span
+                              style={{
+                                "margin-left": "auto",
+                                "font-size": "10px",
+                                color: "#16a34a",
+                                "font-weight": 600,
+                              }}
+                            >
+                              Sandboxed 3Dmol · Zero IPC · Zero CDN
+                            </span>
+                          </div>
+                          <Show
+                            when={molSrcDoc()}
+                            fallback={
+                              <div style={{ "font-size": "11px", color: molScriptError() ? "#dc2626" : "inherit", opacity: 0.85 }}>
+                                {molScriptError() || "Loading bundled 3Dmol viewer…"}
+                              </div>
+                            }
+                          >
+                            <iframe
+                              sandbox="allow-scripts"
+                              srcdoc={molSrcDoc()}
+                              title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
+                              style={{
+                                width: "100%",
+                                height: "340px",
+                                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                "border-radius": "6px",
+                                background: "#11161f",
+                              }}
+                            />
+                          </Show>
+                        </Show>
+
+                        <Show when={loadedDoc().category === "image" && !showRawArtifact()}>
+                          <div style={{ "text-align": "center", padding: "4px", background: "rgba(0,0,0,0.12)", "border-radius": "6px" }}>
+                            <img
+                              src={`data:${loadedDoc().mime};base64,${loadedDoc().content}`}
+                              alt={loadedDoc().name}
+                              style={{ "max-width": "100%", "max-height": "360px", "object-fit": "contain" }}
+                            />
+                          </div>
+                        </Show>
+
+                        <Show when={loadedDoc().category === "table" && !showRawArtifact() && parsedTable()}>
+                          {(tbl) => (
+                            <div style={{ overflow: "auto", "max-height": "320px", border: "1px solid var(--border-weak-base, rgba(128,128,128,0.25))", "border-radius": "4px" }}>
+                              <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "10.5px", "font-family": "monospace" }}>
+                                <thead>
+                                  <tr>
+                                    <For each={tbl().headers}>
+                                      {(hCell) => (
+                                        <th
+                                          style={{
+                                            "text-align": "left",
+                                            padding: "4px 6px",
+                                            "border-bottom": "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                            background: "rgba(128,128,128,0.12)",
+                                            "white-space": "nowrap",
+                                          }}
+                                        >
+                                          {hCell}
+                                        </th>
+                                      )}
+                                    </For>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  <For each={tbl().rows}>
+                                    {(rCells) => (
+                                      <tr>
+                                        <For each={rCells}>
+                                          {(cell) => (
+                                            <td
+                                              style={{
+                                                padding: "3px 6px",
+                                                "border-bottom": "1px solid var(--border-weak-base, rgba(128,128,128,0.16))",
+                                                "white-space": "nowrap",
+                                              }}
+                                            >
+                                              {cell}
+                                            </td>
+                                          )}
+                                        </For>
+                                      </tr>
+                                    )}
+                                  </For>
+                                </tbody>
+                              </table>
+                              <Show when={tbl().truncated}>
+                                <div style={{ padding: "4px 6px", "font-size": "10px", opacity: 0.75 }}>
+                                  Showing first 200 of {tbl().totalRows} rows.
+                                </div>
+                              </Show>
+                            </div>
+                          )}
+                        </Show>
+
+                        <Show when={loadedDoc().category === "report" && !showRawArtifact() && props.ui.Markdown}>
+                          <div style={{ "max-height": "360px", overflow: "auto", padding: "4px 2px", "font-size": "11.5px" }}>
+                            <props.ui.Markdown text={loadedDoc().content} />
+                          </div>
+                        </Show>
+
+                        <Show
+                          when={
+                            showRawArtifact() ||
+                            loadedDoc().category === "patch" ||
+                            loadedDoc().category === "log" ||
+                            loadedDoc().category === "data" ||
+                            (loadedDoc().category === "report" && !props.ui.Markdown)
+                          }
+                        >
+                          <pre style={{ ...monoPreStyle, "max-height": "360px" }}>{formattedDataText()}</pre>
+                        </Show>
+                      </>
+                    )}
+                  </Show>
+                </div>
+              </Show>
+            </>
+          );
+        })()}
+      </Show>
+
+      {/* TAB 4: DIAGNOSTICS (D0/D1 preserved) */}
       <Show when={viewTab() === "diagnostics"}>
         <div style={{ "font-size": "11.5px", opacity: 0.85 }}>
           Server: {props.serverName} ({props.serverId}) · Last poll: {snap()?.checkedAt || "—"}

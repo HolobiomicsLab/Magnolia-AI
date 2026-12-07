@@ -29,6 +29,14 @@ import {
   type PollWatchResult,
   type WatchActionResult,
 } from "./watch.js";
+import {
+  buildListArtifactsSpec,
+  buildReadArtifactSpec,
+  parseListArtifactsStdout,
+  parseReadArtifactStdout,
+  type ListArtifactsResult,
+  type ReadArtifactResult,
+} from "./artifacts.js";
 import { WatchPanel } from "./watch_panel.js";
 
 const WATCH_TAB_ID = "watch";
@@ -525,6 +533,142 @@ export default Plugin.define({
           25_000,
         );
       },
+
+      async listArtifacts(input, caller): Promise<ListArtifactsResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildListArtifactsSpec(target, {
+            lane: input.lane,
+            goalId: input.goalId,
+            workItemId: input.workItemId,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 12_000,
+          });
+          if (res.exitCode !== 0) {
+            return {
+              ok: false,
+              checkedAt: new Date().toISOString(),
+              lane: input.lane,
+              laneRoot: "",
+              message: res.stderr.trim() || `artifact list exited ${res.exitCode}`,
+              artifacts: [],
+            };
+          }
+          return parseListArtifactsStdout(res.stdout);
+        } catch (err) {
+          return {
+            ok: false,
+            checkedAt: new Date().toISOString(),
+            lane: input.lane,
+            laneRoot: "",
+            message: err instanceof Error ? err.message : String(err),
+            artifacts: [],
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async readArtifact(input, caller): Promise<ReadArtifactResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildReadArtifactSpec(target, {
+            lane: input.lane,
+            relPath: input.relPath,
+            maxBytes: input.maxBytes,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 15_000,
+          });
+          if (res.exitCode !== 0) {
+            return {
+              ok: false,
+              lane: input.lane,
+              relPath: input.relPath,
+              name: input.relPath.split("/").pop() || input.relPath,
+              ext: "",
+              category: "data",
+              mime: "text/plain",
+              encoding: "utf8",
+              content: "",
+              sizeBytes: 0,
+              truncated: false,
+              message: res.stderr.trim() || `artifact read exited ${res.exitCode}`,
+            };
+          }
+          return parseReadArtifactStdout(res.stdout);
+        } catch (err) {
+          return {
+            ok: false,
+            lane: input.lane,
+            relPath: input.relPath,
+            name: input.relPath.split("/").pop() || input.relPath,
+            ext: "",
+            category: "data",
+            mime: "text/plain",
+            encoding: "utf8",
+            content: "",
+            sizeBytes: 0,
+            truncated: false,
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async loadViewerAsset(input) {
+        if (input.asset !== "3dmol") {
+          return {
+            ok: false,
+            asset: input.asset,
+            script: "",
+            message: `Unknown viewer asset: ${input.asset}`,
+          };
+        }
+        try {
+          const fs = await import("node:fs/promises");
+          const path = await import("node:path");
+          const candidates = [
+            typeof __dirname === "string" ? path.resolve(__dirname, "../assets/3Dmol-min.js") : "",
+            typeof __dirname === "string" ? path.resolve(__dirname, "assets/3Dmol-min.js") : "",
+            path.resolve(process.cwd(), "assets/3Dmol-min.js"),
+          ].filter(Boolean);
+          for (const cand of candidates) {
+            try {
+              const script = await fs.readFile(cand, "utf8");
+              if (script.length > 0) {
+                return {
+                  ok: true,
+                  asset: "3dmol",
+                  script,
+                  message: `loaded ${cand} (${script.length} bytes)`,
+                };
+              }
+            } catch {
+              // try next candidate
+            }
+          }
+          return {
+            ok: false,
+            asset: "3dmol",
+            script: "",
+            message: `Bundled 3Dmol-min.js not found in: ${candidates.join(", ")}`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            asset: "3dmol",
+            script: "",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
     });
   },
 
@@ -866,11 +1010,11 @@ export default Plugin.define({
     ctx.add(Panel, {
       id: WATCH_TAB_ID,
       region: "side",
-      width: 440,
+      width: 520,
       list: (input) => (input.open.includes(WATCH_TAB_ID) ? [watchTab] : []),
       render: (props) => (
         <WatchPanel
-          ui={{ Button: ctx.ui.Button }}
+          ui={{ Button: ctx.ui.Button, Markdown: ctx.ui.Markdown }}
           t={(key) => ctx.t(key)}
           rootSignal={ctx.signal}
           bridge={bridge}

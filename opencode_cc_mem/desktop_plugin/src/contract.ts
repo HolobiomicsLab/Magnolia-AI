@@ -276,8 +276,82 @@ export const WatchActionOutput = Schema.Struct({
   payloadJson: Schema.String,
 });
 
-// D2 keeps the action surface narrow and typed per Safety Property G1:
+export const ArtifactCategory = Schema.Literals([
+  "structure",
+  "image",
+  "table",
+  "report",
+  "patch",
+  "log",
+  "data",
+]);
+
+export const ArtifactEncoding = Schema.Literals(["utf8", "base64"]);
+
+export const ArtifactEntry = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  relPath: Schema.String,
+  category: ArtifactCategory,
+  ext: Schema.String,
+  sizeBytes: Schema.Number,
+  modifiedAt: Schema.String,
+  source: Schema.Literals(["goal", "run", "lane"]),
+  runId: Schema.String,
+});
+
+export const ListArtifactsInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  goalId: Schema.optional(Schema.String),
+  workItemId: Schema.optional(Schema.String),
+});
+
+export const ListArtifactsOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  checkedAt: Schema.String,
+  lane: Schema.String,
+  laneRoot: Schema.String,
+  message: Schema.String,
+  artifacts: Schema.Array(ArtifactEntry),
+});
+
+export const ReadArtifactInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  relPath: Schema.String,
+  maxBytes: Schema.optional(Schema.Number),
+});
+
+export const ReadArtifactOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  lane: Schema.String,
+  relPath: Schema.String,
+  name: Schema.String,
+  ext: Schema.String,
+  category: ArtifactCategory,
+  mime: Schema.String,
+  encoding: ArtifactEncoding,
+  content: Schema.String,
+  sizeBytes: Schema.Number,
+  truncated: Schema.Boolean,
+  message: Schema.String,
+});
+
+export const LoadViewerAssetInput = Schema.Struct({
+  asset: Schema.Literals(["3dmol"]),
+});
+
+export const LoadViewerAssetOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  asset: Schema.String,
+  script: Schema.String,
+  message: Schema.String,
+});
+
+// D2/D3 keep the action surface narrow and typed per Safety Property G1:
 // only explicit human approval methods use the PTY wrapper (`requirePty: true`),
+// artifact reads stay strictly confined to the resolved lane directory,
 // and no generic caller-controlled CLI runner is exposed.
 export const MagnoliaBridgeIpc = Ipc.define({
   id: "magnolia.desktop.bridge",
@@ -317,6 +391,18 @@ export const MagnoliaBridgeIpc = Ipc.define({
     controlWorkItem: {
       input: ControlWorkItemInput,
       output: WatchActionOutput,
+    },
+    listArtifacts: {
+      input: ListArtifactsInput,
+      output: ListArtifactsOutput,
+    },
+    readArtifact: {
+      input: ReadArtifactInput,
+      output: ReadArtifactOutput,
+    },
+    loadViewerAsset: {
+      input: LoadViewerAssetInput,
+      output: LoadViewerAssetOutput,
     },
   },
 });
