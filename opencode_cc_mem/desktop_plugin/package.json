@@ -1,0 +1,38 @@
+{
+  "name": "magnolia-desktop-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenCode Desktop (v2.3.0) GUI plugin for Project Magnolia (Linux + Windows/WSL2)",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:gui": "vite build",
+    "build": "npm run typecheck && npm run build:server && npm run build:gui",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.3.0"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.50",
+    "effect": "4.1.0",
+    "electron": "^35.0.0",
+    "solid-js": "^1.9.17",
+    "typescript": "^5.8.2",
+    "vite": "^7.3.7",
+    "vite-plugin-solid": "^2.11.10"
+  }
+}

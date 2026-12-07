@@ -1,0 +1,1331 @@
+import { createEffect, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import type { HealthProbeResult, WorkspaceMode } from "./health.js";
+import type {
+  JobStatusFilter,
+  PollWatchResult,
+  WatchActionResult,
+  WatchGoalDetail,
+  WatchJobItem,
+  WatchPendingGoalApproval,
+} from "./watch.js";
+
+const WATCH_POLL_MS = 5_000;
+
+export interface WatchBridgeClient {
+  probeEnvironment(
+    input: { readonly serverId?: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly os: string;
+    readonly mode: string;
+    readonly sameMachine: boolean;
+    readonly frontAvailable: boolean;
+    readonly message: string;
+  }>;
+  runPtyGateSelfTest(
+    input: { readonly serverId?: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly detail: string;
+  }>;
+  pollWatch(
+    input: {
+      readonly serverId?: string;
+      readonly lane?: string;
+      readonly goalId?: string;
+      readonly statusFilter?: JobStatusFilter;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<PollWatchResult>;
+  approveGoalStep(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly goalId: string;
+      readonly round: number;
+      readonly step: "make" | "apply" | "rollback";
+      readonly nonce: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WatchActionResult>;
+  rejectGoalStep(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly goalId: string;
+      readonly round: number;
+      readonly step?: "make" | "apply" | "rollback";
+      readonly reason?: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WatchActionResult>;
+  controlGoal(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly goalId: string;
+      readonly action: "stop" | "resume";
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WatchActionResult>;
+  approveWorkItem(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly kind: "talk" | "change";
+      readonly workItemId: string;
+      readonly nonce: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WatchActionResult>;
+  controlWorkItem(
+    input: {
+      readonly serverId?: string;
+      readonly lane: string;
+      readonly workItemId: string;
+      readonly action: "stop" | "run" | "fetch";
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WatchActionResult>;
+}
+
+export interface WatchPanelProps {
+  readonly ui: {
+    readonly Button: any;
+  };
+  readonly t: (key: string) => string;
+  readonly rootSignal: AbortSignal;
+  readonly bridge: WatchBridgeClient;
+  readonly serverId: string;
+  readonly serverName: string;
+  readonly workspace: () => { readonly workspaceMode: WorkspaceMode; readonly workspaceLabel: string };
+  readonly modeBadgeStyle: (mode: WorkspaceMode) => Record<string, string | number>;
+  readonly health: () => HealthProbeResult | null;
+  readonly refreshingHealth: () => boolean;
+  readonly onRefreshHealth: () => void;
+  readonly combineSignals: (
+    a?: AbortSignal,
+    b?: AbortSignal,
+  ) => { readonly signal: AbortSignal; cleanup(): void };
+}
+
+type WatchViewTab = "watch" | "jobs" | "diagnostics";
+
+const cardStyle: Record<string, string | number> = {
+  padding: "9px 10px",
+  "border-radius": "6px",
+  border: "1px solid var(--border-weak-base, rgba(128,128,128,0.28))",
+  background: "var(--surface-raised-base, rgba(128,128,128,0.04))",
+  display: "flex",
+  "flex-direction": "column",
+  gap: "6px",
+};
+
+const monoPreStyle: Record<string, string | number> = {
+  "font-size": "11px",
+  "line-height": "1.35",
+  "white-space": "pre-wrap",
+  "word-break": "break-word",
+  "max-height": "190px",
+  overflow: "auto",
+  margin: 0,
+  padding: "7px",
+  "border-radius": "4px",
+  background: "rgba(0,0,0,0.14)",
+  border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+};
+
+function isTerminalPhase(phase: string): boolean {
+  return phase === "completed" || phase === "stopped" || phase === "killed";
+}
+
+function phaseBadgeStyle(phase: string): Record<string, string | number> {
+  let color = "#2563eb";
+  let bg = "rgba(37, 99, 235, 0.12)";
+  let border = "rgba(37, 99, 235, 0.38)";
+  if (phase === "completed") {
+    color = "#16a34a";
+    bg = "rgba(22, 163, 74, 0.12)";
+    border = "rgba(22, 163, 74, 0.38)";
+  } else if (phase.startsWith("waiting_") || phase === "candidate" || phase === "pending" || phase === "queued") {
+    color = "#d97706";
+    bg = "rgba(217, 119, 6, 0.12)";
+    border = "rgba(217, 119, 6, 0.42)";
+  } else if (phase === "stopped" || phase === "killed" || phase === "failed") {
+    color = "#dc2626";
+    bg = "rgba(220, 38, 38, 0.12)";
+    border = "rgba(220, 38, 38, 0.40)";
+  }
+  return {
+    display: "inline-flex",
+    "align-items": "center",
+    padding: "1px 7px",
+    "border-radius": "9999px",
+    "font-size": "10.5px",
+    "font-weight": 600,
+    color,
+    background: bg,
+    border: `1px solid ${border}`,
+    "white-space": "nowrap",
+  };
+}
+
+function BudgetBar(props: {
+  readonly label: string;
+  readonly used: number;
+  readonly cap: number;
+  readonly formatted: string;
+}) {
+  const pct = () => {
+    if (props.cap <= 0) return 0;
+    return Math.max(0, Math.min(100, (props.used / props.cap) * 100));
+  };
+  const barColor = () => {
+    const p = pct();
+    if (p >= 95) return "#dc2626";
+    if (p >= 80) return "#d97706";
+    return "#16a34a";
+  };
+  return (
+    <div style={{ display: "flex", "flex-direction": "column", gap: "2px", "font-size": "11px" }}>
+      <div style={{ display: "flex", "justify-content": "space-between", opacity: 0.9 }}>
+        <span>{props.label}</span>
+        <span style={{ "font-family": "monospace" }}>{props.formatted}</span>
+      </div>
+      <div
+        style={{
+          height: "5px",
+          "border-radius": "9999px",
+          background: "rgba(128,128,128,0.22)",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            width: `${pct().toFixed(1)}%`,
+            height: "100%",
+            background: barColor(),
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function WatchPanel(props: WatchPanelProps) {
+  const [viewTab, setViewTab] = createSignal<WatchViewTab>("watch");
+  const [selectedLane, setSelectedLane] = createSignal<string>("");
+  const [selectedGoalId, setSelectedGoalId] = createSignal<string>("");
+  const [statusFilter, setStatusFilter] = createSignal<JobStatusFilter>("all");
+  const [autoPoll, setAutoPoll] = createSignal(true);
+
+  const [snapshot, setSnapshot] = createSignal<PollWatchResult | null>(null);
+  const [pollingWatch, setPollingWatch] = createSignal(false);
+  const [watchError, setWatchError] = createSignal("");
+
+  const [actionBusy, setActionBusy] = createSignal(false);
+  const [actionNotice, setActionNotice] = createSignal<{ readonly ok: boolean; readonly text: string } | null>(null);
+  const [rejectReason, setRejectReason] = createSignal("");
+  const [logSource, setLogSource] = createSignal<"driver" | "test">("driver");
+  const [fetchedDetail, setFetchedDetail] = createSignal<{ readonly workItemId: string; readonly json: string } | null>(null);
+
+  const [probe, setProbe] = createSignal<string>("Not probed yet");
+  const [gate, setGate] = createSignal<string>("Not tested yet");
+  const [probing, setProbing] = createSignal(false);
+  const [testing, setTesting] = createSignal(false);
+
+  const pollInFlight = new Set<AbortController>();
+  const actionInFlight = new Set<AbortController>();
+  let watchSeq = 0;
+
+  const abortPolls = () => {
+    for (const controller of pollInFlight) {
+      controller.abort();
+    }
+    pollInFlight.clear();
+  };
+
+  const abortAllInFlight = () => {
+    abortPolls();
+    for (const controller of actionInFlight) {
+      controller.abort();
+    }
+    actionInFlight.clear();
+  };
+
+  const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
+    !props.rootSignal.aborted &&
+    !controller.signal.aborted &&
+    props.serverId === serverId;
+
+  const refreshWatch = async (opts: { readonly force?: boolean } = {}) => {
+    if (!opts.force && pollInFlight.size > 0) return;
+    if (opts.force) {
+      abortPolls();
+    }
+    const mySeq = ++watchSeq;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    pollInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setPollingWatch(true);
+    try {
+      const res = await props.bridge.pollWatch(
+        {
+          serverId,
+          lane: selectedLane() || undefined,
+          goalId: selectedGoalId() || undefined,
+          statusFilter: statusFilter(),
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId) || mySeq !== watchSeq) return;
+      setSnapshot(res);
+      setWatchError("");
+      if (!selectedLane() && res.selectedLane) {
+        setSelectedLane(res.selectedLane);
+      }
+      if (res.activeGoal && !selectedGoalId()) {
+        setSelectedGoalId(res.activeGoal.goalId);
+      }
+    } catch (err) {
+      if (isCurrentRun(controller, serverId) && mySeq === watchSeq) {
+        setWatchError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      combined.cleanup();
+      pollInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setPollingWatch(pollInFlight.size > 0);
+      }
+    }
+  };
+
+  createEffect(() => {
+    void props.serverId;
+    untrack(() => {
+      watchSeq += 1;
+      abortAllInFlight();
+      setSnapshot(null);
+      setWatchError("");
+      setPollingWatch(false);
+      setActionNotice(null);
+      setFetchedDetail(null);
+      setSelectedLane("");
+      setSelectedGoalId("");
+      setProbe("Not probed yet");
+      setGate("Not tested yet");
+      setProbing(false);
+      setTesting(false);
+      void refreshWatch({ force: true });
+    });
+  });
+
+  const pollTimer = setInterval(() => {
+    if (!autoPoll() || props.rootSignal.aborted) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    void refreshWatch();
+  }, WATCH_POLL_MS);
+  if (typeof pollTimer === "object" && "unref" in pollTimer) {
+    pollTimer.unref();
+  }
+
+  onCleanup(() => {
+    watchSeq += 1;
+    clearInterval(pollTimer);
+    abortAllInFlight();
+  });
+
+  const runAction = async (
+    label: string,
+    fn: (signal: AbortSignal) => Promise<WatchActionResult>,
+    onSuccess?: (res: WatchActionResult) => void,
+  ) => {
+    if (actionBusy()) return;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setActionBusy(true);
+    try {
+      const res = await fn(combined.signal);
+      if (!isCurrentRun(controller, serverId)) return;
+      setActionNotice({
+        ok: res.ok,
+        text: res.ok
+          ? `${label}: ${res.message}${res.usedPty ? " (PTY verified)" : ""}`
+          : `${label} refused (${res.exitCode}): ${res.message}`,
+      });
+      if (res.ok && onSuccess) {
+        onSuccess(res);
+      }
+      await refreshWatch({ force: true });
+    } catch (err) {
+      if (isCurrentRun(controller, serverId)) {
+        setActionNotice({
+          ok: false,
+          text: `${label} error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setActionBusy(actionInFlight.size > 0);
+      }
+    }
+  };
+
+  const runProbe = async () => {
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setProbing(true);
+    try {
+      const res = await props.bridge.probeEnvironment(
+        { serverId },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId)) return;
+      setProbe(
+        res.ok
+          ? `os=${res.os} mode=${res.mode} sameMachine=${res.sameMachine} front=${res.frontAvailable} (${res.message})`
+          : `Probe failed: ${res.message}`,
+      );
+    } catch (err) {
+      if (isCurrentRun(controller, serverId)) {
+        setProbe(`Probe error: ${String(err)}`);
+      }
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (isCurrentRun(controller, serverId)) {
+        setProbing(false);
+      }
+    }
+  };
+
+  const runGate = async () => {
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setTesting(true);
+    try {
+      const res = await props.bridge.runPtyGateSelfTest(
+        { serverId },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId)) return;
+      setGate(res.ok ? `PASS (${res.detail})` : `FAIL (${res.detail})`);
+    } catch (err) {
+      if (isCurrentRun(controller, serverId)) {
+        setGate(`Gate error: ${String(err)}`);
+      }
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (isCurrentRun(controller, serverId)) {
+        setTesting(false);
+      }
+    }
+  };
+
+  const ws = () => props.workspace();
+  const h = () => props.health();
+  const snap = () => snapshot();
+  const goal = (): WatchGoalDetail | null => snap()?.activeGoal ?? null;
+
+  const standalonePendingJobs = () =>
+    (snap()?.jobs ?? []).filter((j) => Boolean(j.pendingNonce) && !j.goalId);
+
+  const tabButtonStyle = (tab: WatchViewTab): Record<string, string | number> => ({
+    padding: "4px 9px",
+    "border-radius": "5px",
+    "font-size": "11.5px",
+    "font-weight": viewTab() === tab ? 600 : 500,
+    border:
+      viewTab() === tab
+        ? "1px solid var(--border-strong-base, rgba(128,128,128,0.5))"
+        : "1px solid transparent",
+    background:
+      viewTab() === tab ? "rgba(128,128,128,0.16)" : "transparent",
+    cursor: "pointer",
+  });
+
+  const renderPendingGoalCard = (p: WatchPendingGoalApproval, activeGoal: WatchGoalDetail) => {
+    const remRounds = Math.max(0, activeGoal.budgetCaps.maxRounds - activeGoal.round);
+    const remCost = Math.max(0, activeGoal.budgetCaps.maxCostUsd - activeGoal.budgetUsed.costUsd);
+    const remTokens = Math.max(0, activeGoal.budgetCaps.maxTokens - activeGoal.budgetUsed.tokens);
+    return (
+      <div
+        style={{
+          ...cardStyle,
+          border: "1px solid rgba(217, 119, 6, 0.55)",
+          background: "rgba(217, 119, 6, 0.08)",
+        }}
+      >
+        <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+          <span style={{ "font-weight": 700, "font-size": "12px", color: "#d97706" }}>
+            APPROVAL REQUIRED · Round {p.round} · {p.step.toUpperCase()}
+          </span>
+          <span style={{ "font-family": "monospace", "font-size": "11px" }}>{p.workItem}</span>
+        </div>
+        <div style={{ "font-size": "11px", display: "flex", "flex-direction": "column", gap: "2px" }}>
+          <div>
+            <strong>Lane:</strong> {p.lane} · <strong>Hash:</strong>{" "}
+            <span title={p.contentHash} style={{ "font-family": "monospace" }}>
+              {p.contentHash.slice(0, 16)}…
+            </span>
+          </div>
+          <div>
+            <strong>Targets:</strong>{" "}
+            <span style={{ "font-family": "monospace" }}>
+              {p.targets.length > 0 ? p.targets.join(", ") : "(none listed)"}
+            </span>
+          </div>
+          <Show when={p.verify.length > 0}>
+            <div>
+              <strong>Verify:</strong>{" "}
+              <span style={{ "font-family": "monospace" }}>{p.verify.join(" ")}</span>
+            </div>
+          </Show>
+          <div style={{ opacity: 0.85 }}>
+            <strong>Remaining budget:</strong> {remRounds} rounds · {remTokens.toLocaleString()} tok · $
+            {remCost.toFixed(2)}
+          </div>
+        </div>
+        <Show when={p.requestSummary}>
+          <pre style={monoPreStyle}>{p.requestSummary}</pre>
+        </Show>
+        <Show when={p.patchPreview}>
+          <div style={{ "font-size": "10.5px", "font-weight": 600 }}>
+            Patch Preview {p.patchTruncated ? "(truncated to 12 KB)" : ""}
+          </div>
+          <pre style={monoPreStyle}>{p.patchPreview}</pre>
+        </Show>
+        <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+          <input
+            type="text"
+            placeholder="Optional rejection reason…"
+            value={rejectReason()}
+            onInput={(e: Event) => setRejectReason((e.target as HTMLInputElement).value)}
+            style={{
+              flex: "1 1 130px",
+              "min-width": "110px",
+              padding: "4px 6px",
+              "font-size": "11px",
+              "border-radius": "4px",
+              border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+              background: "transparent",
+              color: "inherit",
+            }}
+          />
+          <props.ui.Button
+            size="small"
+            variant="ghost"
+            busy={actionBusy()}
+            onClick={() =>
+              void runAction(
+                `Reject ${p.step}`,
+                (signal) =>
+                  props.bridge.rejectGoalStep(
+                    {
+                      serverId: props.serverId,
+                      lane: p.lane,
+                      goalId: p.goalId,
+                      round: p.round,
+                      step: p.step,
+                      reason: rejectReason(),
+                    },
+                    { signal },
+                  ),
+                () => setRejectReason(""),
+              )
+            }
+          >
+            Reject
+          </props.ui.Button>
+          <props.ui.Button
+            size="small"
+            variant="contrast"
+            busy={actionBusy()}
+            onClick={() =>
+              void runAction(`Approve ${p.step}`, (signal) =>
+                props.bridge.approveGoalStep(
+                  {
+                    serverId: props.serverId,
+                    lane: p.lane,
+                    goalId: p.goalId,
+                    round: p.round,
+                    step: p.step,
+                    nonce: p.nonce,
+                  },
+                  { signal },
+                ),
+              )
+            }
+          >
+            Approve (PTY)
+          </props.ui.Button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderPendingJobCard = (j: WatchJobItem, lane: string) => (
+    <div
+      style={{
+        ...cardStyle,
+        border: "1px solid rgba(217, 119, 6, 0.55)",
+        background: "rgba(217, 119, 6, 0.08)",
+      }}
+    >
+      <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
+        <span style={{ "font-weight": 700, "font-size": "11.5px", color: "#d97706" }}>
+          APPROVAL REQUIRED · {j.protocol}
+        </span>
+        <span style={{ "font-family": "monospace", "font-size": "11px" }}>{j.workItemId}</span>
+      </div>
+      <div style={{ "font-size": "11px" }}>
+        <strong>Lane:</strong> {lane} · <strong>Hash:</strong>{" "}
+        <span title={j.contentHash} style={{ "font-family": "monospace" }}>
+          {j.contentHash.slice(0, 16)}…
+        </span>
+      </div>
+      <Show when={j.targets.length > 0}>
+        <div style={{ "font-size": "11px" }}>
+          <strong>Targets:</strong> <span style={{ "font-family": "monospace" }}>{j.targets.join(", ")}</span>
+        </div>
+      </Show>
+      <Show when={j.patchPreview}>
+        <pre style={monoPreStyle}>{j.patchPreview}</pre>
+      </Show>
+      <div style={{ display: "flex", gap: "6px", "justify-content": "flex-end" }}>
+        <Show when={j.kind === "change"}>
+          <props.ui.Button
+            size="small"
+            variant="ghost"
+            busy={actionBusy()}
+            onClick={() =>
+              void runAction(`Stop ${j.workItemId}`, (signal) =>
+                props.bridge.controlWorkItem(
+                  {
+                    serverId: props.serverId,
+                    lane,
+                    workItemId: j.workItemId,
+                    action: "stop",
+                  },
+                  { signal },
+                ),
+              )
+            }
+          >
+            Stop
+          </props.ui.Button>
+        </Show>
+        <props.ui.Button
+          size="small"
+          variant="contrast"
+          busy={actionBusy()}
+          onClick={() =>
+            void runAction(`Approve ${j.workItemId}`, (signal) =>
+              props.bridge.approveWorkItem(
+                {
+                  serverId: props.serverId,
+                  lane,
+                  kind: j.kind,
+                  workItemId: j.workItemId,
+                  nonce: j.pendingNonce || "",
+                },
+                { signal },
+              ),
+            )
+          }
+        >
+          Approve (PTY)
+        </props.ui.Button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      style={{
+        padding: "10px 12px",
+        display: "flex",
+        "flex-direction": "column",
+        gap: "8px",
+        "font-size": "12px",
+      }}
+    >
+      {/* Panel header */}
+      <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "6px" }}>
+        <div style={{ display: "flex", "align-items": "center", gap: "6px", "min-width": 0 }}>
+          <strong>{props.t("panel.title")}</strong>
+          <span style={props.modeBadgeStyle(ws().workspaceMode)}>
+            {ws().workspaceLabel}
+          </span>
+        </div>
+        <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
+          <button
+            type="button"
+            onClick={() => setAutoPoll((v) => !v)}
+            style={{
+              padding: "2px 6px",
+              "border-radius": "4px",
+              "font-size": "10.5px",
+              border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+              background: autoPoll() ? "rgba(22,163,74,0.12)" : "transparent",
+              color: "inherit",
+              cursor: "pointer",
+            }}
+            title="Toggle 5-second automatic Watch polling"
+          >
+            {autoPoll() ? "Auto 5s" : "Paused"}
+          </button>
+          <props.ui.Button
+            size="small"
+            variant="ghost"
+            busy={pollingWatch()}
+            onClick={() => void refreshWatch({ force: true })}
+          >
+            Refresh
+          </props.ui.Button>
+        </div>
+      </div>
+
+      {/* View tabs */}
+      <div style={{ display: "flex", gap: "4px", "border-bottom": "1px solid var(--border-weak-base, rgba(128,128,128,0.22))", "padding-bottom": "6px" }}>
+        <button type="button" style={tabButtonStyle("watch")} onClick={() => setViewTab("watch")}>
+          Watch
+          <Show when={(snap()?.pendingCount ?? 0) > 0}>
+            <span
+              style={{
+                "margin-left": "5px",
+                padding: "0 5px",
+                "border-radius": "9999px",
+                background: "#d97706",
+                color: "#fff",
+                "font-size": "10px",
+              }}
+            >
+              {snap()?.pendingCount}
+            </span>
+          </Show>
+        </button>
+        <button type="button" style={tabButtonStyle("jobs")} onClick={() => setViewTab("jobs")}>
+          Jobs & Rounds ({snap()?.totalJobs ?? 0})
+        </button>
+        <button type="button" style={tabButtonStyle("diagnostics")} onClick={() => setViewTab("diagnostics")}>
+          Diagnostics
+        </button>
+      </div>
+
+      {/* Lane & Goal selectors (when front is available) */}
+      <Show when={snap()?.frontAvailable && (snap()?.lanes.length ?? 0) > 0}>
+        <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+          <select
+            aria-label="Magnolia lane"
+            value={selectedLane() || snap()?.selectedLane || ""}
+            onChange={(e: Event) => {
+              const nextLane = (e.target as HTMLSelectElement).value;
+              setSelectedLane(nextLane);
+              setSelectedGoalId("");
+              setFetchedDetail(null);
+              void refreshWatch({ force: true });
+            }}
+            style={{
+              flex: "1 1 110px",
+              padding: "3px 6px",
+              "font-size": "11px",
+              "border-radius": "4px",
+              border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+              background: "transparent",
+              color: "inherit",
+            }}
+          >
+            <For each={snap()?.lanes ?? []}>
+              {(lane) => (
+                <option value={lane.name}>
+                  lane: {lane.name}
+                  {lane.goalCount > 0 ? ` (${lane.goalCount} goals)` : ""}
+                  {lane.pendingCount > 0 ? ` (${lane.pendingCount} pending)` : ""}
+                  {lane.loopRunning ? " [live]" : ""}
+                </option>
+              )}
+            </For>
+          </select>
+          <Show when={(snap()?.goals.length ?? 0) > 0}>
+            <select
+              aria-label="Magnolia goal"
+              value={selectedGoalId() || goal()?.goalId || ""}
+              onChange={(e: Event) => {
+                setSelectedGoalId((e.target as HTMLSelectElement).value);
+                void refreshWatch({ force: true });
+              }}
+              style={{
+                flex: "1 1 150px",
+                padding: "3px 6px",
+                "font-size": "11px",
+                "border-radius": "4px",
+                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                background: "transparent",
+                color: "inherit",
+              }}
+            >
+              <For each={snap()?.goals ?? []}>
+                {(g) => (
+                  <option value={g.goalId}>
+                    {g.goalId} [{g.phase}]
+                  </option>
+                )}
+              </For>
+            </select>
+          </Show>
+        </div>
+      </Show>
+
+      {/* Action / Poll notices */}
+      <Show when={actionNotice()}>
+        {(notice) => (
+          <div
+            style={{
+              padding: "6px 8px",
+              "border-radius": "5px",
+              "font-size": "11px",
+              border: notice().ok ? "1px solid rgba(22,163,74,0.45)" : "1px solid rgba(220,38,38,0.5)",
+              background: notice().ok ? "rgba(22,163,74,0.10)" : "rgba(220,38,38,0.10)",
+              display: "flex",
+              "justify-content": "space-between",
+              gap: "8px",
+            }}
+          >
+            <span>{notice().text}</span>
+            <button
+              type="button"
+              onClick={() => setActionNotice(null)}
+              style={{ border: "none", background: "transparent", cursor: "pointer", color: "inherit" }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </Show>
+
+      <Show when={watchError()}>
+        <div style={{ "font-size": "11px", color: "#dc2626" }}>Watch poll error: {watchError()}</div>
+      </Show>
+      <Show when={snap()?.goalError}>
+        <div style={{ "font-size": "11px", color: "#dc2626" }}>{snap()?.goalError}</div>
+      </Show>
+
+      {/* TAB 1: WATCH */}
+      <Show when={viewTab() === "watch"}>
+        <Show
+          when={snap()}
+          fallback={
+            <div style={cardStyle}>
+              <strong>Loading Magnolia Watch…</strong>
+              <span style={{ "font-size": "11px", opacity: 0.8 }}>
+                Querying lanes, goal runs, and pending approvals.
+              </span>
+            </div>
+          }
+        >
+        <Show
+          when={snap()?.ok !== false && snap()?.frontAvailable !== false}
+          fallback={
+            <div style={cardStyle}>
+              <strong>
+                {snap()?.ok === false
+                  ? "Watch poll failed"
+                  : "Front CLI not available in current repoRoot"}
+              </strong>
+              <span style={{ "font-size": "11px", opacity: 0.8 }}>
+                {snap()?.message || "Point magnolia-desktop --repo-root to the Magnolia goal-mode tree (router_runner/front.py)."}
+              </span>
+            </div>
+          }
+        >
+          <Show when={goal() && goal()!.pending}>
+            {(p) => renderPendingGoalCard(p(), goal()!)}
+          </Show>
+
+          <For each={standalonePendingJobs()}>
+            {(j) => renderPendingJobCard(j, snap()?.selectedLane || selectedLane())}
+          </For>
+
+          <Show
+            when={goal()}
+            fallback={
+              <div style={cardStyle}>
+                <strong>No Goal Stores in Lane</strong>
+                <span style={{ "font-size": "11px", opacity: 0.8 }}>
+                  {snap()?.message || "Select a lane with goal runs or start one via front goal start."}
+                </span>
+              </div>
+            }
+          >
+            {(g) => (
+              <>
+                <div style={cardStyle}>
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                    <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                      <strong style={{ "font-family": "monospace" }}>{g().goalId}</strong>
+                      <span style={phaseBadgeStyle(g().phase)}>{g().phase}</span>
+                      <Show when={g().stopped}>
+                        <span style={phaseBadgeStyle("stopped")}>STOP</span>
+                      </Show>
+                    </div>
+                    <div style={{ display: "flex", gap: "4px" }}>
+                      <Show when={!isTerminalPhase(g().phase) && !g().stopped}>
+                        <button
+                          type="button"
+                          disabled={actionBusy()}
+                          onClick={() =>
+                            void runAction(`STOP ${g().goalId}`, (signal) =>
+                              props.bridge.controlGoal(
+                                {
+                                  serverId: props.serverId,
+                                  lane: snap()?.selectedLane || selectedLane(),
+                                  goalId: g().goalId,
+                                  action: "stop",
+                                },
+                                { signal },
+                              ),
+                            )
+                          }
+                          style={{
+                            padding: "2px 8px",
+                            "border-radius": "4px",
+                            "font-size": "11px",
+                            "font-weight": 700,
+                            border: "1px solid rgba(220,38,38,0.6)",
+                            background: "rgba(220,38,38,0.16)",
+                            color: "#dc2626",
+                            cursor: "pointer",
+                          }}
+                        >
+                          STOP
+                        </button>
+                      </Show>
+                      <Show when={!isTerminalPhase(g().phase) && !g().stopped && !g().pending}>
+                        <props.ui.Button
+                          size="small"
+                          variant="ghost"
+                          busy={actionBusy()}
+                          onClick={() =>
+                            void runAction(`Resume ${g().goalId}`, (signal) =>
+                              props.bridge.controlGoal(
+                                {
+                                  serverId: props.serverId,
+                                  lane: snap()?.selectedLane || selectedLane(),
+                                  goalId: g().goalId,
+                                  action: "resume",
+                                },
+                                { signal },
+                              ),
+                            )
+                          }
+                        >
+                          Resume
+                        </props.ui.Button>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <Show when={g().goalText}>
+                    <div style={{ "font-size": "11.5px", opacity: 0.92 }}>{g().goalText}</div>
+                  </Show>
+
+                  <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "font-size": "11px", opacity: 0.9 }}>
+                    <span>
+                      <strong>Round:</strong> {g().round} / {g().budgetCaps.maxRounds}
+                    </span>
+                    <Show when={g().metric}>
+                      {(m) => (
+                        <span>
+                          <strong>{m().name}:</strong> {m().value ?? "—"} (target {m().target ?? "—"} {m().direction})
+                        </span>
+                      )}
+                    </Show>
+                    <span>
+                      <strong>Best:</strong> {g().bestScore ?? "—"}
+                      {g().bestRound !== null ? ` (@R${g().bestRound})` : ""}
+                      {g().filesAtBest ? " · files at best" : ""}
+                    </span>
+                  </div>
+
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "5px", "margin-top": "2px" }}>
+                    <BudgetBar
+                      label="Rounds"
+                      used={g().round}
+                      cap={g().budgetCaps.maxRounds}
+                      formatted={`${g().round} / ${g().budgetCaps.maxRounds}`}
+                    />
+                    <BudgetBar
+                      label="Tokens"
+                      used={g().budgetUsed.tokens}
+                      cap={g().budgetCaps.maxTokens}
+                      formatted={`${g().budgetUsed.tokens.toLocaleString()} / ${g().budgetCaps.maxTokens.toLocaleString()}`}
+                    />
+                    <BudgetBar
+                      label="Cost"
+                      used={g().budgetUsed.costUsd}
+                      cap={g().budgetCaps.maxCostUsd}
+                      formatted={`$${g().budgetUsed.costUsd.toFixed(3)} / $${g().budgetCaps.maxCostUsd.toFixed(2)}`}
+                    />
+                    <BudgetBar
+                      label="Wall (min)"
+                      used={g().budgetUsed.wallMinutes}
+                      cap={g().budgetCaps.maxWallMinutes}
+                      formatted={`${g().budgetUsed.wallMinutes.toFixed(1)} / ${g().budgetCaps.maxWallMinutes}`}
+                    />
+                    <BudgetBar
+                      label="Jobs"
+                      used={g().budgetUsed.jobs}
+                      cap={g().budgetCaps.maxJobs}
+                      formatted={`${g().budgetUsed.jobs} / ${g().budgetCaps.maxJobs}`}
+                    />
+                  </div>
+
+                  <div style={{ "font-size": "10.5px", opacity: 0.78, display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+                    <span>No-progress: {g().counters.noProgressRounds}/{g().killCaps.noProgressRounds}</span>
+                    <span>Repeated-fail: {g().counters.repeatedFailures}/{g().killCaps.repeatedFailures}</span>
+                    <span>Goal-test-fail: {g().counters.goalTestFailures}/{g().killCaps.goalTestFailures}</span>
+                  </div>
+                </div>
+
+                {/* Driver & Goal-Test Logs */}
+                <div style={cardStyle}>
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
+                    <strong style={{ "font-size": "11.5px" }}>Log Tail</strong>
+                    <div style={{ display: "flex", gap: "4px" }}>
+                      <button
+                        type="button"
+                        onClick={() => setLogSource("driver")}
+                        style={{
+                          padding: "1px 6px",
+                          "font-size": "10.5px",
+                          "border-radius": "4px",
+                          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                          background: logSource() === "driver" ? "rgba(128,128,128,0.2)" : "transparent",
+                          color: "inherit",
+                          cursor: "pointer",
+                        }}
+                      >
+                        driver.log
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLogSource("test")}
+                        style={{
+                          padding: "1px 6px",
+                          "font-size": "10.5px",
+                          "border-radius": "4px",
+                          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                          background: logSource() === "test" ? "rgba(128,128,128,0.2)" : "transparent",
+                          color: "inherit",
+                          cursor: "pointer",
+                        }}
+                      >
+                        goal-test
+                      </button>
+                    </div>
+                  </div>
+                  <pre style={monoPreStyle}>
+                    {logSource() === "driver"
+                      ? g().driverLogTail || "(driver.log empty or not created yet)"
+                      : g().testLogTail || "(no goal-test stdout/stderr logs yet)"}
+                  </pre>
+                </div>
+              </>
+            )}
+          </Show>
+        </Show>
+        </Show>
+      </Show>
+
+      {/* TAB 2: JOBS & ROUNDS */}
+      <Show when={viewTab() === "jobs"}>
+        <div style={cardStyle}>
+          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+            <strong>Change Jobs ({snap()?.jobs.length ?? 0} / {snap()?.totalJobs ?? 0})</strong>
+            <select
+              aria-label="Job status filter"
+              value={statusFilter()}
+              onChange={(e: Event) => {
+                setStatusFilter((e.target as HTMLSelectElement).value as JobStatusFilter);
+                void refreshWatch({ force: true });
+              }}
+              style={{
+                padding: "2px 6px",
+                "font-size": "11px",
+                "border-radius": "4px",
+                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                background: "transparent",
+                color: "inherit",
+              }}
+            >
+              <option value="all">All statuses</option>
+              <option value="pending">Pending approval</option>
+              <option value="active">Queued / Running</option>
+              <option value="completed">Completed</option>
+              <option value="ended_error">Stopped / Failed</option>
+            </select>
+          </div>
+
+          <Show
+            when={(snap()?.jobs.length ?? 0) > 0}
+            fallback={<div style={{ "font-size": "11px", opacity: 0.75 }}>No jobs matching filter.</div>}
+          >
+            <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
+              <For each={snap()?.jobs ?? []}>
+                {(j) => {
+                  const lane = snap()?.selectedLane || selectedLane();
+                  return (
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        "border-radius": "4px",
+                        border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                        display: "flex",
+                        "flex-direction": "column",
+                        gap: "4px",
+                        "font-size": "11px",
+                      }}
+                    >
+                      <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                        <span style={{ "font-family": "monospace", "font-weight": 600 }}>
+                          {j.workItemId} · {j.protocol}
+                        </span>
+                        <span style={phaseBadgeStyle(j.outcome || j.state)}>{j.outcome || j.state}</span>
+                      </div>
+                      <Show when={j.targets.length > 0}>
+                        <div style={{ opacity: 0.85, "font-family": "monospace" }}>{j.targets.join(", ")}</div>
+                      </Show>
+                      <Show when={j.goalId}>
+                        <div style={{ opacity: 0.85, "font-size": "10.5px" }}>
+                          Goal: <span style={{ "font-family": "monospace" }}>{j.goalId}</span>
+                        </div>
+                      </Show>
+                      <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "center" }}>
+                        <Show when={j.goalId}>
+                          <props.ui.Button
+                            size="small"
+                            variant={j.pendingNonce ? "contrast" : "neutral"}
+                            onClick={() => {
+                              setSelectedGoalId(j.goalId || "");
+                              setViewTab("watch");
+                              void refreshWatch({ force: true });
+                            }}
+                          >
+                            {j.pendingNonce ? "Review in Watch ->" : "Inspect Goal ->"}
+                          </props.ui.Button>
+                        </Show>
+                        <Show when={!j.goalId && j.pendingNonce}>
+                          <props.ui.Button
+                            size="small"
+                            variant="contrast"
+                            busy={actionBusy()}
+                            onClick={() =>
+                              void runAction(`Approve ${j.workItemId}`, (signal) =>
+                                props.bridge.approveWorkItem(
+                                  {
+                                    serverId: props.serverId,
+                                    lane,
+                                    kind: j.kind,
+                                    workItemId: j.workItemId,
+                                    nonce: j.pendingNonce || "",
+                                  },
+                                  { signal },
+                                ),
+                              )
+                            }
+                          >
+                            Approve (PTY)
+                          </props.ui.Button>
+                        </Show>
+                        <Show when={!j.goalId && j.kind === "change" && j.state === "queued"}>
+                          <props.ui.Button
+                            size="small"
+                            variant="neutral"
+                            busy={actionBusy()}
+                            onClick={() =>
+                              void runAction(`Run ${j.workItemId}`, (signal) =>
+                                props.bridge.controlWorkItem(
+                                  { serverId: props.serverId, lane, workItemId: j.workItemId, action: "run" },
+                                  { signal },
+                                ),
+                              )
+                            }
+                          >
+                            Run
+                          </props.ui.Button>
+                        </Show>
+                        <Show when={!j.goalId && j.kind === "change" && (j.state === "candidate" || j.state === "pending" || j.state === "waiting_human" || j.state === "queued" || j.state === "running")}>
+                          <props.ui.Button
+                            size="small"
+                            variant="ghost"
+                            busy={actionBusy()}
+                            onClick={() =>
+                              void runAction(`Cancel ${j.workItemId}`, (signal) =>
+                                props.bridge.controlWorkItem(
+                                  { serverId: props.serverId, lane, workItemId: j.workItemId, action: "stop" },
+                                  { signal },
+                                ),
+                              )
+                            }
+                          >
+                            Cancel
+                          </props.ui.Button>
+                        </Show>
+                        <Show when={j.kind === "change"}>
+                          <props.ui.Button
+                            size="small"
+                            variant="ghost"
+                            busy={actionBusy()}
+                            onClick={() =>
+                              void runAction(
+                                `Fetch ${j.workItemId}`,
+                                (signal) =>
+                                  props.bridge.controlWorkItem(
+                                    { serverId: props.serverId, lane, workItemId: j.workItemId, action: "fetch" },
+                                    { signal },
+                                  ),
+                                (res) =>
+                                  setFetchedDetail({
+                                    workItemId: j.workItemId,
+                                    json: res.payloadJson || j.logTail || "(no receipt)",
+                                  }),
+                              )
+                            }
+                          >
+                            Fetch
+                          </props.ui.Button>
+                        </Show>
+                      </div>
+                      <Show when={fetchedDetail()?.workItemId === j.workItemId}>
+                        <pre style={monoPreStyle}>{fetchedDetail()?.json}</pre>
+                        <Show when={j.patchPreview}>
+                          <pre style={monoPreStyle}>{j.patchPreview}</pre>
+                        </Show>
+                        <Show when={j.logTail}>
+                          <pre style={monoPreStyle}>{j.logTail}</pre>
+                        </Show>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </div>
+
+        <Show when={goal()}>
+          {(g) => (
+            <>
+              <div style={cardStyle}>
+                <strong>Rounds History ({g().rounds.length})</strong>
+                <Show
+                  when={g().rounds.length > 0}
+                  fallback={<div style={{ "font-size": "11px", opacity: 0.75 }}>No recorded rounds yet.</div>}
+                >
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+                    <For each={g().rounds}>
+                      {(r) => (
+                        <div
+                          style={{
+                            padding: "5px 7px",
+                            "border-radius": "4px",
+                            border: "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                            "font-size": "11px",
+                            display: "flex",
+                            "flex-direction": "column",
+                            gap: "2px",
+                          }}
+                        >
+                          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
+                            <strong>Round {r.round}</strong>
+                            <span style={phaseBadgeStyle(r.kill ? "killed" : r.decision || "continue")}>
+                              {r.kill ? `kill: ${r.kill}` : r.decision || "recorded"}
+                            </span>
+                          </div>
+                          <div style={{ opacity: 0.88 }}>
+                            Score: {r.metricValue ?? "—"} (exit {r.goalTestExit ?? "—"}) · Tokens {r.tokens.toLocaleString()} · Jobs {r.jobs}
+                          </div>
+                          <Show when={r.make || r.apply || r.rollback}>
+                            <div style={{ "font-family": "monospace", "font-size": "10.5px", opacity: 0.8 }}>
+                              {r.make ? `make:${r.make.workItem}(${r.make.outcome})` : ""}
+                              {r.apply ? ` apply:${r.apply.workItem}(${r.apply.outcome})` : ""}
+                              {r.rollback ? ` rb:${r.rollback.workItem}(${r.rollback.outcome})` : ""}
+                            </div>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+
+              <Show when={g().killLedger.length > 0}>
+                <div style={{ ...cardStyle, border: "1px solid rgba(220, 38, 38, 0.45)" }}>
+                  <strong style={{ color: "#dc2626" }}>Kill Ledger ({g().killLedger.length})</strong>
+                  <For each={g().killLedger}>
+                    {(k) => (
+                      <div style={{ "font-size": "11px" }}>
+                        <strong>R{k.round} · {k.rule}:</strong> {k.condition} ({k.evidence})
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </>
+          )}
+        </Show>
+      </Show>
+
+      {/* TAB 3: DIAGNOSTICS (D0/D1 preserved) */}
+      <Show when={viewTab() === "diagnostics"}>
+        <div style={{ "font-size": "11.5px", opacity: 0.85 }}>
+          Server: {props.serverName} ({props.serverId}) · Last poll: {snap()?.checkedAt || "—"}
+        </div>
+        <div style={cardStyle}>
+          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
+            <strong>Subsystems</strong>
+            <props.ui.Button
+              size="small"
+              variant="ghost"
+              busy={props.refreshingHealth()}
+              onClick={props.onRefreshHealth}
+            >
+              Refresh
+            </props.ui.Button>
+          </div>
+          <div style={{ "font-size": "11px" }}>Tools: {h()?.tools.state ?? "..."} — {h()?.tools.detail ?? "probing"}</div>
+          <div style={{ "font-size": "11px" }}>Memory: {h()?.memory.state ?? "..."} — {h()?.memory.detail ?? "probing"}</div>
+          <div style={{ "font-size": "11px" }}>Perspicacite: {h()?.perspicacite.state ?? "..."} — {h()?.perspicacite.detail ?? "probing"}</div>
+          <div style={{ "font-size": "11px" }}>Cluster: {h()?.cluster.state ?? "..."} — {h()?.cluster.detail ?? "probing"}</div>
+        </div>
+        <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+          <props.ui.Button size="small" variant="neutral" busy={probing()} onClick={runProbe}>
+            Probe Bridge
+          </props.ui.Button>
+          <props.ui.Button size="small" variant="contrast" busy={testing()} onClick={runGate}>
+            Test PTY Gate
+          </props.ui.Button>
+        </div>
+        <Show when={probe()}>
+          <pre style={monoPreStyle}>{probe()}</pre>
+        </Show>
+        <Show when={gate()}>
+          <pre style={monoPreStyle}>{gate()}</pre>
+        </Show>
+      </Show>
+    </div>
+  );
+}

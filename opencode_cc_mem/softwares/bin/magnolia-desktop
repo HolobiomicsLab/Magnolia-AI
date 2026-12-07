@@ -1,0 +1,777 @@
+#!/usr/bin/env bash
+# magnolia-desktop — launch Magnolia for OpenCode Desktop (Linux & WSL2+Windows).
+#
+# Starts/checks background daemons (compchem-tools HTTP MCP, optional agents
+# daemon), enforces isolated v2 database + Kimi NO_PROXY guardrails, renders an
+# isolated opencode v2.3.0 serve config with `magnolia.desktop` + project MCPs,
+# and runs `opencode serve` (for WSL2/Windows Desktop or headless Linux) or
+# launches the Linux OpenCode Desktop client.
+set -euo pipefail
+
+resolve_self_dir() {
+  local src="${BASH_SOURCE[0]}"
+  while [ -L "$src" ]; do
+    local dir target
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    target="$(readlink "$src")"
+    case "$target" in
+      /*) src="$target" ;;
+      *)  src="$dir/$target" ;;
+    esac
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
+SELF_REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+
+REPO_ROOT="${MAGNOLIA_REPO_ROOT:-$SELF_REPO_ROOT}"
+PLUGIN_DIR="${MAGNOLIA_DESKTOP_PLUGIN_DIR:-}"
+PYTHON_BIN="${MAGNOLIA_PYTHON:-}"
+PROJECT="${MAGNOLIA_DESKTOP_PROJECT:-front}"
+PROJECT_SET=0
+MODE=""
+HOST="${MAGNOLIA_DESKTOP_HOST:-127.0.0.1}"
+PORT="${MAGNOLIA_DESKTOP_PORT:-4096}"
+USERNAME="${OPENCODE_SERVER_USERNAME:-opencode}"
+PASSWORD="${OPENCODE_SERVER_PASSWORD:-}"
+OPENCODE_BIN="${OPENCODE_BIN:-${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}}"
+DB_PATH="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode-v2.db}"
+STATE_DIR="${MAGNOLIA_DESKTOP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/magnolia-desktop}"
+ALLOW_NONMASTER="${MAGNOLIA_ALLOW_NONMASTER:-0}"
+SKIP_DAEMONS="${MAGNOLIA_DESKTOP_SKIP_DAEMONS:-0}"
+START_AGENTS="${MAGNOLIA_AGENTS:-0}"
+SYNC_WIN_CONFIG=0
+REPLACE_PORT=0
+DRY_RUN=0
+ACTION="run"
+
+usage() {
+  cat <<'EOF'
+Usage: magnolia-desktop [options] [project]
+
+Launches Magnolia Front (default project: front) for OpenCode Desktop v2.3.0+.
+
+Options:
+  --project <name>      Project lane under opencode_cc_mem/projects/ (default: front)
+  --repo-root <path>    Magnolia repo root (default: tree containing this script)
+  --plugin-dir <path>   Path to desktop_plugin (default: <repo>/opencode_cc_mem/desktop_plugin)
+  --python <path>       Python interpreter for router_runner.front & MCPs
+  --serve               Run `opencode serve` (default on WSL2)
+  --desktop             Launch Linux OpenCode Desktop against the serve (default on Linux if installed)
+  --host <addr>         Listen host for `opencode serve` (default: 127.0.0.1)
+  --port <port>         Listen port for `opencode serve` (default: 4096)
+  --db <path>           Isolated v2 SQLite path (default: ~/.local/share/opencode/opencode-v2.db)
+  --state-dir <path>    Runtime state/log/config dir (default: ~/.local/state/magnolia-desktop)
+  --username <user>     HTTP Basic username (default: opencode)
+  --password <pw>       HTTP Basic password (otherwise read/generated in <state-dir>/opencode-server-password)
+  --replace             Stop any existing Magnolia serve listener on --port before starting
+  --sync-win-config     On WSL2, merge `magnolia.desktop` (file://wsl.localhost/...) into Windows opencode.json
+  --allow-nonmaster     Allow launching from a non-master git branch
+  --skip-daemons        Do not start compchem-tools-daemon.sh or magnolia-agents-daemon
+  --status              Check serve, compchem-tools, compchem-memory, perspicacite, cluster tunnel, and DB status
+  --stop                Stop tracked `opencode serve` on --port and compchem-tools daemon
+  --print-env, --dry-run
+                        Print resolved environment and rendered serve JSON without modifying state or starting processes
+  -h, --help            Show this help
+EOF
+}
+
+log() { printf '\033[36m[magnolia-desktop]\033[0m %s\n' "$*" >&2; }
+warn() { printf '\033[33m[magnolia-desktop]\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31m[magnolia-desktop] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project)        shift; [ $# -gt 0 ] || die "--project requires a value"; PROJECT="$1"; PROJECT_SET=1 ;;
+    --repo-root)      shift; [ $# -gt 0 ] || die "--repo-root requires a value"; REPO_ROOT="$1" ;;
+    --plugin-dir)     shift; [ $# -gt 0 ] || die "--plugin-dir requires a value"; PLUGIN_DIR="$1" ;;
+    --python)         shift; [ $# -gt 0 ] || die "--python requires a value"; PYTHON_BIN="$1" ;;
+    --host)           shift; [ $# -gt 0 ] || die "--host requires a value"; HOST="$1" ;;
+    --port)           shift; [ $# -gt 0 ] || die "--port requires a value"; PORT="$1" ;;
+    --db)             shift; [ $# -gt 0 ] || die "--db requires a value"; DB_PATH="$1" ;;
+    --state-dir)      shift; [ $# -gt 0 ] || die "--state-dir requires a value"; STATE_DIR="$1" ;;
+    --username)       shift; [ $# -gt 0 ] || die "--username requires a value"; USERNAME="$1" ;;
+    --password)       shift; [ $# -gt 0 ] || die "--password requires a value"; PASSWORD="$1" ;;
+    --serve)          MODE="serve" ;;
+    --desktop)        MODE="desktop" ;;
+    --replace)        REPLACE_PORT=1 ;;
+    --sync-win-config) SYNC_WIN_CONFIG=1 ;;
+    --allow-nonmaster) ALLOW_NONMASTER=1 ;;
+    --skip-daemons)   SKIP_DAEMONS=1 ;;
+    --status)         ACTION="status" ;;
+    --stop)           ACTION="stop" ;;
+    --print-env|--dry-run) DRY_RUN=1 ;;
+    -h|--help)        usage; exit 0 ;;
+    -*)               die "unknown flag: $1" ;;
+    *)
+      if [ "$PROJECT_SET" = "1" ]; then
+        die "unexpected extra positional argument: $1"
+      fi
+      PROJECT="$1"
+      PROJECT_SET=1
+      ;;
+  esac
+  shift
+done
+
+if [ -z "$PROJECT" ] || [ "$PROJECT" = "." ] || [ "$PROJECT" = ".." ] || ! [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  die "invalid project name '$PROJECT' (expected [A-Za-z0-9][A-Za-z0-9._-]*)"
+fi
+
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  die "invalid --port '$PORT' (expected integer 1..65535)"
+fi
+
+REPO_ROOT="$(cd "$REPO_ROOT" 2>/dev/null && pwd)" || die "repo root does not exist: $REPO_ROOT"
+
+if [ -z "$PLUGIN_DIR" ]; then
+  if [ -d "$REPO_ROOT/opencode_cc_mem/desktop_plugin" ]; then
+    PLUGIN_DIR="$REPO_ROOT/opencode_cc_mem/desktop_plugin"
+  elif [ -d "$SELF_REPO_ROOT/opencode_cc_mem/desktop_plugin" ]; then
+    PLUGIN_DIR="$SELF_REPO_ROOT/opencode_cc_mem/desktop_plugin"
+  else
+    die "desktop_plugin not found under $REPO_ROOT or $SELF_REPO_ROOT (set --plugin-dir)"
+  fi
+fi
+PLUGIN_DIR="$(cd "$PLUGIN_DIR" 2>/dev/null && pwd)" || die "plugin dir does not exist: $PLUGIN_DIR"
+
+if [ -z "$PYTHON_BIN" ]; then
+  if [ -x "$REPO_ROOT/.venv/bin/python3" ]; then
+    PYTHON_BIN="$REPO_ROOT/.venv/bin/python3"
+  elif [ -x "$SELF_REPO_ROOT/.venv/bin/python3" ]; then
+    PYTHON_BIN="$SELF_REPO_ROOT/.venv/bin/python3"
+  else
+    PYTHON_BIN="$(command -v python3 || true)"
+  fi
+fi
+[ -n "$PYTHON_BIN" ] || die "python3 not found (set --python)"
+if [ "${PYTHON_BIN#*/}" = "$PYTHON_BIN" ]; then
+  PYTHON_BIN="$(command -v "$PYTHON_BIN" 2>/dev/null || echo "$PYTHON_BIN")"
+fi
+
+PROJECT_WORKSPACE="$REPO_ROOT/opencode_cc_mem/projects/$PROJECT"
+TOOLS_DAEMON="$REPO_ROOT/opencode_cc_mem/softwares/bin/compchem-tools-daemon.sh"
+[ -f "$TOOLS_DAEMON" ] || TOOLS_DAEMON="$SCRIPT_DIR/compchem-tools-daemon.sh"
+AGENTS_DAEMON="$REPO_ROOT/opencode_cc_mem/softwares/bin/magnolia-agents-daemon"
+[ -f "$AGENTS_DAEMON" ] || AGENTS_DAEMON="$SCRIPT_DIR/magnolia-agents-daemon"
+
+# Match tools_port_for_project() in softwares/bin/magnolia and compchem-tools-daemon.sh (v2 base 8201).
+tools_port_for_project() {
+  local project="$1" base="$2" hash
+  hash="$(printf '%s' "$project" | cksum | awk '{print $1}')"
+  echo $((base + hash % 90))
+}
+
+if [ -z "${COMPCHEM_TOOLS_PORT:-}" ]; then
+  if [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
+    export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
+  else
+    export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
+  fi
+fi
+export MAGNOLIA_OPENCODE_V2=1
+export MAGNOLIA_ROOT="$REPO_ROOT"
+export MAGNOLIA_PYTHON="$PYTHON_BIN"
+export MAGNOLIA_PROJECT_DIR="$PROJECT_WORKSPACE"
+
+# Guardrail 1: never share v1 opencode.db with v2 (empty path and symlinks included).
+if [ -z "${DB_PATH// }" ]; then
+  die "refusing empty database path; OpenCode v2 must use an isolated DB such as opencode-v2.db"
+fi
+RESOLVED_DB_BASE="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.basename(os.path.realpath(sys.argv[1])))' "$DB_PATH" 2>/dev/null || basename "$DB_PATH")"
+if [ "$(basename "$DB_PATH")" = "opencode.db" ] || [ "$RESOLVED_DB_BASE" = "opencode.db" ]; then
+  die "refusing v1 database path ($DB_PATH); OpenCode v2 must use an isolated DB such as opencode-v2.db"
+fi
+
+# Guardrail 2: exempt Kimi (CN edge) + loopback from HTTP proxy to prevent stream drops.
+configure_no_proxy() {
+  if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]; then
+    local merged
+    merged="$("$PYTHON_BIN" - "${NO_PROXY:-}" "${no_proxy:-}" <<'PY'
+import sys
+seen = []
+for raw in sys.argv[1:]:
+    for item in raw.split(","):
+        tok = item.strip()
+        if tok and tok not in seen:
+            seen.append(tok)
+for req in ("api.kimi.com", ".kimi.com", "127.0.0.1", "localhost"):
+    if req not in seen:
+        seen.append(req)
+print(",".join(seen))
+PY
+)"
+    export NO_PROXY="$merged"
+    export no_proxy="$merged"
+  fi
+}
+
+probe_host_for_url() {
+  case "$HOST" in
+    0.0.0.0) echo "127.0.0.1" ;;
+    ::|[::]) echo "[::1]" ;;
+    *:*)     echo "[$HOST]" ;;
+    *)       echo "$HOST" ;;
+  esac
+}
+
+port_pids() {
+  local port="$1"
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true
+    return
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp "sport = :$port" 2>/dev/null | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | sort -u || true
+    return
+  fi
+}
+
+is_opencode_pid() {
+  local pid="$1"
+  local comm=""
+  [ -n "$pid" ] || return 1
+  if [ -r "/proc/$pid/cmdline" ]; then
+    comm="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  else
+    comm="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  fi
+  case "$comm" in
+    *opencode*serve*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+kill_tracked_or_opencode_port() {
+  local sig="$1" port="$2"
+  local pidfile="$STATE_DIR/serve-${port}.pid" pid=""
+  if [ -f "$pidfile" ]; then
+    pid="$(tr -d '[:space:]' < "$pidfile" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && is_opencode_pid "$pid"; then
+      kill -"$sig" "$pid" 2>/dev/null || true
+    fi
+  fi
+  local p
+  for p in $(port_pids "$port"); do
+    if is_opencode_pid "$p"; then
+      kill -"$sig" "$p" 2>/dev/null || true
+    fi
+  done
+}
+
+stop_stack() {
+  log "stopping Magnolia Desktop serve on :$PORT and tools daemon on :$COMPCHEM_TOOLS_PORT…"
+  kill_tracked_or_opencode_port TERM "$PORT"
+  local waited=0
+  while [ "$waited" -lt 20 ]; do
+    if [ -z "$(port_pids "$PORT")" ]; then
+      break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  kill_tracked_or_opencode_port KILL "$PORT"
+  if [ -f "$TOOLS_DAEMON" ]; then
+    bash "$TOOLS_DAEMON" stop >/dev/null 2>&1 || true
+  fi
+  rm -f "$STATE_DIR/serve-${PORT}.pid"
+}
+
+http_probe() {
+  local url="$1" expect_2xx="${2:-0}" code
+  code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 "$url" 2>/dev/null || echo 000)"
+  if [ "$expect_2xx" = "1" ]; then
+    [ "$code" -ge 200 ] 2>/dev/null && [ "$code" -lt 300 ] 2>/dev/null
+  else
+    [ "$code" -ge 200 ] 2>/dev/null && [ "$code" -lt 500 ] 2>/dev/null
+  fi
+}
+
+opencode_serve_ready() {
+  local host="$1" port="$2" pass="${3:-}"
+  if [ -z "$pass" ] && [ -s "$STATE_DIR/opencode-server-password" ]; then
+    pass="$(head -n 1 "$STATE_DIR/opencode-server-password" | tr -d '\r\n')"
+  fi
+  printf '%s' "$pass" | "$PYTHON_BIN" -c '
+import base64, sys, urllib.error, urllib.request
+
+host, port, user = sys.argv[1:4]
+password = sys.stdin.read()
+url = f"http://{host}:{port}/api/project"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+req = urllib.request.Request(url, method="GET")
+if password:
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    req.add_header("Authorization", f"Basic {token}")
+try:
+    with opener.open(req, timeout=2.0) as resp:
+        raise SystemExit(0 if 200 <= resp.status < 300 else 1)
+except urllib.error.HTTPError as exc:
+    raise SystemExit(0 if (not password and exc.code == 401) else 1)
+except Exception:
+    raise SystemExit(1)
+' "$host" "$port" "$USERNAME"
+}
+
+print_status() {
+  local p_host serve_state="DOWN"
+  p_host="$(probe_host_for_url)"
+  if opencode_serve_ready "$p_host" "$PORT" "$PASSWORD"; then
+    serve_state="UP (http://$p_host:$PORT)"
+  elif [ -n "$(port_pids "$PORT")" ]; then
+    serve_state="LISTENING (http://$p_host:$PORT)"
+  fi
+
+  local tools_state="DOWN"
+  if http_probe "http://127.0.0.1:$COMPCHEM_TOOLS_PORT/mcp" 0; then
+    tools_state="UP (http://127.0.0.1:$COMPCHEM_TOOLS_PORT/mcp)"
+  fi
+
+  local mem_state="DOWN"
+  if [ -d "$PROJECT_WORKSPACE/.magnolia" ] && "$PYTHON_BIN" -c "import importlib.util,sys; sys.path.insert(0, sys.argv[1]); raise SystemExit(0 if importlib.util.find_spec('compchem_memory') else 1)" "$REPO_ROOT/opencode_cc_mem/mcp-servers/compchem-memory/src" 2>/dev/null; then
+    mem_state="READY ($PROJECT_WORKSPACE/.magnolia)"
+  fi
+
+  local persp_url="http://127.0.0.1:8000/mcp"
+  if [ -f "$STATE_DIR/opencode-serve.json" ]; then
+    persp_url="$("$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print((((d.get("mcp") or {}).get("servers") or {}).get("perspicacite") or {}).get("url") or "http://127.0.0.1:8000/mcp")' "$STATE_DIR/opencode-serve.json" 2>/dev/null || echo "$persp_url")"
+  fi
+  local persp_state="DOWN"
+  local persp_clean="${persp_url%/}"
+  case "$persp_clean" in
+    */mcp)
+      local persp_health="${persp_clean%/mcp}/api/health"
+      local ph_code
+      ph_code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 "$persp_health" 2>/dev/null || echo 000)"
+      if [ "$ph_code" -ge 200 ] 2>/dev/null && [ "$ph_code" -lt 300 ] 2>/dev/null; then
+        persp_state="UP ($persp_url)"
+      elif [ "$ph_code" = "404" ] || [ "$ph_code" = "405" ]; then
+        if http_probe "$persp_url" 0; then
+          persp_state="UP ($persp_url)"
+        fi
+      fi
+      ;;
+    *)
+      if http_probe "$persp_url" 0; then
+        persp_state="UP ($persp_url)"
+      fi
+      ;;
+  esac
+
+  local tunnel_state="n/a (not configured)"
+  if ss -ltn "sport = :1080" 2>/dev/null | grep -q LISTEN; then
+    tunnel_state="UP (socks5://127.0.0.1:1080)"
+  elif [ -f "${HPC_TUNNEL_ENV:-$HOME/.config/magnolia/hpc_tunnel.env}" ]; then
+    tunnel_state="DOWN"
+  fi
+
+  printf 'repo_root:      %s\n' "$REPO_ROOT"
+  printf 'plugin_dir:     %s\n' "$PLUGIN_DIR"
+  printf 'project:        %s (%s)\n' "$PROJECT" "$PROJECT_WORKSPACE"
+  printf 'v2_db:          %s\n' "$DB_PATH"
+  printf 'opencode_serve: %s\n' "$serve_state"
+  printf 'compchem_tools: %s\n' "$tools_state"
+  printf 'compchem_mem:   %s\n' "$mem_state"
+  printf 'perspicacite:   %s\n' "$persp_state"
+  printf 'cluster_tunnel: %s\n' "$tunnel_state"
+}
+
+resolve_mode() {
+  if [ -n "$MODE" ]; then
+    echo "$MODE"
+    return
+  fi
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+    echo "serve"
+    return
+  fi
+  if command -v opencode-desktop >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    echo "desktop"
+    return
+  fi
+  echo "serve"
+}
+
+ensure_password() {
+  if [ -n "$PASSWORD" ]; then
+    return
+  fi
+  local pw_file="$STATE_DIR/opencode-server-password"
+  if [ -s "$pw_file" ]; then
+    local existing
+    existing="$(head -n 1 "$pw_file" | tr -d '\r\n')"
+    if [ -n "${existing// }" ]; then
+      chmod 600 "$pw_file" 2>/dev/null || true
+      PASSWORD="$existing"
+      return
+    fi
+  fi
+  mkdir -p "$STATE_DIR"
+  local old_umask
+  old_umask="$(umask)"
+  umask 077
+  PASSWORD="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  printf '%s\n' "$PASSWORD" > "$pw_file"
+  umask "$old_umask"
+  chmod 600 "$pw_file"
+}
+
+render_serve_config_json() {
+  local serve_cfg_path="$1"
+  "$PYTHON_BIN" - "$serve_cfg_path" "$PROJECT" "$PROJECT_WORKSPACE" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$COMPCHEM_TOOLS_PORT" "${WSL_DISTRO_NAME:-}" <<'PY'
+import json
+import pathlib
+import sys
+
+serve_cfg_path, project, project_ws_s, repo_root, plugin_dir_s, python_bin, tools_port, wsl_distro = sys.argv[1:9]
+project_ws = pathlib.Path(project_ws_s)
+repo_path = pathlib.Path(repo_root)
+plugin_dir = pathlib.Path(plugin_dir_s)
+wsl_distro = wsl_distro.strip()
+
+def load_json_dict(path):
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    return None
+
+cfg = load_json_dict(project_ws / "opencode.json")
+if cfg is None:
+    tpl_path = repo_path / "opencode_cc_mem" / "opencode.json.template"
+    if tpl_path.is_file():
+        setup = load_json_dict(repo_path / "opencode_cc_mem" / ".magnolia" / "llm-setup.json") or {}
+        mem_on = bool(setup.get("memory_enabled")) and bool(setup.get("memory_model"))
+        def _jstr(val):
+            return json.dumps(str(val))[1:-1]
+        raw = (
+            tpl_path.read_text(encoding="utf-8")
+            .replace("@@PROJECT@@", _jstr(project))
+            .replace("@@MAGNOLIA_ROOT@@", _jstr(repo_root))
+            .replace("@@PYTHON@@", _jstr(python_bin))
+            .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
+            .replace("@@COMPCHEM_TOOLS_PORT@@", _jstr(tools_port))
+        )
+        cfg = json.loads(raw)
+        if setup.get("main_model"):
+            cfg["model"] = setup["main_model"]
+        if mem_on:
+            env = cfg.get("mcp", {}).get("compchem-memory", {}).get("environment", {})
+            env["MAGNOLIA_MEMORY_MODEL"] = setup["memory_model"]
+            if setup.get("memory_provider"):
+                env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
+    else:
+        cfg = load_json_dict(repo_path / "opencode_cc_mem" / "opencode.json") or {}
+
+cfg["$schema"] = "https://opencode.ai/config.json"
+
+# Translate legacy v1 mcp/permission/tools into OpenCode v2 shapes.
+def _v2_server(entry):
+    s = dict(entry)
+    if "enabled" in s and "disabled" not in s:
+        s["disabled"] = not bool(s.pop("enabled"))
+    else:
+        s.pop("enabled", None)
+    if isinstance(s.get("timeout"), int):
+        t = s["timeout"]
+        s["timeout"] = {"startup": t, "catalog": t, "execution": t}
+    return s
+
+raw_mcp = cfg.get("mcp")
+if isinstance(raw_mcp, dict):
+    if isinstance(raw_mcp.get("servers"), dict):
+        servers = {k: _v2_server(v) for k, v in raw_mcp["servers"].items() if isinstance(v, dict)}
+    else:
+        servers = {k: _v2_server(v) for k, v in raw_mcp.items() if isinstance(v, dict)}
+    cfg["mcp"] = {"servers": servers}
+else:
+    servers = {}
+
+perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
+legacy_perm = cfg.pop("permission", None)
+if isinstance(legacy_perm, dict):
+    ext = legacy_perm.get("external_directory")
+    if isinstance(ext, dict):
+        for pattern, verdict in ext.items():
+            if verdict == "allow":
+                rule = {"action": "edit", "resource": pattern, "effect": "allow"}
+                if rule not in perms:
+                    perms.append(rule)
+legacy_tools = cfg.pop("tools", None)
+if isinstance(legacy_tools, dict) and legacy_tools.get("bash") is False:
+    rule = {"action": "shell", "resource": "*", "effect": "deny"}
+    if rule not in perms:
+        perms.append(rule)
+if perms:
+    cfg["permissions"] = perms
+
+cfg.pop("plugin", None)
+cfg.pop("instructions", None)
+
+# Normalize active project & runtime paths so fallback templates never leak another project.
+if "compchem-tools" in servers and servers["compchem-tools"].get("type") == "remote":
+    servers["compchem-tools"]["url"] = f"http://127.0.0.1:{tools_port}/mcp"
+
+if "compchem-memory" in servers:
+    mem = servers["compchem-memory"]
+    if isinstance(mem.get("command"), list) and len(mem["command"]) > 0:
+        mem["command"][0] = python_bin
+    env = mem.setdefault("environment", {})
+    if isinstance(env, dict):
+        env["MAGNOLIA_ROOT"] = repo_root
+        env["MAGNOLIA_PROJECT_DIR"] = str(project_ws)
+
+plugin_opts = {
+    "mode": "auto",
+    "repoRoot": repo_root,
+    "pythonBin": python_bin,
+    "serveConfigPath": serve_cfg_path,
+}
+if wsl_distro:
+    plugin_opts["wslDistro"] = wsl_distro
+
+plugin_uri = plugin_dir.as_uri()
+plugin_entry = {
+    "package": plugin_uri,
+    "options": plugin_opts,
+}
+
+def is_same_plugin(item):
+    if not isinstance(item, dict):
+        return False
+    pkg = str(item.get("package", "")).rstrip("/")
+    return pkg == plugin_uri.rstrip("/") or pkg.endswith("/desktop_plugin")
+
+existing = cfg.get("plugins")
+plugins = [p for p in (existing if isinstance(existing, list) else []) if not is_same_plugin(p)]
+plugins.append(plugin_entry)
+cfg["plugins"] = plugins
+
+print(json.dumps(cfg, indent=2))
+PY
+}
+
+write_serve_config() {
+  local out_cfg="$1" rendered
+  mkdir -p "$(dirname "$out_cfg")"
+  rendered="$(render_serve_config_json "$out_cfg")"
+  printf '%s\n' "$rendered" | "$PYTHON_BIN" -c '
+import os, pathlib, sys, tempfile
+out_cfg = pathlib.Path(sys.argv[1])
+content = sys.stdin.read()
+with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=out_cfg.parent, delete=False) as tf:
+    tf.write(content)
+    tmp_name = tf.name
+os.replace(tmp_name, out_cfg)
+' "$out_cfg"
+}
+
+sync_windows_plugin_config() {
+  local serve_cfg_path="$1"
+  local win_profile="" win_profile_unix=""
+  if command -v cmd.exe >/dev/null 2>&1; then
+    win_profile="$(cmd.exe /c "echo %USERPROFILE%" 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$win_profile" ] && command -v wslpath >/dev/null 2>&1; then
+      win_profile_unix="$(wslpath -u "$win_profile" 2>/dev/null || true)"
+    fi
+  fi
+  if [ -z "$win_profile_unix" ] || [ ! -d "$win_profile_unix" ]; then
+    warn "could not locate Windows %USERPROFILE% directory to sync plugin config"
+    return 0
+  fi
+  local win_cfg_dir="$win_profile_unix/.config/opencode"
+  mkdir -p "$win_cfg_dir"
+  local win_cfg="$win_cfg_dir/opencode.json"
+  local distro="${WSL_DISTRO_NAME:-Ubuntu}"
+  if [ -f "$win_cfg" ]; then
+    cp "$win_cfg" "${win_cfg}.bak"
+  fi
+  "$PYTHON_BIN" - "$win_cfg" "$distro" "$PLUGIN_DIR" "$REPO_ROOT" "$PYTHON_BIN" "$serve_cfg_path" <<'PY'
+import json, os, pathlib, sys, tempfile, urllib.parse
+
+win_cfg = pathlib.Path(sys.argv[1])
+distro, plugin_dir, repo_root, python_bin, serve_cfg_path = sys.argv[2:7]
+
+cfg = {}
+if win_cfg.is_file():
+    raw = win_cfg.read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(
+            f"Refusing to overwrite non-JSON Windows config {win_cfg}: {exc}"
+        )
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"Refusing to overwrite non-object config {win_cfg}")
+    cfg = parsed
+
+cfg.setdefault("$schema", "https://opencode.ai/config.json")
+quoted_distro = urllib.parse.quote(distro, safe="")
+quoted_path = urllib.parse.quote(plugin_dir, safe="/")
+pkg_uri = f"file://wsl.localhost/{quoted_distro}{quoted_path}"
+entry = {
+    "package": pkg_uri,
+    "options": {
+        "mode": "auto",
+        "repoRoot": repo_root,
+        "pythonBin": python_bin,
+        "wslDistro": distro,
+        "serveConfigPath": serve_cfg_path,
+    },
+}
+
+def is_same_plugin(item):
+    if not isinstance(item, dict):
+        return False
+    pkg = str(item.get("package", "")).rstrip("/")
+    return pkg == pkg_uri.rstrip("/") or pkg.endswith("/desktop_plugin")
+
+plugins = [p for p in (cfg.get("plugins") if isinstance(cfg.get("plugins"), list) else []) if not is_same_plugin(p)]
+plugins.append(entry)
+cfg["plugins"] = plugins
+
+with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=win_cfg.parent, delete=False) as tf:
+    tf.write(json.dumps(cfg, indent=2) + "\n")
+    tmp_name = tf.name
+os.replace(tmp_name, win_cfg)
+PY
+  log "synced Windows OpenCode Desktop plugin config: $win_cfg"
+}
+
+if [ "$ACTION" = "status" ]; then
+  print_status
+  exit 0
+fi
+if [ "$ACTION" = "stop" ]; then
+  stop_stack
+  exit 0
+fi
+
+[ -d "$PROJECT_WORKSPACE" ] || die "project workspace does not exist: $PROJECT_WORKSPACE"
+[ -f "$PLUGIN_DIR/dist/gui-experimental.cjs" ] || die "plugin GUI bundle missing at $PLUGIN_DIR/dist/gui-experimental.cjs (run npm run build in desktop_plugin)"
+
+if [ "$ALLOW_NONMASTER" != "1" ]; then
+  LIVE_BRANCH="$(git -C "$REPO_ROOT" symbolic-ref --short HEAD 2>/dev/null || git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [ "$LIVE_BRANCH" != "master" ]; then
+    die "tree '$REPO_ROOT' is on '${LIVE_BRANCH:-non-git/unknown}', not master (pass --allow-nonmaster or set MAGNOLIA_ALLOW_NONMASTER=1)"
+  fi
+fi
+
+configure_no_proxy
+RUN_MODE="$(resolve_mode)"
+SERVE_CFG="$STATE_DIR/opencode-serve.json"
+
+if [ "$DRY_RUN" = "1" ]; then
+  PROBE_HOST="$(probe_host_for_url)"
+  printf 'mode:           %s\n' "$RUN_MODE"
+  printf 'repo_root:      %s\n' "$REPO_ROOT"
+  printf 'plugin_dir:     %s\n' "$PLUGIN_DIR"
+  printf 'python_bin:     %s\n' "$PYTHON_BIN"
+  printf 'project:        %s\n' "$PROJECT"
+  printf 'workspace:      %s\n' "$PROJECT_WORKSPACE"
+  printf 'opencode_bin:   %s\n' "$OPENCODE_BIN"
+  printf 'opencode_db:    %s\n' "$DB_PATH"
+  printf 'serve_config:   %s\n' "$SERVE_CFG"
+  printf 'listen:         http://%s:%s\n' "$PROBE_HOST" "$PORT"
+  printf 'tools_port:     %s\n' "$COMPCHEM_TOOLS_PORT"
+  printf 'no_proxy:       %s\n' "${NO_PROXY:-}"
+  printf 'rendered_config:\n'
+  render_serve_config_json "$SERVE_CFG"
+  exit 0
+fi
+
+[ -x "$OPENCODE_BIN" ] || die "opencode v2 binary not found at $OPENCODE_BIN (set OPENCODE_BIN)"
+OPENCODE_VER="$("$OPENCODE_BIN" --version 2>/dev/null | head -n 1 || true)"
+if ! [[ "$OPENCODE_VER" =~ (^|[[:space:]])v?2\. ]]; then
+  die "expected opencode v2.x at $OPENCODE_BIN, got: ${OPENCODE_VER:-unknown}"
+fi
+
+if [ "$RUN_MODE" = "desktop" ] && ! command -v opencode-desktop >/dev/null 2>&1; then
+  die "opencode-desktop binary not found on PATH (pass --serve or install opencode-desktop)"
+fi
+
+mkdir -p "$(dirname "$DB_PATH")" "$STATE_DIR"
+ensure_password
+write_serve_config "$SERVE_CFG"
+
+if [ "$SYNC_WIN_CONFIG" = "1" ]; then
+  sync_windows_plugin_config "$SERVE_CFG"
+fi
+
+if [ -n "$(port_pids "$PORT")" ]; then
+  if [ "$REPLACE_PORT" = "1" ]; then
+    log "replacing existing listener on :$PORT…"
+    kill_tracked_or_opencode_port TERM "$PORT"
+    sleep 1
+    kill_tracked_or_opencode_port KILL "$PORT"
+    if [ -n "$(port_pids "$PORT")" ]; then
+      die "port :$PORT is still held by a non-opencode process"
+    fi
+  else
+    die "port :$PORT is already in use (pass --replace or run --stop first)"
+  fi
+fi
+
+if [ "$SKIP_DAEMONS" != "1" ]; then
+  if [ -f "$TOOLS_DAEMON" ]; then
+    bash "$TOOLS_DAEMON" start >&2 || warn "compchem-tools daemon failed to start"
+  fi
+  if [ "$START_AGENTS" = "1" ] && [ -f "$AGENTS_DAEMON" ]; then
+    nohup "$PYTHON_BIN" "$AGENTS_DAEMON" --root "$REPO_ROOT" >/dev/null 2>&1 &
+    disown || true
+  fi
+fi
+
+SERVE_PID=""
+SERVE_PIDFILE="$STATE_DIR/serve-${PORT}.pid"
+cleanup() {
+  local rc=$?
+  trap - INT TERM EXIT
+  if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2>/dev/null; then
+    kill "$SERVE_PID" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$SERVE_PID" 2>/dev/null || true
+  fi
+  rm -f "$SERVE_PIDFILE"
+  exit "$rc"
+}
+trap cleanup INT TERM EXIT
+
+export OPENCODE_CONFIG="$SERVE_CFG"
+export OPENCODE_DB="$DB_PATH"
+export OPENCODE_DISABLE_PROJECT_CONFIG=1
+export OPENCODE_DISABLE_AUTOUPDATE=1
+export OPENCODE_SERVER_USERNAME="$USERNAME"
+export OPENCODE_SERVER_PASSWORD="$PASSWORD"
+export MAGNOLIA_REPO_ROOT="$REPO_ROOT"
+export MAGNOLIA_PYTHON="$PYTHON_BIN"
+
+cd "$PROJECT_WORKSPACE"
+if [ "$RUN_MODE" = "desktop" ]; then
+  PROBE_HOST="$(probe_host_for_url)"
+  log "starting opencode serve on http://$HOST:$PORT (project: $PROJECT) and launching opencode-desktop…"
+  "$OPENCODE_BIN" serve --hostname "$HOST" --port "$PORT" >"$STATE_DIR/opencode-serve.log" 2>&1 &
+  SERVE_PID=$!
+  echo "$SERVE_PID" > "$SERVE_PIDFILE"
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$SERVE_PID" 2>/dev/null; then
+      die "opencode serve exited early — see $STATE_DIR/opencode-serve.log"
+    fi
+    opencode_serve_ready "$PROBE_HOST" "$PORT" "$PASSWORD" && break
+    sleep 0.5
+  done
+  opencode_serve_ready "$PROBE_HOST" "$PORT" "$PASSWORD" || die "opencode serve failed health check — see $STATE_DIR/opencode-serve.log"
+  opencode-desktop --server "http://$PROBE_HOST:$PORT"
+  # If opencode-desktop handed off to an existing Electron instance and returned immediately,
+  # keep serving until interrupted so cleanup() does not kill the active backend.
+  if kill -0 "$SERVE_PID" 2>/dev/null; then
+    log "opencode-desktop exited while serve (pid $SERVE_PID) is running; press Ctrl+C to stop serve."
+    wait "$SERVE_PID"
+  fi
+else
+  log "serving Magnolia ($PROJECT) at http://$HOST:$PORT (db: $DB_PATH, user: $USERNAME)"
+  log "password file: $STATE_DIR/opencode-server-password"
+  echo "$$" > "$SERVE_PIDFILE"
+  exec "$OPENCODE_BIN" serve --hostname "$HOST" --port "$PORT"
+fi

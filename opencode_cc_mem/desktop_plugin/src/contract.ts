@@ -1,0 +1,322 @@
+import { Schema } from "effect";
+import { Ipc } from "@opencode/plugin/gui";
+
+export const BridgeMode = Schema.Literals(["local", "wsl", "ssh"]);
+export const HealthState = Schema.Literals(["up", "down", "disabled", "na"]);
+export const WorkspaceMode = Schema.Literals(["front", "lane", "outside"]);
+export const GoalStep = Schema.Literals(["make", "apply", "rollback"]);
+export const GoalControlAction = Schema.Literals(["stop", "resume"]);
+export const WorkItemApprovalKind = Schema.Literals(["talk", "change"]);
+export const WorkItemControlAction = Schema.Literals(["stop", "run", "fetch"]);
+export const JobStatusFilter = Schema.Literals([
+  "all",
+  "pending",
+  "active",
+  "completed",
+  "ended_error",
+]);
+
+export const SubsystemHealth = Schema.Struct({
+  state: HealthState,
+  label: Schema.String,
+  detail: Schema.String,
+});
+
+export const ProbeInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+});
+
+export const ProbeOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  os: Schema.String,
+  mode: BridgeMode,
+  sameMachine: Schema.Boolean,
+  serverUrl: Schema.String,
+  repoRoot: Schema.String,
+  pythonBin: Schema.String,
+  frontAvailable: Schema.Boolean,
+  message: Schema.String,
+});
+
+export const PtyGateTestInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+});
+
+export const PtyGateTestOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  nonTtyBlocked: Schema.Boolean,
+  ptyAllowed: Schema.Boolean,
+  nonTtyExitCode: Schema.Number,
+  ptyExitCode: Schema.Number,
+  detail: Schema.String,
+});
+
+export const ProbeHealthInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  sessionDirectory: Schema.optional(Schema.String),
+});
+
+export const ProbeHealthOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  checkedAt: Schema.String,
+  mode: BridgeMode,
+  workspaceMode: WorkspaceMode,
+  workspaceLabel: Schema.String,
+  tools: SubsystemHealth,
+  memory: SubsystemHealth,
+  perspicacite: SubsystemHealth,
+  cluster: SubsystemHealth,
+  detail: Schema.String,
+});
+
+export const WatchLaneInfo = Schema.Struct({
+  name: Schema.String,
+  alwaysOn: Schema.Boolean,
+  autoExecute: Schema.Boolean,
+  loopRunning: Schema.Boolean,
+  loopPid: Schema.NullOr(Schema.Number),
+  goalCount: Schema.Number,
+  pendingCount: Schema.Number,
+});
+
+export const WatchGoalListItem = Schema.Struct({
+  goalId: Schema.String,
+  phase: Schema.String,
+  round: Schema.Number,
+  bestScore: Schema.NullOr(Schema.Number),
+  pendingStep: Schema.NullOr(Schema.String),
+  stopped: Schema.Boolean,
+});
+
+export const WatchMetricInfo = Schema.Struct({
+  name: Schema.String,
+  direction: Schema.String,
+  target: Schema.NullOr(Schema.Number),
+  value: Schema.NullOr(Schema.Number),
+});
+
+export const WatchBudgetUsage = Schema.Struct({
+  tokens: Schema.Number,
+  costUsd: Schema.Number,
+  wallMinutes: Schema.Number,
+  jobs: Schema.Number,
+});
+
+export const WatchBudgetCaps = Schema.Struct({
+  maxRounds: Schema.Number,
+  maxTokens: Schema.Number,
+  maxCostUsd: Schema.Number,
+  maxWallMinutes: Schema.Number,
+  maxJobs: Schema.Number,
+});
+
+export const WatchKillCounters = Schema.Struct({
+  noProgressRounds: Schema.Number,
+  repeatedFailures: Schema.Number,
+  goalTestFailures: Schema.Number,
+});
+
+export const WatchPendingGoalApproval = Schema.Struct({
+  kind: Schema.Literals(["goal"]),
+  lane: Schema.String,
+  goalId: Schema.String,
+  round: Schema.Number,
+  step: GoalStep,
+  workItem: Schema.String,
+  nonce: Schema.String,
+  contentHash: Schema.String,
+  targets: Schema.Array(Schema.String),
+  verify: Schema.Array(Schema.String),
+  requestSummary: Schema.String,
+  patchPreview: Schema.String,
+  patchTruncated: Schema.Boolean,
+});
+
+export const WatchRoundStepSummary = Schema.Struct({
+  workItem: Schema.String,
+  outcome: Schema.String,
+  error: Schema.String,
+});
+
+export const WatchRoundRecord = Schema.Struct({
+  round: Schema.Number,
+  decision: Schema.String,
+  kill: Schema.NullOr(Schema.String),
+  goalTestExit: Schema.NullOr(Schema.Number),
+  metricValue: Schema.NullOr(Schema.Number),
+  make: Schema.NullOr(WatchRoundStepSummary),
+  apply: Schema.NullOr(WatchRoundStepSummary),
+  rollback: Schema.NullOr(WatchRoundStepSummary),
+  tokens: Schema.Number,
+  costUsd: Schema.Number,
+  wallMinutes: Schema.Number,
+  jobs: Schema.Number,
+});
+
+export const WatchKillLedgerEntry = Schema.Struct({
+  rule: Schema.String,
+  round: Schema.Number,
+  condition: Schema.String,
+  evidence: Schema.String,
+});
+
+export const WatchGoalDetail = Schema.Struct({
+  goalId: Schema.String,
+  goalText: Schema.String,
+  phase: Schema.String,
+  round: Schema.Number,
+  stopped: Schema.Boolean,
+  lastDecision: Schema.NullOr(Schema.String),
+  bestScore: Schema.NullOr(Schema.Number),
+  bestRound: Schema.NullOr(Schema.Number),
+  filesAtBest: Schema.NullOr(Schema.Boolean),
+  metric: Schema.NullOr(WatchMetricInfo),
+  goalTestExit: Schema.NullOr(Schema.Number),
+  budgetUsed: WatchBudgetUsage,
+  budgetCaps: WatchBudgetCaps,
+  counters: WatchKillCounters,
+  killCaps: WatchKillCounters,
+  pending: Schema.NullOr(WatchPendingGoalApproval),
+  rounds: Schema.Array(WatchRoundRecord),
+  killLedger: Schema.Array(WatchKillLedgerEntry),
+  driverLogTail: Schema.String,
+  testLogTail: Schema.String,
+});
+
+export const WatchJobItem = Schema.Struct({
+  workItemId: Schema.String,
+  kind: Schema.Literals(["change", "talk"]),
+  protocol: Schema.String,
+  state: Schema.String,
+  outcome: Schema.String,
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+  targets: Schema.Array(Schema.String),
+  ofWorkItem: Schema.String,
+  goalId: Schema.NullOr(Schema.String),
+  pendingNonce: Schema.NullOr(Schema.String),
+  contentHash: Schema.String,
+  campaignDir: Schema.String,
+  reportPath: Schema.String,
+  patchPath: Schema.String,
+  patchPreview: Schema.String,
+  patchTruncated: Schema.Boolean,
+  logTail: Schema.String,
+});
+
+export const PollWatchInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.optional(Schema.String),
+  goalId: Schema.optional(Schema.String),
+  statusFilter: Schema.optional(JobStatusFilter),
+});
+
+export const PollWatchOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  checkedAt: Schema.String,
+  mode: BridgeMode,
+  frontAvailable: Schema.Boolean,
+  message: Schema.String,
+  selectedLane: Schema.String,
+  lanes: Schema.Array(WatchLaneInfo),
+  goals: Schema.Array(WatchGoalListItem),
+  activeGoal: Schema.NullOr(WatchGoalDetail),
+  goalError: Schema.String,
+  jobs: Schema.Array(WatchJobItem),
+  totalJobs: Schema.Number,
+  pendingCount: Schema.Number,
+});
+
+export const ApproveGoalStepInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  goalId: Schema.String,
+  round: Schema.Number,
+  step: GoalStep,
+  nonce: Schema.String,
+});
+
+export const RejectGoalStepInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  goalId: Schema.String,
+  round: Schema.Number,
+  step: Schema.optional(GoalStep),
+  reason: Schema.optional(Schema.String),
+});
+
+export const ControlGoalInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  goalId: Schema.String,
+  action: GoalControlAction,
+});
+
+export const ApproveWorkItemInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  kind: WorkItemApprovalKind,
+  workItemId: Schema.String,
+  nonce: Schema.String,
+});
+
+export const ControlWorkItemInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.String,
+  workItemId: Schema.String,
+  action: WorkItemControlAction,
+});
+
+export const WatchActionOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  action: Schema.String,
+  exitCode: Schema.Number,
+  usedPty: Schema.Boolean,
+  message: Schema.String,
+  payloadJson: Schema.String,
+});
+
+// D2 keeps the action surface narrow and typed per Safety Property G1:
+// only explicit human approval methods use the PTY wrapper (`requirePty: true`),
+// and no generic caller-controlled CLI runner is exposed.
+export const MagnoliaBridgeIpc = Ipc.define({
+  id: "magnolia.desktop.bridge",
+  methods: {
+    probeEnvironment: {
+      input: ProbeInput,
+      output: ProbeOutput,
+    },
+    runPtyGateSelfTest: {
+      input: PtyGateTestInput,
+      output: PtyGateTestOutput,
+    },
+    probeHealth: {
+      input: ProbeHealthInput,
+      output: ProbeHealthOutput,
+    },
+    pollWatch: {
+      input: PollWatchInput,
+      output: PollWatchOutput,
+    },
+    approveGoalStep: {
+      input: ApproveGoalStepInput,
+      output: WatchActionOutput,
+    },
+    rejectGoalStep: {
+      input: RejectGoalStepInput,
+      output: WatchActionOutput,
+    },
+    controlGoal: {
+      input: ControlGoalInput,
+      output: WatchActionOutput,
+    },
+    approveWorkItem: {
+      input: ApproveWorkItemInput,
+      output: WatchActionOutput,
+    },
+    controlWorkItem: {
+      input: ControlWorkItemInput,
+      output: WatchActionOutput,
+    },
+  },
+});

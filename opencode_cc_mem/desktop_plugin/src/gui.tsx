@@ -1,0 +1,889 @@
+import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { Command, Panel, Plugin, Slot, type PanelTab } from "@opencode/plugin/gui";
+import {
+  buildTargetCommand,
+  resolveEndpointMode,
+  runCommandSpec,
+  type BridgeTarget,
+  type CommandSpec,
+  type ConfiguredMode,
+} from "./bridge.js";
+import { MagnoliaBridgeIpc } from "./contract.js";
+import {
+  classifyWorkspace,
+  HEALTH_PROBE_PY,
+  parseHealthProbeStdout,
+  type HealthProbeResult,
+  type HealthState,
+  type WorkspaceMode,
+} from "./health.js";
+import {
+  buildApproveGoalSpec,
+  buildApproveWorkItemSpec,
+  buildControlGoalSpec,
+  buildControlWorkItemSpec,
+  buildRejectGoalSpec,
+  buildWatchPollSpec,
+  parseWatchActionResult,
+  parseWatchPollStdout,
+  type PollWatchResult,
+  type WatchActionResult,
+} from "./watch.js";
+import { WatchPanel } from "./watch_panel.js";
+
+const WATCH_TAB_ID = "watch";
+const HEALTH_POLL_MS = 15_000;
+const PTY_SELF_TEST_CODE =
+  "import sys;raise SystemExit(0 if sys.stdin.isatty() else 3)";
+const PROBE_FRONT_CODE =
+  "import importlib.util,sys;print(1 if importlib.util.find_spec(sys.argv[1]) else 0)";
+
+type DotVisualState = HealthState | "connecting";
+
+function optionString(options: Record<string, unknown> | undefined, key: string): string {
+  if (!options) return "";
+  const value = options[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function configuredMode(options: Record<string, unknown> | undefined): ConfiguredMode {
+  const value = options?.["mode"];
+  if (value === "local" || value === "wsl" || value === "ssh" || value === "auto") {
+    return value;
+  }
+  return "auto";
+}
+
+function combineSignals(
+  a?: AbortSignal,
+  b?: AbortSignal,
+): { readonly signal: AbortSignal; cleanup(): void } {
+  const controller = new AbortController();
+  const sources = [a, b].filter((s): s is AbortSignal => Boolean(s));
+  if (sources.some((s) => s.aborted)) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onAbort = () => controller.abort();
+  for (const s of sources) {
+    s.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      for (const s of sources) {
+        s.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+function dotColor(state: DotVisualState): string {
+  if (state === "up") return "#16a34a";
+  if (state === "down") return "#dc2626";
+  if (state === "connecting") return "#d97706";
+  return "#9ca3af";
+}
+
+function modeBadgeStyle(workspaceMode: WorkspaceMode): Record<string, string | number> {
+  const isFront = workspaceMode === "front";
+  return {
+    display: "inline-flex",
+    "align-items": "center",
+    gap: "5px",
+    padding: "1px 7px",
+    "border-radius": "9999px",
+    "font-size": "11px",
+    "font-weight": 500,
+    border: isFront
+      ? "1px solid rgba(22, 163, 74, 0.35)"
+      : "1px solid rgba(217, 119, 6, 0.45)",
+    color: isFront ? "#15803d" : "#b45309",
+    background: isFront ? "rgba(22, 163, 74, 0.08)" : "rgba(217, 119, 6, 0.10)",
+    "white-space": "nowrap",
+  };
+}
+
+function HealthDot(props: {
+  readonly label: string;
+  readonly state: DotVisualState;
+  readonly detail: string;
+}) {
+  return (
+    <span
+      title={`${props.label}: ${props.detail}`}
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        gap: "4px",
+        "font-size": "11px",
+        opacity: props.state === "disabled" || props.state === "na" ? 0.65 : 0.9,
+        "white-space": "nowrap",
+      }}
+    >
+      <span
+        style={{
+          width: "7px",
+          height: "7px",
+          "border-radius": "9999px",
+          background: dotColor(props.state),
+          display: "inline-block",
+        }}
+      />
+      <span>{props.label}</span>
+    </span>
+  );
+}
+
+function resolveRepoRootFromCtx(
+  options: Record<string, unknown> | undefined,
+  envFallback = false,
+): string {
+  const fromOpts = optionString(options, "repoRoot");
+  if (fromOpts) return fromOpts;
+  if (envFallback && typeof process !== "undefined" && process.env) {
+    return (process.env.MAGNOLIA_REPO_ROOT || "").trim();
+  }
+  return "";
+}
+
+export function resolveTargetForMain(
+  ctx: Parameters<Plugin.MainSetup>[0],
+  serverId?: string,
+): {
+  readonly target: BridgeTarget;
+  readonly sameMachine: boolean;
+  readonly serverUrl: string;
+} {
+  const requestedId = serverId?.trim();
+  const lookupId = requestedId || "sidecar";
+  const endpoint = ctx.serverEndpoints.get(lookupId);
+
+  let sameMachine: boolean;
+  let serverUrl: string;
+  if (endpoint) {
+    sameMachine = endpoint.sameMachine;
+    serverUrl = endpoint.url;
+  } else if (requestedId && /^https?:\/\//i.test(requestedId)) {
+    sameMachine = false;
+    serverUrl = requestedId;
+  } else if (!requestedId || requestedId === "sidecar") {
+    sameMachine = process.platform !== "win32";
+    serverUrl = "";
+  } else {
+    throw new Error(`Unknown server endpoint: ${requestedId}`);
+  }
+
+  const opts = ctx.options as Record<string, unknown>;
+  const repoRoot = resolveRepoRootFromCtx(opts, true);
+  if (!repoRoot) {
+    throw new Error(
+      "Magnolia desktop plugin requires options.repoRoot (or MAGNOLIA_REPO_ROOT) in opencode.json",
+    );
+  }
+
+  const pythonBin =
+    optionString(opts, "pythonBin") ||
+    (process.env.MAGNOLIA_PYTHON || "").trim() ||
+    `${repoRoot.replace(/\/+$/, "")}/.venv/bin/python3`;
+
+  const mode = resolveEndpointMode(
+    process.platform,
+    sameMachine,
+    configuredMode(opts),
+    serverUrl,
+  );
+
+  const wslDistro = optionString(opts, "wslDistro") || undefined;
+  const sshHost = optionString(opts, "sshHost") || undefined;
+
+  return {
+    target: {
+      mode,
+      repoRoot,
+      pythonBin,
+      wslDistro,
+      sshHost,
+    },
+    sameMachine,
+    serverUrl,
+  };
+}
+
+function emptyHealthFallback(
+  mode: "local" | "wsl" | "ssh",
+  repoRoot: string,
+  sessionDirectory: string | undefined,
+  detail: string,
+): HealthProbeResult & { readonly mode: "local" | "wsl" | "ssh" } {
+  const ws = classifyWorkspace(repoRoot, sessionDirectory);
+  return {
+    ok: false,
+    checkedAt: new Date().toISOString(),
+    mode,
+    workspaceMode: ws.workspaceMode,
+    workspaceLabel: ws.workspaceLabel,
+    tools: { state: "down", label: "Tools", detail },
+    memory: { state: "down", label: "Memory", detail },
+    perspicacite: { state: "down", label: "Perspicacite", detail },
+    cluster: { state: "na", label: "Cluster", detail },
+    detail,
+  };
+}
+
+function emptyWatchFallback(
+  mode: "local" | "wsl" | "ssh",
+  message: string,
+): PollWatchResult {
+  return {
+    ok: false,
+    checkedAt: new Date().toISOString(),
+    mode,
+    frontAvailable: false,
+    message,
+    selectedLane: "",
+    lanes: [],
+    goals: [],
+    activeGoal: null,
+    goalError: "",
+    jobs: [],
+    totalJobs: 0,
+    pendingCount: 0,
+  };
+}
+
+export default Plugin.define({
+  i18n: {
+    en: {
+      "badge.title": "Magnolia Front",
+      "tab.title": "Magnolia",
+      "command.openWatch": "Open Magnolia Watch Panel",
+      "panel.title": "Magnolia Watch",
+      "health.refresh": "Refresh subsystem health",
+    },
+  },
+
+  main(ctx) {
+    const executeWatchAction = async (
+      serverId: string | undefined,
+      actionLabel: string,
+      callerSignal: AbortSignal | undefined,
+      buildSpec: (target: BridgeTarget) => CommandSpec,
+      timeoutMs = 20_000,
+    ): Promise<WatchActionResult> => {
+      const combined = combineSignals(callerSignal, ctx.signal);
+      try {
+        const { target } = resolveTargetForMain(ctx, serverId);
+        const spec = buildSpec(target);
+        const res = await runCommandSpec(spec, {
+          signal: combined.signal,
+          timeoutMs,
+        });
+        return parseWatchActionResult(res, actionLabel);
+      } catch (err) {
+        return {
+          ok: false,
+          action: actionLabel,
+          exitCode: -1,
+          usedPty: false,
+          message: err instanceof Error ? err.message : String(err),
+          payloadJson: "",
+        };
+      } finally {
+        combined.cleanup();
+      }
+    };
+
+    ctx.provide(MagnoliaBridgeIpc, {
+      async probeEnvironment(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target, sameMachine, serverUrl } = resolveTargetForMain(
+            ctx,
+            input.serverId,
+          );
+          const res = await runCommandSpec(
+            buildTargetCommand(target, [
+              target.pythonBin,
+              "-c",
+              PROBE_FRONT_CODE,
+              "router_runner.front",
+            ]),
+            { signal: combined.signal },
+          );
+          const frontAvailable = res.exitCode === 0 && res.stdout.trim() === "1";
+          return {
+            ok: res.exitCode === 0,
+            os: process.platform,
+            mode: target.mode,
+            sameMachine,
+            serverUrl,
+            repoRoot: target.repoRoot,
+            pythonBin: target.pythonBin,
+            frontAvailable,
+            message:
+              res.exitCode === 0
+                ? frontAvailable
+                  ? "router_runner.front reachable"
+                  : "python ok, router_runner.front not found in repoRoot"
+                : res.stderr.trim() || `probe exited ${res.exitCode}`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            os: process.platform,
+            mode: resolveEndpointMode(
+              process.platform,
+              process.platform !== "win32",
+              configuredMode(ctx.options as Record<string, unknown>),
+            ),
+            sameMachine: false,
+            serverUrl: "",
+            repoRoot: "",
+            pythonBin: "",
+            frontAvailable: false,
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async runPtyGateSelfTest(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const noPty = await runCommandSpec(
+            buildTargetCommand(target, [target.pythonBin, "-c", PTY_SELF_TEST_CODE], {
+              requirePty: false,
+            }),
+            { signal: combined.signal },
+          );
+          const withPty = await runCommandSpec(
+            buildTargetCommand(target, [target.pythonBin, "-c", PTY_SELF_TEST_CODE], {
+              requirePty: true,
+            }),
+            { signal: combined.signal },
+          );
+          const nonTtyBlocked = noPty.exitCode === 3;
+          const ptyAllowed = withPty.exitCode === 0;
+          return {
+            ok: nonTtyBlocked && ptyAllowed,
+            nonTtyBlocked,
+            ptyAllowed,
+            nonTtyExitCode: noPty.exitCode,
+            ptyExitCode: withPty.exitCode,
+            detail: `mode=${target.mode} nonTTY=${noPty.exitCode} pty=${withPty.exitCode}`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            nonTtyBlocked: false,
+            ptyAllowed: false,
+            nonTtyExitCode: -1,
+            ptyExitCode: -1,
+            detail: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async probeHealth(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        const opts = ctx.options as Record<string, unknown>;
+        const fallbackMode = resolveEndpointMode(
+          process.platform,
+          process.platform !== "win32",
+          configuredMode(opts),
+        );
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const sessionDirectory = input.sessionDirectory?.trim() || "";
+          const serveConfigPath = optionString(opts, "serveConfigPath");
+          const res = await runCommandSpec(
+            buildTargetCommand(
+              target,
+              [
+                target.pythonBin,
+                "-",
+                "stdin",
+                sessionDirectory,
+                serveConfigPath,
+              ],
+              { requirePty: false, stdinText: HEALTH_PROBE_PY },
+            ),
+            { signal: combined.signal, timeoutMs: 8000 },
+          );
+          if (res.exitCode !== 0) {
+            const msg = res.stderr.trim() || `health probe exited ${res.exitCode}`;
+            return emptyHealthFallback(
+              target.mode,
+              target.repoRoot,
+              sessionDirectory || undefined,
+              msg,
+            );
+          }
+          const parsed = parseHealthProbeStdout(
+            res.stdout,
+            target.repoRoot,
+            sessionDirectory || undefined,
+          );
+          return {
+            ...parsed,
+            mode: target.mode,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const repoRoot = resolveRepoRootFromCtx(opts, true);
+          return emptyHealthFallback(
+            fallbackMode,
+            repoRoot,
+            input.sessionDirectory,
+            msg,
+          );
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async pollWatch(input, caller) {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        const opts = ctx.options as Record<string, unknown>;
+        const fallbackMode = resolveEndpointMode(
+          process.platform,
+          process.platform !== "win32",
+          configuredMode(opts),
+        );
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildWatchPollSpec(target, input);
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 12_000,
+          });
+          if (res.exitCode !== 0) {
+            return emptyWatchFallback(
+              target.mode,
+              res.stderr.trim() || `watch poll exited ${res.exitCode}`,
+            );
+          }
+          return parseWatchPollStdout(res.stdout, target.mode);
+        } catch (err) {
+          return emptyWatchFallback(
+            fallbackMode,
+            err instanceof Error ? err.message : String(err),
+          );
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async approveGoalStep(input, caller) {
+        return await executeWatchAction(
+          input.serverId,
+          "goal.approve",
+          caller.signal,
+          (target) => buildApproveGoalSpec(target, input),
+        );
+      },
+
+      async rejectGoalStep(input, caller) {
+        return await executeWatchAction(
+          input.serverId,
+          "goal.reject",
+          caller.signal,
+          (target) => buildRejectGoalSpec(target, input),
+        );
+      },
+
+      async controlGoal(input, caller) {
+        return await executeWatchAction(
+          input.serverId,
+          `goal.${input.action}`,
+          caller.signal,
+          (target) => buildControlGoalSpec(target, input),
+          25_000,
+        );
+      },
+
+      async approveWorkItem(input, caller) {
+        return await executeWatchAction(
+          input.serverId,
+          `${input.kind}.approve`,
+          caller.signal,
+          (target) => buildApproveWorkItemSpec(target, input),
+        );
+      },
+
+      async controlWorkItem(input, caller) {
+        return await executeWatchAction(
+          input.serverId,
+          `change.${input.action}`,
+          caller.signal,
+          (target) => buildControlWorkItemSpec(target, input),
+          25_000,
+        );
+      },
+    });
+  },
+
+  setup(ctx) {
+    const bridge = ctx.main(MagnoliaBridgeIpc);
+    const repoRoot = resolveRepoRootFromCtx(
+      ctx.options as Record<string, unknown> | undefined,
+      false,
+    );
+
+    const [health, setHealth] = createSignal<
+      (HealthProbeResult & { readonly directory?: string }) | null
+    >(null);
+    const [healthError, setHealthError] = createSignal<string>("");
+    const [refreshingHealth, setRefreshingHealth] = createSignal(false);
+    const healthInFlight = new Set<AbortController>();
+    let healthSeq = 0;
+
+    const abortAllHealth = () => {
+      for (const controller of healthInFlight) {
+        controller.abort();
+      }
+      healthInFlight.clear();
+    };
+
+    const workspaceFor = (sessionDirectory?: string) => {
+      const lexical = classifyWorkspace(repoRoot, sessionDirectory);
+      const probed = health();
+      if (
+        lexical.workspaceMode === "outside" &&
+        sessionDirectory &&
+        probed &&
+        probed.directory === sessionDirectory &&
+        sessionDirectory === ctx.sessions.current()?.directory
+      ) {
+        return {
+          workspaceMode: probed.workspaceMode,
+          workspaceLabel: probed.workspaceLabel,
+        };
+      }
+      return lexical;
+    };
+
+    const currentWorkspace = () => {
+      const session = ctx.sessions.current();
+      return workspaceFor(session?.directory);
+    };
+
+    const v2ServerDot = (): { readonly state: DotVisualState; readonly detail: string } => {
+      const session = ctx.sessions.current();
+      if (session) {
+        const s = session.server;
+        if (!s.compatible) {
+          return { state: "down", detail: `${s.name} (${s.id}): incompatible version` };
+        }
+        if (s.connected) {
+          return { state: "up", detail: `${s.name} (${s.id}): connected` };
+        }
+        return { state: "connecting", detail: `${s.name} (${s.id}): connecting` };
+      }
+      const ids = ctx.servers?.list() ?? [];
+      const refs = ids
+        .map((id) => ctx.servers.get(id))
+        .filter((ref): ref is NonNullable<typeof ref> => Boolean(ref));
+      const external = refs.filter((ref) => !ref.builtin);
+      const candidates = external.length > 0 ? external : refs;
+      const incompatible = candidates.find((ref) => !ref.compatible);
+      if (incompatible) {
+        return {
+          state: "down",
+          detail: `${incompatible.name} (${incompatible.id}): incompatible version`,
+        };
+      }
+      const connected = candidates.find((ref) => ref.connected && ref.compatible);
+      if (connected) {
+        return { state: "up", detail: `${connected.name} (${connected.id}): connected` };
+      }
+      return { state: "connecting", detail: "Open a session to connect to Magnolia v2 server" };
+    };
+
+    const refreshHealth = async (opts: { readonly force?: boolean } = {}) => {
+      const session = ctx.sessions.current();
+      if (!session && !opts.force) {
+        return;
+      }
+      if (!opts.force && healthInFlight.size > 0) {
+        return;
+      }
+      if (opts.force) {
+        abortAllHealth();
+      }
+      const mySeq = ++healthSeq;
+      const serverId = session?.server.id;
+      const sessionDirectory = session?.directory;
+      const controller = new AbortController();
+      healthInFlight.add(controller);
+      const combined = combineSignals(controller.signal, ctx.signal);
+      setRefreshingHealth(true);
+      try {
+        const res = await bridge.probeHealth(
+          { serverId, sessionDirectory },
+          { signal: combined.signal },
+        );
+        if (ctx.signal.aborted || controller.signal.aborted || mySeq !== healthSeq) {
+          return;
+        }
+        const nowSession = ctx.sessions.current();
+        if (
+          (nowSession?.server.id ?? undefined) !== serverId ||
+          (nowSession?.directory ?? undefined) !== sessionDirectory
+        ) {
+          return;
+        }
+        setHealth({ ...res, directory: sessionDirectory });
+        setHealthError("");
+      } catch (err) {
+        if (!ctx.signal.aborted && !controller.signal.aborted && mySeq === healthSeq) {
+          setHealthError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        combined.cleanup();
+        healthInFlight.delete(controller);
+        if (!ctx.signal.aborted) {
+          setRefreshingHealth(healthInFlight.size > 0);
+        }
+      }
+    };
+
+    createEffect(() => {
+      const session = ctx.sessions.current();
+      void session?.server.id;
+      void session?.directory;
+      untrack(() => {
+        healthSeq += 1;
+        abortAllHealth();
+        setHealth(null);
+        setHealthError("");
+        setRefreshingHealth(false);
+        if (session) {
+          void refreshHealth({ force: true });
+        }
+      });
+    });
+
+    const pollTimer = setInterval(() => {
+      if (ctx.signal.aborted) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (!ctx.sessions.current()) return;
+      void refreshHealth();
+    }, HEALTH_POLL_MS);
+    if (typeof pollTimer === "object" && "unref" in pollTimer) {
+      pollTimer.unref();
+    }
+
+    onCleanup(() => {
+      healthSeq += 1;
+      clearInterval(pollTimer);
+      abortAllHealth();
+    });
+
+    const watchTab: PanelTab = {
+      id: WATCH_TAB_ID,
+      get title() {
+        return ctx.t("tab.title");
+      },
+      closable: "hover",
+      fallback: true,
+    };
+
+    const openWatch = () => {
+      const session = ctx.sessions.current();
+      if (!session) return;
+      ctx.layout.open(`${ctx.id}:${WATCH_TAB_ID}`, session);
+    };
+
+    ctx.add(Command, () => ({
+      id: "open-watch",
+      title: ctx.t("command.openWatch"),
+      slash: { name: "magnolia-watch" },
+      enabled: Boolean(ctx.sessions.current()),
+      run: () => openWatch(),
+    }));
+
+    ctx.add(Slot, {
+      at: "session.header",
+      order: 10,
+      render: (input) => {
+        const toggle = () =>
+          ctx.layout.toggle(`${ctx.id}:${WATCH_TAB_ID}`, input.session);
+        const ws = () => workspaceFor(input.session.directory);
+        return (
+          <div style={{ display: "inline-flex", "align-items": "center", gap: "6px" }}>
+            <Show
+              when={!input.compact}
+              fallback={
+                <span
+                  style={modeBadgeStyle(ws().workspaceMode)}
+                  title={
+                    ws().workspaceMode === "front"
+                      ? "Front Desk workspace (projects/front)"
+                      : `Developer mode: ${input.session.directory}`
+                  }
+                >
+                  <span
+                    style={{
+                      width: "6px",
+                      height: "6px",
+                      "border-radius": "9999px",
+                      background:
+                        ws().workspaceMode === "front" ? "#16a34a" : "#d97706",
+                    }}
+                  />
+                  {ws().workspaceMode === "front" ? "Front" : "Dev"}
+                </span>
+              }
+            >
+              <span
+                style={modeBadgeStyle(ws().workspaceMode)}
+                title={
+                  ws().workspaceMode === "front"
+                    ? "Front Desk workspace (projects/front)"
+                    : `Developer mode — outside projects/front (${input.session.directory})`
+                }
+              >
+                <span
+                  style={{
+                    width: "6px",
+                    height: "6px",
+                    "border-radius": "9999px",
+                    background:
+                      ws().workspaceMode === "front" ? "#16a34a" : "#d97706",
+                  }}
+                />
+                {ws().workspaceLabel}
+              </span>
+            </Show>
+            <Show
+              when={!input.compact}
+              fallback={
+                <ctx.ui.Tooltip value={ctx.t("badge.title")}>
+                  <ctx.ui.IconButton
+                    icon="sliders"
+                    label={ctx.t("badge.title")}
+                    size="small"
+                    variant="ghost"
+                    onClick={toggle}
+                  />
+                </ctx.ui.Tooltip>
+              }
+            >
+              <ctx.ui.Button
+                size="small"
+                variant="ghost"
+                icon="sliders"
+                onClick={toggle}
+              >
+                {ctx.t("badge.title")}
+              </ctx.ui.Button>
+            </Show>
+          </div>
+        );
+      },
+    });
+
+    ctx.add(Slot, {
+      at: "window.bottom",
+      order: 10,
+      render: () => {
+        const ws = () => currentWorkspace();
+        const h = () => health();
+        const v2 = () => v2ServerDot();
+        return (
+          <div
+            style={{
+              display: "flex",
+              "align-items": "center",
+              "justify-content": "space-between",
+              gap: "12px",
+              padding: "4px 12px",
+              "font-size": "11px",
+              "border-top": "1px solid var(--border-weak-base, rgba(128,128,128,0.2))",
+            }}
+          >
+            <div style={{ display: "flex", "align-items": "center", gap: "10px", "flex-wrap": "wrap" }}>
+              <span
+                style={modeBadgeStyle(ws().workspaceMode)}
+                title={
+                  ws().workspaceMode === "front"
+                    ? "Front Desk workspace (projects/front)"
+                    : "Developer mode — outside projects/front"
+                }
+              >
+                {ws().workspaceLabel}
+              </span>
+              <HealthDot label="v2" state={v2().state} detail={v2().detail} />
+              <HealthDot
+                label="Tools"
+                state={h()?.tools.state ?? (ctx.sessions.current() ? "connecting" : "na")}
+                detail={h()?.tools.detail ?? "Open a session or click refresh to probe"}
+              />
+              <HealthDot
+                label="Memory"
+                state={h()?.memory.state ?? (ctx.sessions.current() ? "connecting" : "na")}
+                detail={h()?.memory.detail ?? "Open a session or click refresh to probe"}
+              />
+              <HealthDot
+                label="Perspicacite"
+                state={h()?.perspicacite.state ?? (ctx.sessions.current() ? "connecting" : "na")}
+                detail={h()?.perspicacite.detail ?? "Open a session or click refresh to probe"}
+              />
+              <HealthDot
+                label="Cluster"
+                state={h()?.cluster.state ?? (ctx.sessions.current() ? "connecting" : "na")}
+                detail={h()?.cluster.detail ?? "Open a session or click refresh to probe"}
+              />
+            </div>
+            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+              <Show when={healthError()}>
+                <span style={{ color: "#dc2626" }} title={healthError()}>
+                  probe error
+                </span>
+              </Show>
+              <ctx.ui.Tooltip value={ctx.t("health.refresh")}>
+                <ctx.ui.IconButton
+                  icon="refresh"
+                  label={ctx.t("health.refresh")}
+                  size="small"
+                  variant="ghost"
+                  busy={refreshingHealth()}
+                  onClick={() => void refreshHealth({ force: true })}
+                />
+              </ctx.ui.Tooltip>
+            </div>
+          </div>
+        );
+      },
+    });
+
+    ctx.add(Panel, {
+      id: WATCH_TAB_ID,
+      region: "side",
+      width: 440,
+      list: (input) => (input.open.includes(WATCH_TAB_ID) ? [watchTab] : []),
+      render: (props) => (
+        <WatchPanel
+          ui={{ Button: ctx.ui.Button }}
+          t={(key) => ctx.t(key)}
+          rootSignal={ctx.signal}
+          bridge={bridge}
+          serverId={props.session.server.id}
+          serverName={props.session.server.name}
+          workspace={() => workspaceFor(props.session.directory)}
+          modeBadgeStyle={modeBadgeStyle}
+          health={health}
+          refreshingHealth={refreshingHealth}
+          onRefreshHealth={() => void refreshHealth({ force: true })}
+          combineSignals={combineSignals}
+        />
+      ),
+    });
+  },
+});
