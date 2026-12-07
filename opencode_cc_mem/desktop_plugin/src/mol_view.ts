@@ -12,11 +12,7 @@ import {
   type BridgeTarget,
   type CommandSpec,
 } from "./bridge.js";
-import {
-  assertSafeRelPath,
-  type MolColorScheme,
-  type MolStyleMode,
-} from "./artifacts.js";
+import type { MolColorScheme, MolStyleMode } from "./artifacts.js";
 
 export type MolPickMode = "select" | "distance" | "angle" | "dihedral";
 export type MolMeasureMode = Exclude<MolPickMode, "select">;
@@ -98,7 +94,6 @@ export type MolViewCommand =
 const MAX_ATOM_FIELD = 12;
 const MAX_CHAIN = 4;
 const MAX_MEASURE_ATOMS = 4;
-const MAX_QUEUE = 32;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -266,26 +261,6 @@ export function molEventChatText(ev: MolViewEvent, fileLabel: string): string {
   return `Cleared all measurements and labels${file}.`;
 }
 
-/** Bounded FIFO for main-process -> renderer declarative view commands. */
-export class MolViewCommandQueue {
-  private items: MolViewCommand[] = [];
-
-  push(cmd: MolViewCommand): void {
-    if (this.items.length >= MAX_QUEUE) this.items.shift();
-    this.items.push(cmd);
-  }
-
-  drain(): MolViewCommand[] {
-    const out = this.items;
-    this.items = [];
-    return out;
-  }
-
-  get size(): number {
-    return this.items.length;
-  }
-}
-
 /**
  * Exact geometry probe (distance / angle / dihedral / vicinity) for PDB and
  * SDF files. ASCII-only; prints one JSON line. Selectors are atom objects:
@@ -333,9 +308,17 @@ const MOL_GEOMETRY_LINES = [
   "        n = int(lines[3][0:3])",
   "    except ValueError:",
   "        fail('SDF counts line not understood (need V2000)')",
+  "    if n <= 0 or len(lines) < 4 + n:",
+  "        fail('SDF truncated: counts line promises %d atoms, file has %d lines' % (n, len(lines)))",
   "    atoms = []",
   "    for i in range(n):",
   "        parts = lines[4 + i].split()",
+  "        if len(parts) < 4:",
+  "            fail('SDF atom line %d is too short' % (i + 1))",
+  "        try:",
+  "            x, y, z = float(parts[0]), float(parts[1]), float(parts[2])",
+  "        except ValueError:",
+  "            fail('SDF atom line %d has non-numeric coordinates' % (i + 1))",
   "        atoms.append({",
   "            'index': i,",
   "            'serial': i + 1,",
@@ -343,38 +326,43 @@ const MOL_GEOMETRY_LINES = [
   "            'resn': 'LIG',",
   "            'chain': '',",
   "            'resi': 1,",
-  "            'x': float(parts[0]),",
-  "            'y': float(parts[1]),",
-  "            'z': float(parts[2]),",
+  "            'x': x,",
+  "            'y': y,",
+  "            'z': z,",
   "        })",
   "    return atoms",
   "",
   "def load(path):",
   "    ext = os.path.splitext(path)[1].lower()",
-  "    if ext in ('.pdb', '.ent'):",
+  "    if ext in ('.pdb', '.ent', '.pdbqt', '.pqr'):",
   "        return parse_pdb(path)",
   "    if ext in ('.sdf', '.mol'):",
   "        return parse_sdf(path)",
   "    fail('unsupported format: ' + ext)",
   "",
   "def select(atoms, sel):",
-  "    if 'index' in sel:",
-  "        for a in atoms:",
-  "            if a['index'] == int(sel['index']):",
-  "                return a",
-  "        fail('no atom with index ' + str(sel['index']))",
-  "    if 'serial' in sel:",
-  "        for a in atoms:",
-  "            if a['serial'] == int(sel['serial']):",
-  "                return a",
-  "        fail('no atom with serial ' + str(sel['serial']))",
-  "    chain = str(sel.get('chain', ''))",
-  "    resi = int(sel.get('resi', 0))",
-  "    name = str(sel.get('atom', ''))",
+  "    if not isinstance(sel, dict):",
+  "        fail('atom selector must be an object')",
+  "    try:",
+  "        if 'index' in sel:",
+  "            for a in atoms:",
+  "                if a['index'] == int(sel['index']):",
+  "                    return a",
+  "            fail('no atom with index ' + str(sel['index']))",
+  "        if 'serial' in sel:",
+  "            for a in atoms:",
+  "                if a['serial'] == int(sel['serial']):",
+  "                    return a",
+  "            fail('no atom with serial ' + str(sel['serial']))",
+  "        chain = str(sel.get('chain', '') or '')",
+  "        resi = int(sel.get('resi', 0))",
+  "        name = str(sel.get('atom', ''))",
+  "    except (ValueError, TypeError):",
+  "        fail('bad atom selector fields')",
   "    for a in atoms:",
-  "        if a['chain'] == chain and a['resi'] == resi and a['atom'] == name:",
+  "        if (not chain or a['chain'] == chain) and a['resi'] == resi and a['atom'] == name:",
   "            return a",
-  "    fail('no atom matching %s:%s %s' % (chain, resi, name))",
+  "    fail('no atom matching %s:%s %s' % (chain or '*', resi, name))",
   "",
   "def vec(a, b):",
   "    return (a['x'] - b['x'], a['y'] - b['y'], a['z'] - b['z'])",
@@ -421,20 +409,45 @@ const MOL_GEOMETRY_LINES = [
   "def ref(a):",
   "    return {k: a[k] for k in ('index', 'serial', 'chain', 'resi', 'resn', 'atom')}",
   "",
+  "def resolve_path(root, rel):",
+  "    # Accept projects/<lane>/<file> and opencode_cc_mem/projects/<lane>/<file>.",
+  "    # Lane directories are symlinks into project_magnolia-data, so confine",
+  "    # inside realpath(lane_root) instead of the repository root.",
+  "    rel_norm = rel.replace('\\\\', '/')",
+  "    if rel_norm.startswith('projects/'):",
+  "        rel_norm = 'opencode_cc_mem/' + rel_norm",
+  "    prefix = 'opencode_cc_mem/projects/'",
+  "    if rel_norm.startswith(prefix):",
+  "        parts = rel_norm[len(prefix):].split('/', 1)",
+  "        if len(parts) != 2 or not parts[0] or not parts[1]:",
+  "            fail('lane path must be projects/<lane>/<relative file>')",
+  "        lane_root = os.path.realpath(os.path.join(root, 'opencode_cc_mem', 'projects', parts[0]))",
+  "        if not os.path.isdir(lane_root):",
+  "            fail('unknown lane directory: ' + parts[0])",
+  "        path = os.path.realpath(os.path.join(lane_root, parts[1]))",
+  "        if path != lane_root and not path.startswith(lane_root + os.sep):",
+  "            fail('path escapes lane root')",
+  "        return path",
+  "    path = os.path.realpath(os.path.join(root, rel_norm))",
+  "    if path != root and not path.startswith(root + os.sep):",
+  "        fail('path escapes repository root')",
+  "    return path",
+  "",
   "def main():",
   "    if len(sys.argv) < 6:",
   "        fail('usage: python - stdin repo_root rel_path op selectors_json')",
   "    repo, rel, op, sel_json = sys.argv[2:6]",
   "    root = os.path.realpath(repo)",
-  "    path = os.path.realpath(os.path.join(root, rel))",
-  "    if path != root and not path.startswith(root + os.sep):",
-  "        fail('path escapes repository root')",
+  "    path = resolve_path(root, rel)",
   "    if not os.path.isfile(path):",
   "        fail('not a file: ' + rel)",
   "    atoms = load(path)",
   "    if not atoms:",
   "        fail('no atoms parsed from ' + rel)",
-  "    sels = json.loads(sel_json)",
+  "    try:",
+  "        sels = json.loads(sel_json)",
+  "    except ValueError:",
+  "        fail('selectors are not valid JSON')",
   "    if op in ('distance', 'angle', 'dihedral'):",
   "        need = {'distance': 2, 'angle': 3, 'dihedral': 4}[op]",
   "        if not isinstance(sels, list) or len(sels) != need:",
@@ -451,12 +464,19 @@ const MOL_GEOMETRY_LINES = [
   "            unit = 'degree'",
   "        emit({'ok': True, 'op': op, 'value': value, 'unit': unit, 'atoms': [ref(a) for a in picked]})",
   "    if op == 'vicinity':",
-  "        center = [a for a in atoms if a['chain'] == str(sels.get('chain', '')) and a['resi'] == int(sels.get('resi', 0))]",
-  "        if not center:",
-  "            fail('no atoms in residue %s:%s' % (sels.get('chain', ''), sels.get('resi', 0)))",
-  "        radius = float(sels.get('radius', 5.0))",
-  "        if radius <= 0 or radius > 50:",
+  "        if not isinstance(sels, dict):",
+  "            fail('vicinity selectors must be an object')",
+  "        try:",
+  "            chain = str(sels.get('chain', '') or '')",
+  "            resi = int(sels.get('resi', 0))",
+  "            radius = float(sels.get('radius', 5.0))",
+  "        except (ValueError, TypeError):",
+  "            fail('bad vicinity selector fields')",
+  "        if not math.isfinite(radius) or radius <= 0 or radius > 50:",
   "            fail('radius out of range (0, 50]')",
+  "        center = [a for a in atoms if (not chain or a['chain'] == chain) and a['resi'] == resi]",
+  "        if not center:",
+  "            fail('no atoms in residue %s:%s' % (chain or '*', resi))",
   "        center_ids = set(a['index'] for a in center)",
   "        near = [a for a in atoms if a['index'] not in center_ids and min(dist(a, c) for c in center) <= radius]",
   "        residues = sorted(set('%s:%d' % (a['chain'], a['resi']) for a in near))",
@@ -481,33 +501,6 @@ export interface MolGeometryResult {
   readonly message: string;
 }
 
-export function buildMolGeometrySpec(
-  target: BridgeTarget,
-  params: {
-    readonly relPath: string;
-    readonly op: MolGeometryOp;
-    readonly selectors: unknown;
-  },
-): CommandSpec {
-  const relPath = assertSafeRelPath(params.relPath);
-  return buildTargetCommand(
-    target,
-    [
-      target.pythonBin,
-      "-",
-      "stdin",
-      target.repoRoot,
-      relPath,
-      params.op,
-      JSON.stringify(params.selectors),
-    ],
-    {
-      requirePty: false,
-      stdinText: MOL_GEOMETRY_PY,
-    },
-  );
-}
-
 /**
  * Command channel between the server-side `magnolia_view_structure` tool and
  * the Desktop main process: one JSON command per line, appended by the tool,
@@ -525,6 +518,9 @@ const MOL_VIEW_TAIL_LINES = [
   "    print(json.dumps({'offset': 0, 'commands': []}))",
   "    sys.exit(0)",
   "size = os.path.getsize(path)",
+  "if offset < 0:",
+  "    print(json.dumps({'offset': size, 'commands': []}))",
+  "    sys.exit(0)",
   "if offset > size:",
   "    offset = 0",
   "with open(path, 'rb') as fh:",
@@ -553,7 +549,8 @@ export function buildMolViewTailSpec(
   target: BridgeTarget,
   offset: number,
 ): CommandSpec {
-  const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+  // -1 is the EOF sentinel: the first poll for a target skips old history.
+  const safeOffset = Number.isSafeInteger(offset) && offset >= -1 ? offset : -1;
   return buildTargetCommand(
     target,
     [

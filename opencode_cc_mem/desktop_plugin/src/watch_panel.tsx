@@ -19,7 +19,6 @@ import {
   validateMolViewEvent,
   vicinityLabel,
   type MolViewEvent,
-  type MolVicinity,
 } from "./mol_view.js";
 import type {
   ActStagingEntryResult,
@@ -2247,9 +2246,9 @@ export function WatchPanel(props: WatchPanelProps) {
           const doc = () => artifactContent();
           // D6: interactive viewer state (picks/measurements from the sandboxed
           // iframe) and declarative commands from magnolia_view_structure.
-          const [molVicinity, setMolVicinity] = createSignal<MolVicinity | null>(null);
           const [molEvents, setMolEvents] = createSignal<readonly MolViewEvent[]>([]);
           let molFrame: HTMLIFrameElement | undefined;
+          let molPollInFlight = false;
 
           const molEventLabel = (ev: MolViewEvent): string => {
             if (ev.type === "measurement") return measurementLabel(ev);
@@ -2272,11 +2271,12 @@ export function WatchPanel(props: WatchPanelProps) {
             // Reset per-structure viewer state when another artifact opens.
             selectedArtifactPath();
             setMolEvents([]);
-            setMolVicinity(null);
           });
 
           const molCommandTimer = setInterval(() => {
+            if (molPollInFlight) return;
             if (!molSrcDoc() || typeof props.bridge.pollMolViewCommands !== "function") return;
+            molPollInFlight = true;
             void props.bridge
               .pollMolViewCommands({ serverId: props.serverId })
               .then((res) => {
@@ -2284,12 +2284,11 @@ export function WatchPanel(props: WatchPanelProps) {
                   const cmd = validateMolViewCommand(raw);
                   if (!cmd) continue;
                   if (cmd.kind === "style") {
+                    // Style changes need a rebuild (3Dmol style is not patched
+                    // in place); every other command goes to the live iframe,
+                    // so vicinity/clear no longer reload WebGL or re-emit chips.
                     setMolStyle(cmd.styleMode);
                     setMolColor(cmd.colorScheme);
-                  } else if (cmd.kind === "vicinity") {
-                    setMolVicinity(cmd.vicinity);
-                  } else if (cmd.kind === "clear_vicinity") {
-                    setMolVicinity(null);
                   } else {
                     molFrame?.contentWindow?.postMessage(
                       { source: "magnolia.mol.host", command: cmd },
@@ -2298,7 +2297,10 @@ export function WatchPanel(props: WatchPanelProps) {
                   }
                 }
               })
-              .catch(() => {});
+              .catch(() => {})
+              .finally(() => {
+                molPollInFlight = false;
+              });
           }, 1500);
 
           onCleanup(() => {
@@ -2319,7 +2321,6 @@ export function WatchPanel(props: WatchPanelProps) {
               label: currentDoc.name,
               styleMode: molStyle(),
               colorScheme: molColor(),
-              vicinity: molVicinity(),
             });
           });
 

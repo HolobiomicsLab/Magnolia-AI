@@ -1,5 +1,12 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import {
@@ -10,6 +17,7 @@ import {
   MOL_VIEW_COMMANDS_RELPATH,
   measurementLabel,
   parseMolGeometryStdout,
+  validateMolViewCommand,
   vicinityLabel,
   type MolGeometryOp,
   type MolPickMode,
@@ -90,6 +98,7 @@ function runGeometryProbe(params: {
     });
     child.on("error", (err) => {
       clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onAbort);
       rejectPromise(err);
     });
     child.on("close", (code) => {
@@ -120,10 +129,30 @@ const plugin: Plugin.Plugin = {
     const commandsPath = join(repoRoot, MOL_VIEW_COMMANDS_RELPATH);
 
     const pushViewCommand = (cmd: MolViewCommand): string => {
+      // Validate every command at the boundary: `measure` carries atoms parsed
+      // from Python stdout, which must not reach the iframe unchecked.
+      const valid = validateMolViewCommand(cmd);
+      if (!valid) throw new Error("invalid view command");
       mkdirSync(dirname(commandsPath), { recursive: true });
-      appendFileSync(commandsPath, JSON.stringify(cmd) + "\n", {
+      appendFileSync(commandsPath, JSON.stringify(valid) + "\n", {
         encoding: "utf8",
       });
+      // Rotation: keep the last 64 commands once the channel exceeds 64 KB.
+      // The GUI tail reader resets its offset when the file shrinks.
+      try {
+        if (statSync(commandsPath).size > 64 * 1024) {
+          const lines = readFileSync(commandsPath, "utf8")
+            .split("\n")
+            .filter((line) => line.trim());
+          writeFileSync(
+            commandsPath,
+            lines.slice(-64).join("\n") + "\n",
+            "utf8",
+          );
+        }
+      } catch {
+        // Rotation is best-effort; a failed trim never blocks the command.
+      }
       return "View command recorded; the open structure preview applies it within ~2 s.";
     };
 
@@ -134,11 +163,14 @@ const plugin: Plugin.Plugin = {
           description:
             "Control the OpenCode Desktop 3Dmol structure preview and compute exact molecular geometry. " +
             "Actions: measure_distance / measure_angle / measure_dihedral (needs atoms: 2/3/4 selectors, each " +
-            "{chain,resi,atom} for PDB or {index} 0-based / {serial}), show_vicinity (resi, optional chain, " +
-            "radius<=50), clear_vicinity, focus_residue (resi, optional chain), set_style (styleMode, " +
-            "colorScheme), set_pick_mode (mode). path is the structure file relative to the repository root " +
-            "(e.g. projects/<lane>/runs/<run>/pose.pdb). Measurements return exact values in Angstrom/degrees " +
-            "and are drawn in the preview; view actions update the preview without reloading the structure.",
+            "{chain,resi,atom} for PDB or {index} 0-based / {serial}), show_vicinity (resi, optional chain; " +
+            "blank or omitted chain = any chain, radius<=50), clear_vicinity, focus_residue (resi, optional " +
+            "chain), set_style (styleMode, colorScheme), set_pick_mode (mode). path is the structure file " +
+            "relative to the repository root as projects/<lane>/<file> or " +
+            "opencode_cc_mem/projects/<lane>/<file> (lane directories may be symlinks; e.g. " +
+            "projects/xiulian/runs/2026-12-07_x/pose.pdb). Measurements return exact values in " +
+            "Angstrom/degrees and are drawn in the preview; view actions update the preview without " +
+            "reloading the structure.",
           input: {
             type: "object",
             additionalProperties: false,
@@ -282,6 +314,15 @@ const plugin: Plugin.Plugin = {
               if (selectors.length !== needed) {
                 return {
                   content: `ERROR: ${action} needs exactly ${needed} atom selectors`,
+                };
+              }
+              if (
+                !selectors.every(
+                  (s) => typeof s === "object" && s !== null && !Array.isArray(s),
+                )
+              ) {
+                return {
+                  content: "ERROR: atoms must be an array of selector objects",
                 };
               }
               const stdout = await runGeometryProbe({

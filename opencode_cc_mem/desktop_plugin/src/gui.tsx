@@ -292,9 +292,12 @@ export default Plugin.define({
   },
 
   main(ctx) {
-    // D6: byte offset into the view-command JSONL written by the server-side
-    // magnolia_view_structure tool (see index.ts).
-    let molViewOffset = 0;
+    // D6: per-target byte offset into the view-command JSONL written by the
+    // server-side magnolia_view_structure tool (see index.ts). A target's
+    // first poll uses -1 (EOF sentinel), so prior sessions' commands are
+    // never replayed onto a newly opened structure.
+    const molViewOffsets = new Map<string, number>();
+    const molViewInFlight = new Set<string>();
     const executeWatchAction = async (
       serverId: string | undefined,
       actionLabel: string,
@@ -328,19 +331,27 @@ export default Plugin.define({
     ctx.provide(MagnoliaBridgeIpc, {
       async pollMolViewCommands(input, caller) {
         const combined = combineSignals(caller.signal, ctx.signal);
+        let key = "";
         try {
           const { target } = resolveTargetForMain(ctx, input.serverId);
+          key = `${target.mode}:${target.repoRoot}`;
+          // Serialize polls per target: an overlapping poll must not read the
+          // same byte offset twice (SSH/WSL can exceed the 1.5 s interval).
+          if (molViewInFlight.has(key)) return { commands: [] };
+          molViewInFlight.add(key);
+          const offset = molViewOffsets.has(key) ? molViewOffsets.get(key)! : -1;
           const res = await runCommandSpec(
-            buildMolViewTailSpec(target, molViewOffset),
+            buildMolViewTailSpec(target, offset),
             { signal: combined.signal, timeoutMs: 10_000 },
           );
           if (res.exitCode !== 0) return { commands: [] };
           const parsed = parseMolViewTailStdout(res.stdout);
-          molViewOffset = parsed.offset;
+          molViewOffsets.set(key, parsed.offset);
           return { commands: [...parsed.commands] };
         } catch {
           return { commands: [] };
         } finally {
+          if (key) molViewInFlight.delete(key);
           combined.cleanup();
         }
       },

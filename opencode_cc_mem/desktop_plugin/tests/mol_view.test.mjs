@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -276,15 +276,97 @@ test("D6 command-channel tail probe reads complete lines and tracks offsets", ()
   }
 });
 
-test("D6 MolViewCommandQueue is bounded FIFO", () => {
-  const q = new mv.MolViewCommandQueue();
-  for (let i = 0; i < 40; i += 1) q.push({ kind: "focus", resi: i, chain: "A" });
-  assert.equal(q.size, 32);
-  const drained = q.drain();
-  assert.equal(drained.length, 32);
-  assert.equal(drained[0].resi, 8);
-  assert.equal(drained[31].resi, 39);
-  assert.equal(q.size, 0);
+test("D6 lane paths resolve through symlinked project stores (B1)", () => {
+  const root = mkdtempSync(join(tmpdir(), "magnolia-d6-lane-"));
+  const outside = mkdtempSync(join(tmpdir(), "magnolia-d6-lane-outside-"));
+  const secretDir = mkdtempSync(join(tmpdir(), "magnolia-d6-lane-secret-"));
+  try {
+    writeFileSync(join(outside, "test.pdb"), PDB_LINES.join("\n") + "\nEND\n");
+    writeFileSync(join(secretDir, "secret.pdb"), PDB_LINES.join("\n") + "\nEND\n");
+    mkdirSync(join(root, "opencode_cc_mem", "projects"), { recursive: true });
+    symlinkSync(outside, join(root, "opencode_cc_mem", "projects", "xiulian"));
+    const selectors = [
+      { chain: "A", resi: 1, atom: "CA" },
+      { chain: "A", resi: 2, atom: "CA" },
+    ];
+    const viaShort = runPy(mv.MOL_GEOMETRY_PY, [root, "projects/xiulian/test.pdb", "distance", JSON.stringify(selectors)]);
+    assert.equal(viaShort.ok, true);
+    assert.equal(viaShort.value, 5.0);
+    const viaLong = runPy(mv.MOL_GEOMETRY_PY, [root, "opencode_cc_mem/projects/xiulian/test.pdb", "distance", JSON.stringify(selectors)]);
+    assert.equal(viaLong.ok, true);
+
+    // A symlink inside the lane that points outside the lane must still fail.
+    symlinkSync(join(secretDir, "secret.pdb"), join(outside, "escape-link.pdb"));
+    const escaped = runPy(mv.MOL_GEOMETRY_PY, [root, "projects/xiulian/escape-link.pdb", "distance", JSON.stringify(selectors)]);
+    assert.equal(escaped.ok, false);
+    assert.match(escaped.message, /escapes lane root/);
+
+    const unknown = runPy(mv.MOL_GEOMETRY_PY, [root, "projects/nope/test.pdb", "distance", JSON.stringify(selectors)]);
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.message, /unknown lane/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+  }
+});
+
+test("D6 blank or omitted chain is a wildcard (B2)", () => {
+  const root = mkdtempSync(join(tmpdir(), "magnolia-d6-chain-"));
+  try {
+    writeFileSync(join(root, "test.pdb"), PDB_LINES.join("\n") + "\nEND\n");
+    const noChain = runPy(mv.MOL_GEOMETRY_PY, [
+      root,
+      "test.pdb",
+      "distance",
+      JSON.stringify([{ resi: 1, atom: "CA" }, { resi: 2, atom: "CA" }]),
+    ]);
+    assert.equal(noChain.ok, true);
+    assert.equal(noChain.value, 5.0);
+    const emptyChain = runPy(mv.MOL_GEOMETRY_PY, [
+      root,
+      "test.pdb",
+      "distance",
+      JSON.stringify([
+        { chain: "", resi: 1, atom: "CA" },
+        { chain: "", resi: 2, atom: "CA" },
+      ]),
+    ]);
+    assert.equal(emptyChain.ok, true);
+    const vic = runPy(mv.MOL_GEOMETRY_PY, [root, "test.pdb", "vicinity", JSON.stringify({ resi: 1, radius: 5 })]);
+    assert.equal(vic.ok, true);
+    assert.equal(vic.atomCount, 10);
+    // A real but wrong chain still fails (wildcard is not "ignore chain").
+    const wrong = runPy(mv.MOL_GEOMETRY_PY, [
+      root,
+      "test.pdb",
+      "vicinity",
+      JSON.stringify({ chain: "B", resi: 1, radius: 5 }),
+    ]);
+    assert.equal(wrong.ok, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("D6 tail probe EOF sentinel skips prior-session history (B3)", () => {
+  const root = mkdtempSync(join(tmpdir(), "magnolia-d6-eof-"));
+  try {
+    const rel = ".magnolia/desktop/mol-view-commands.jsonl";
+    const file = join(root, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    const old = JSON.stringify({ kind: "clear_vicinity" }) + "\n";
+    writeFileSync(file, old);
+    const eof = runPy(mv.MOL_VIEW_TAIL_PY, [root, rel, "-1"]);
+    assert.equal(eof.offset, Buffer.byteLength(old));
+    assert.equal(eof.commands.length, 0);
+    writeFileSync(file, old + JSON.stringify({ kind: "focus", resi: 3, chain: "A" }) + "\n");
+    const next = runPy(mv.MOL_VIEW_TAIL_PY, [root, rel, String(eof.offset)]);
+    assert.equal(next.commands.length, 1);
+    assert.equal(next.commands[0].resi, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("D6 server plugin tool measures exactly and appends declarative commands", async () => {
@@ -340,6 +422,11 @@ test("D6 server plugin tool measures exactly and appends declarative commands", 
       { signal: new AbortController().signal },
     );
     assert.match(bad.content, /ERROR/);
+    const nonObject = await registered.execute(
+      { path: "test.pdb", action: "measure_distance", atoms: [null, { index: 0 }] },
+      { signal: new AbortController().signal },
+    );
+    assert.match(nonObject.content, /selector objects/);
     const missing = await registered.execute(
       { path: "test.pdb", action: "measure_distance", atoms: [{ chain: "A", resi: 99, atom: "CA" }, { index: 0 }] },
       { signal: new AbortController().signal },
@@ -362,18 +449,32 @@ test("D6 server plugin tool measures exactly and appends declarative commands", 
   }
 });
 
-test("D6 headless Chromium renders the interactive viewer with WebGL", () => {
-  const chromium = [
+test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
+  const candidates = [
     process.env.CHROMIUM_BIN,
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium-browser",
     "/usr/bin/chromium",
     "/snap/bin/chromium",
-  ].find((p) => p && existsSync(p));
-  assert.ok(chromium, "a Chromium binary is required for the WebGL smoke test");
+  ];
+  // A broken Ubuntu snap shim answers --version but cannot read files outside
+  // $HOME; ignore anything that fails the version probe.
+  const chromium = candidates.find((p) => {
+    if (!p || !existsSync(p)) return false;
+    const probe = spawnSync(p, ["--version"], { encoding: "utf8", timeout: 15_000 });
+    return probe.status === 0 && /chrom/i.test(probe.stdout || "");
+  });
+  if (!chromium) {
+    if (process.env.MAGNOLIA_REQUIRE_CHROMIUM === "1") {
+      assert.fail("MAGNOLIA_REQUIRE_CHROMIUM=1 but no runnable Chromium was found");
+    }
+    t.skip("no runnable Chromium binary; set CHROMIUM_BIN to enable the WebGL smoke test");
+    return;
+  }
 
-  const root = mkdtempSync(join(tmpdir(), "magnolia-d6-webgl-"));
+  // Under $HOME so a working snap Chromium can read the file too.
+  const root = mkdtempSync(join(homedir(), ".magnolia-d6-webgl-"));
   try {
     const script3dmol = readFileSync(resolve(PLUGIN_ROOT, "assets", "3Dmol-min.js"), "utf8");
     const html = artifacts.buildSandboxedMolHtml({
