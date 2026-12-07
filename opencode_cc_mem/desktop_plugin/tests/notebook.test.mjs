@@ -1,0 +1,234 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { pathToFileURL, fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = resolve(__dirname, "..");
+const REPO_ROOT = resolve(PLUGIN_ROOT, "../..");
+const FRONT_ROOT = existsSync(
+  "/home/tjiang/repos/project_magnolia-front/opencode_cc_mem/router_runner/front.py",
+)
+  ? "/home/tjiang/repos/project_magnolia-front"
+  : REPO_ROOT;
+const PYTHON_BIN = existsSync("/home/tjiang/repos/project_magnolia/.venv/bin/python3")
+  ? "/home/tjiang/repos/project_magnolia/.venv/bin/python3"
+  : "python3";
+
+const notebook = await import(
+  pathToFileURL(resolve(PLUGIN_ROOT, "dist", "notebook.js")).href
+);
+
+test("D4 notebook & collegium Python probes stay ASCII and enforce H1 PTY on share --yes", () => {
+  for (const script of [
+    notebook.NOTEBOOK_LIST_PY,
+    notebook.NOTEBOOK_READ_PY,
+    notebook.STAGING_ACT_PY,
+    notebook.COLLEGIUM_PROBE_PY,
+  ]) {
+    assert.equal(/^[\x00-\x7f]*$/.test(script), true);
+  }
+
+  assert.equal(notebook.assertEntryId("20261207_lesson.md"), "20261207_lesson.md");
+  assert.equal(notebook.assertEntryId("workspace:haddock3"), "workspace:haddock3");
+  for (const bad of ["", "../secret.md", "/etc/passwd", "foo\\bar.md", "bad\0.md"]) {
+    assert.throws(() => notebook.assertEntryId(bad));
+  }
+
+  const target = { mode: "local", repoRoot: REPO_ROOT, pythonBin: PYTHON_BIN };
+  const previewSpec = notebook.buildShareCollegiumDraftSpec(target, {
+    draftId: "drf_1234",
+    previewOnly: true,
+  });
+  assert.equal(previewSpec.usedPty, false);
+  assert.equal(previewSpec.args.includes("--yes"), false);
+
+  const sendSpec = notebook.buildShareCollegiumDraftSpec(target, {
+    draftId: "drf_1234",
+    previewOnly: false,
+  });
+  assert.equal(sendSpec.usedPty, true);
+  assert.equal(sendSpec.args.includes("--yes"), true);
+  assert.throws(() =>
+    notebook.buildShareCollegiumDraftSpec(target, { draftId: "--help", previewOnly: false }),
+  );
+});
+
+test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium no-token status", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "magnolia-d4-"));
+  try {
+    const codeDir = join(tempRoot, "opencode_cc_mem");
+    const projDir = join(codeDir, "projects", "front");
+    const stagingDir = join(projDir, ".magnolia", "staging");
+    const entriesDir = join(projDir, ".magnolia", "entries");
+    const skillDir = join(codeDir, ".opencode", "skills", "docking-site-definition");
+    const rulesDir = join(codeDir, "rules");
+    mkdirSync(stagingDir, { recursive: true });
+    mkdirSync(entriesDir, { recursive: true });
+    mkdirSync(skillDir, { recursive: true });
+    mkdirSync(rulesDir, { recursive: true });
+
+    // Point compchem-memory module import at real source when present.
+    const realMemSrc = join(FRONT_ROOT, "opencode_cc_mem", "mcp-servers", "compchem-memory", "src");
+    const entryOne = "20261207_010101_keep_ligand_cutoff.md";
+    const entryTwo = "20261207_010202_reject_noise_note.md";
+    writeFileSync(
+      join(stagingDir, entryOne),
+      [
+        "---",
+        "id: '20261207_010101'",
+        "title: Keep ligand restraint cutoff tight",
+        "type: parameter_guidance",
+        "confidence: 0.85",
+        "observation_count: 2",
+        "source: opencode_distill",
+        "tags: [gromacs, restraint]",
+        "tools: [execute]",
+        "observed_in_sessions: [ses_test_1]",
+        "---",
+        "",
+        "Use cutoff `0.9` nm during Equilibration step 1.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(stagingDir, entryTwo),
+      [
+        "---",
+        "id: '20261207_010202'",
+        "title: Temporary debug observation",
+        "type: note",
+        "confidence: 0.3",
+        "observation_count: 1",
+        "source: auto",
+        "---",
+        "",
+        "Noisy scratch note to reject.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: docking-site-definition\ndescription: Define binding pocket residues cleanly.\n---\n\nAlways inspect pocket waters.\n",
+      "utf8",
+    );
+    writeFileSync(join(rulesDir, "memory-setup.md"), "# Memory Rule\nFollow provenance.\n", "utf8");
+
+    const envWithMem = {
+      ...process.env,
+      PYTHONPATH: existsSync(realMemSrc)
+        ? `${realMemSrc}${process.env.PYTHONPATH ? `:${process.env.PYTHONPATH}` : ""}`
+        : process.env.PYTHONPATH || "",
+    };
+
+    const runSpec = (spec) =>
+      spawnSync(spec.command, spec.args, {
+        cwd: spec.cwd,
+        input: spec.stdinText,
+        encoding: "utf8",
+        env: envWithMem,
+      });
+
+    const target = { mode: "local", repoRoot: tempRoot, pythonBin: PYTHON_BIN };
+
+    // 1) List staging & skills
+    const listStaging = runSpec(notebook.buildListNotebookSpec(target, { lane: "front", tier: "staging" }));
+    assert.equal(listStaging.status, 0, listStaging.stderr);
+    const stParsed = notebook.parseLastJsonLine(listStaging.stdout, "list staging");
+    assert.equal(stParsed.ok, true);
+    assert.equal(stParsed.counts.staging, 2);
+    assert.equal(stParsed.counts.entries, 0);
+    assert.equal(stParsed.counts.skills, 2);
+
+    // 2) Read full staging entry
+    const readRes = runSpec(notebook.buildReadNotebookEntrySpec(target, { lane: "front", tier: "staging", entryId: entryOne }));
+    assert.equal(readRes.status, 0, readRes.stderr);
+    const readParsed = notebook.parseLastJsonLine(readRes.stdout, "read staging");
+    assert.equal(readParsed.ok, true);
+    assert.equal(readParsed.title, "Keep ligand restraint cutoff tight");
+    assert.deepEqual(readParsed.tags, ["gromacs", "restraint"]);
+    assert.deepEqual(readParsed.sessions, ["ses_test_1"]);
+    assert.match(readParsed.bodyMarkdown, /Use cutoff `0\.9` nm/);
+
+    // 3) Read skill entry
+    const skillRead = runSpec(notebook.buildReadNotebookEntrySpec(target, { lane: "front", tier: "skills", entryId: "workspace:docking-site-definition" }));
+    const skillParsed = notebook.parseLastJsonLine(skillRead.stdout, "read skill");
+    assert.equal(skillParsed.ok, true);
+    assert.match(skillParsed.bodyMarkdown, /Always inspect pocket waters/);
+
+    // 4) Park, unpark, confirm -> entries, and reject -> archive (when compchem_memory is available)
+    if (existsSync(realMemSrc)) {
+      const parkRes = runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: entryOne, action: "park" }));
+      const parkParsed = notebook.parseLastJsonLine(parkRes.stdout, "park");
+      assert.equal(parkParsed.ok, true, parkParsed.message);
+      assert.equal(parkParsed.status, "parked");
+
+      const afterPark = notebook.parseLastJsonLine(
+        runSpec(notebook.buildListNotebookSpec(target, { lane: "front", tier: "staging" })).stdout,
+        "after park",
+      );
+      assert.equal(afterPark.counts.parked, 1);
+
+      const unparkParsed = notebook.parseLastJsonLine(
+        runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: entryOne, action: "unpark" })).stdout,
+        "unpark",
+      );
+      assert.equal(unparkParsed.ok, true);
+      assert.equal(unparkParsed.status, "unparked");
+
+      const confirmParsed = notebook.parseLastJsonLine(
+        runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: entryOne, action: "confirm" })).stdout,
+        "confirm",
+      );
+      assert.equal(confirmParsed.ok, true, confirmParsed.message);
+      assert.equal(confirmParsed.status, "confirmed");
+      assert.equal(existsSync(join(entriesDir, entryOne)), true);
+      assert.equal(existsSync(join(stagingDir, entryOne)), false);
+
+      const rejectParsed = notebook.parseLastJsonLine(
+        runSpec(notebook.buildActStagingEntrySpec(target, { lane: "front", entryId: entryTwo, action: "reject" })).stdout,
+        "reject",
+      );
+      assert.equal(rejectParsed.ok, true, rejectParsed.message);
+      assert.equal(rejectParsed.status, "rejected");
+      assert.equal(existsSync(join(stagingDir, entryTwo)), false);
+      assert.ok(readdirSync(join(projDir, ".magnolia", "archive")).includes(entryTwo));
+    }
+
+    // 5) Real project_magnolia-front staging read-only check
+    if (existsSync(`${FRONT_ROOT}/opencode_cc_mem/projects/front/.magnolia/staging`)) {
+      const realFront = runSpec(
+        notebook.buildListNotebookSpec(
+          { mode: "local", repoRoot: FRONT_ROOT, pythonBin: PYTHON_BIN },
+          { lane: "front", tier: "staging", query: "cwd" },
+        ),
+      );
+      assert.equal(realFront.status, 0, realFront.stderr);
+      const rfParsed = notebook.parseLastJsonLine(realFront.stdout, "real front staging");
+      assert.equal(rfParsed.ok, true);
+      assert.ok(rfParsed.counts.staging > 0);
+      assert.ok(rfParsed.entries.length >= 1);
+    }
+
+    // 6) Collegium probe runs cleanly with isolated HOME (never exposes token)
+    const colSpec = notebook.buildCollegiumStatusSpec(target, {});
+    const colOut = spawnSync(colSpec.command, colSpec.args, {
+      cwd: colSpec.cwd,
+      input: colSpec.stdinText,
+      encoding: "utf8",
+      env: { ...process.env, HOME: tempRoot },
+    });
+    assert.equal(colOut.status, 0, colOut.stderr);
+    const colParsed = notebook.parseLastJsonLine(colOut.stdout, "collegium status");
+    assert.equal(colParsed.ok, true);
+    assert.equal(colParsed.configured, false);
+    assert.equal("token" in colParsed, false);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

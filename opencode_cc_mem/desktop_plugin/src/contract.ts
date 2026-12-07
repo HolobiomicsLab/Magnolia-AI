@@ -349,6 +349,181 @@ export const LoadViewerAssetOutput = Schema.Struct({
   message: Schema.String,
 });
 
+export const MemoryTier = Schema.Literals(["entries", "staging", "skills"]);
+
+export const StagingEntryAction = Schema.Literals([
+  "confirm",
+  "confirm_acknowledge",
+  "park",
+  "unpark",
+  "reject",
+]);
+
+export const CollegiumObservePage = Schema.Literals([
+  "index",
+  "mine",
+  "library",
+  "inbox",
+  "health",
+]);
+
+export const NotebookCounts = Schema.Struct({
+  entries: Schema.Number,
+  staging: Schema.Number,
+  parked: Schema.Number,
+  skills: Schema.Number,
+});
+
+export const NotebookEntrySummary = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  tier: MemoryTier,
+  title: Schema.String,
+  entryType: Schema.String,
+  description: Schema.String,
+  confidence: Schema.Number,
+  observationCount: Schema.Number,
+  source: Schema.String,
+  created: Schema.String,
+  updated: Schema.String,
+  parked: Schema.Boolean,
+  tags: Schema.Array(Schema.String),
+  tools: Schema.Array(Schema.String),
+  relPath: Schema.String,
+});
+
+export const ListNotebookInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.optional(Schema.String),
+  tier: Schema.optional(MemoryTier),
+  query: Schema.optional(Schema.String),
+});
+
+export const ListNotebookOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  checkedAt: Schema.String,
+  lane: Schema.String,
+  projectDir: Schema.String,
+  magnoliaDir: Schema.String,
+  tier: MemoryTier,
+  counts: NotebookCounts,
+  entries: Schema.Array(NotebookEntrySummary),
+  message: Schema.String,
+});
+
+export const ReadNotebookEntryInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.optional(Schema.String),
+  tier: MemoryTier,
+  entryId: Schema.String,
+});
+
+export const ReadNotebookEntryOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  lane: Schema.String,
+  tier: MemoryTier,
+  id: Schema.String,
+  name: Schema.String,
+  title: Schema.String,
+  entryType: Schema.String,
+  description: Schema.String,
+  confidence: Schema.Number,
+  observationCount: Schema.Number,
+  source: Schema.String,
+  created: Schema.String,
+  updated: Schema.String,
+  lastVerified: Schema.String,
+  parked: Schema.Boolean,
+  tags: Schema.Array(Schema.String),
+  tools: Schema.Array(Schema.String),
+  sessions: Schema.Array(Schema.String),
+  frontmatterJson: Schema.String,
+  bodyMarkdown: Schema.String,
+  rawMarkdown: Schema.String,
+  relPath: Schema.String,
+  message: Schema.String,
+});
+
+export const ActStagingEntryInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  lane: Schema.optional(Schema.String),
+  entryId: Schema.String,
+  action: StagingEntryAction,
+});
+
+export const ConflictCandidatePair = Schema.Struct({
+  bFilename: Schema.String,
+  bTier: Schema.String,
+  diffs: Schema.Array(Schema.String),
+});
+
+export const ActStagingEntryOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  status: Schema.String,
+  action: StagingEntryAction,
+  entryId: Schema.String,
+  destPath: Schema.String,
+  message: Schema.String,
+  conflictCandidates: Schema.Array(ConflictCandidatePair),
+});
+
+export const CollegiumDraft = Schema.Struct({
+  draftId: Schema.String,
+  project: Schema.String,
+  lesson: Schema.String,
+  source: Schema.String,
+  createdAt: Schema.String,
+});
+
+export const GetCollegiumStatusInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  profile: Schema.optional(Schema.String),
+});
+
+export const GetCollegiumStatusOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  available: Schema.Boolean,
+  configured: Schema.Boolean,
+  profile: Schema.String,
+  profiles: Schema.Array(Schema.String),
+  memberId: Schema.String,
+  serverUrl: Schema.String,
+  message: Schema.String,
+  drafts: Schema.Array(CollegiumDraft),
+});
+
+export const OpenCollegiumObserveInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  profile: Schema.optional(Schema.String),
+  page: CollegiumObservePage,
+});
+
+export const OpenCollegiumObserveOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  url: Schema.String,
+  page: CollegiumObservePage,
+  memberId: Schema.String,
+  message: Schema.String,
+});
+
+export const ShareCollegiumDraftInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  profile: Schema.optional(Schema.String),
+  draftId: Schema.String,
+  previewOnly: Schema.optional(Schema.Boolean),
+  confirmPersonalData: Schema.optional(Schema.Boolean),
+});
+
+export const ShareCollegiumDraftOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  draftId: Schema.String,
+  preview: Schema.Boolean,
+  sent: Schema.Boolean,
+  usedPty: Schema.Boolean,
+  message: Schema.String,
+  output: Schema.String,
+});
+
 // D2/D3 keep the action surface narrow and typed per Safety Property G1:
 // only explicit human approval methods use the PTY wrapper (`requirePty: true`),
 // artifact reads stay strictly confined to the resolved lane directory,
@@ -403,6 +578,30 @@ export const MagnoliaBridgeIpc = Ipc.define({
     loadViewerAsset: {
       input: LoadViewerAssetInput,
       output: LoadViewerAssetOutput,
+    },
+    listNotebook: {
+      input: ListNotebookInput,
+      output: ListNotebookOutput,
+    },
+    readNotebookEntry: {
+      input: ReadNotebookEntryInput,
+      output: ReadNotebookEntryOutput,
+    },
+    actStagingEntry: {
+      input: ActStagingEntryInput,
+      output: ActStagingEntryOutput,
+    },
+    getCollegiumStatus: {
+      input: GetCollegiumStatusInput,
+      output: GetCollegiumStatusOutput,
+    },
+    openCollegiumObserve: {
+      input: OpenCollegiumObserveInput,
+      output: OpenCollegiumObserveOutput,
+    },
+    shareCollegiumDraft: {
+      input: ShareCollegiumDraftInput,
+      output: ShareCollegiumDraftOutput,
     },
   },
 });

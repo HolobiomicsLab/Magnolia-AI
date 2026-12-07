@@ -13,6 +13,18 @@ import {
 } from "./artifacts.js";
 import type { HealthProbeResult, WorkspaceMode } from "./health.js";
 import type {
+  ActStagingEntryResult,
+  CollegiumObservePage,
+  GetCollegiumStatusResult,
+  ListNotebookResult,
+  MemoryTier,
+  NotebookEntrySummary,
+  OpenCollegiumObserveResult,
+  ReadNotebookEntryResult,
+  ShareCollegiumDraftResult,
+  StagingEntryAction,
+} from "./notebook.js";
+import type {
   JobStatusFilter,
   PollWatchResult,
   WatchActionResult,
@@ -130,6 +142,55 @@ export interface WatchBridgeClient {
     readonly script: string;
     readonly message: string;
   }>;
+  listNotebook(
+    input: {
+      readonly serverId?: string;
+      readonly lane?: string;
+      readonly tier?: MemoryTier;
+      readonly query?: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ListNotebookResult>;
+  readNotebookEntry(
+    input: {
+      readonly serverId?: string;
+      readonly lane?: string;
+      readonly tier: MemoryTier;
+      readonly entryId: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ReadNotebookEntryResult>;
+  actStagingEntry(
+    input: {
+      readonly serverId?: string;
+      readonly lane?: string;
+      readonly entryId: string;
+      readonly action: StagingEntryAction;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ActStagingEntryResult>;
+  getCollegiumStatus(
+    input: { readonly serverId?: string; readonly profile?: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<GetCollegiumStatusResult>;
+  openCollegiumObserve(
+    input: {
+      readonly serverId?: string;
+      readonly profile?: string;
+      readonly page: CollegiumObservePage;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<OpenCollegiumObserveResult>;
+  shareCollegiumDraft(
+    input: {
+      readonly serverId?: string;
+      readonly profile?: string;
+      readonly draftId: string;
+      readonly previewOnly?: boolean;
+      readonly confirmPersonalData?: boolean;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ShareCollegiumDraftResult>;
 }
 
 export interface WatchPanelProps {
@@ -147,13 +208,14 @@ export interface WatchPanelProps {
   readonly health: () => HealthProbeResult | null;
   readonly refreshingHealth: () => boolean;
   readonly onRefreshHealth: () => void;
+  readonly openExternalUrl?: (url: string) => void;
   readonly combineSignals: (
     a?: AbortSignal,
     b?: AbortSignal,
   ) => { readonly signal: AbortSignal; cleanup(): void };
 }
 
-type WatchViewTab = "watch" | "jobs" | "artifacts" | "diagnostics";
+type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -364,13 +426,38 @@ export function WatchPanel(props: WatchPanelProps) {
   const [draggingResize, setDraggingResize] = createSignal(false);
   let activeDragCleanup: (() => void) | null = null;
 
+  const [notebookLane, setNotebookLane] = createSignal("front");
+  const [notebookTier, setNotebookTier] = createSignal<MemoryTier>("staging");
+  const [notebookQuery, setNotebookQuery] = createSignal("");
+  const [notebookList, setNotebookList] = createSignal<ListNotebookResult | null>(null);
+  const [notebookLoading, setNotebookLoading] = createSignal(false);
+  const [notebookError, setNotebookError] = createSignal("");
+  const [selectedNotebookId, setSelectedNotebookId] = createSignal("");
+  const [notebookDetail, setNotebookDetail] = createSignal<ReadNotebookEntryResult | null>(null);
+  const [notebookRaw, setNotebookRaw] = createSignal(false);
+  const [notebookListHeight, setNotebookListHeight] = createSignal(180);
+  const [notebookListCollapsed, setNotebookListCollapsed] = createSignal(false);
+  const [notebookDetailHeight, setNotebookDetailHeight] = createSignal(340);
+  const [stagingBusy, setStagingBusy] = createSignal(false);
+  const [stagingNotice, setStagingNotice] = createSignal<ActStagingEntryResult | null>(null);
+
+  const [collegiumStatus, setCollegiumStatus] = createSignal<GetCollegiumStatusResult | null>(null);
+  const [collegiumProfile, setCollegiumProfile] = createSignal("");
+  const [collegiumBusy, setCollegiumBusy] = createSignal(false);
+  const [collegiumNotice, setCollegiumNotice] = createSignal<{ readonly ok: boolean; readonly text: string; readonly url?: string } | null>(null);
+  const [shareOutput, setShareOutput] = createSignal<ShareCollegiumDraftResult | null>(null);
+
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
   const artifactListInFlight = new Set<AbortController>();
   const artifactReadInFlight = new Set<AbortController>();
+  const notebookListInFlight = new Set<AbortController>();
+  const notebookReadInFlight = new Set<AbortController>();
   let watchSeq = 0;
   let artifactListSeq = 0;
   let artifactReadSeq = 0;
+  let notebookListSeq = 0;
+  let notebookReadSeq = 0;
 
   const abortControllers = (set: Set<AbortController>) => {
     for (const controller of set) {
@@ -386,10 +473,16 @@ export function WatchPanel(props: WatchPanelProps) {
     abortControllers(artifactReadInFlight);
   };
 
+  const abortNotebookInFlight = () => {
+    abortControllers(notebookListInFlight);
+    abortControllers(notebookReadInFlight);
+  };
+
   const abortAllInFlight = () => {
     abortPolls();
     abortControllers(actionInFlight);
     abortArtifactsInFlight();
+    abortNotebookInFlight();
   };
 
   const formatBytes = (n: number): string => {
@@ -541,6 +634,249 @@ export function WatchPanel(props: WatchPanelProps) {
     }
   };
 
+  const openNotebookEntry = async (entry: NotebookEntrySummary) => {
+    if (typeof props.bridge.readNotebookEntry !== "function") return;
+    abortControllers(notebookReadInFlight);
+    const mySeq = ++notebookReadSeq;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    notebookReadInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setSelectedNotebookId(entry.id);
+    setNotebookRaw(false);
+    setStagingNotice(null);
+    try {
+      const doc = await props.bridge.readNotebookEntry(
+        {
+          serverId,
+          lane: notebookLane() || "front",
+          tier: entry.tier,
+          entryId: entry.id,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId) || mySeq !== notebookReadSeq) return;
+      setNotebookDetail(doc);
+    } catch (err) {
+      if (isCurrentRun(controller, serverId) && mySeq === notebookReadSeq) {
+        setNotebookError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      combined.cleanup();
+      notebookReadInFlight.delete(controller);
+    }
+  };
+
+  const refreshNotebook = async (opts: { readonly tier?: MemoryTier; readonly lane?: string; readonly force?: boolean } = {}) => {
+    if (typeof props.bridge.listNotebook !== "function") return;
+    const targetLane = opts.lane ?? (notebookLane() || "front");
+    const targetTier = opts.tier ?? notebookTier();
+    if (!opts.force && notebookListInFlight.size > 0) return;
+    if (opts.force) {
+      abortControllers(notebookListInFlight);
+    }
+    const mySeq = ++notebookListSeq;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    notebookListInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setNotebookLoading(true);
+    setNotebookError("");
+    try {
+      const res = await props.bridge.listNotebook(
+        {
+          serverId,
+          lane: targetLane,
+          tier: targetTier,
+          query: notebookQuery().trim() || undefined,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId) || mySeq !== notebookListSeq) return;
+      setNotebookList(res);
+      if (!res.ok) {
+        setNotebookError(res.message || "Failed to load notebook tier");
+      }
+      const curId = selectedNotebookId();
+      const stillPresent = res.entries.find((e) => e.id === curId && e.tier === targetTier);
+      if (stillPresent) {
+        if (!notebookDetail() || notebookDetail()!.id !== stillPresent.id || notebookDetail()!.tier !== targetTier) {
+          void openNotebookEntry(stillPresent);
+        }
+      } else if (res.entries.length > 0) {
+        void openNotebookEntry(res.entries[0]);
+      } else {
+        setSelectedNotebookId("");
+        setNotebookDetail(null);
+      }
+    } catch (err) {
+      if (isCurrentRun(controller, serverId) && mySeq === notebookListSeq) {
+        setNotebookError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      combined.cleanup();
+      notebookListInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setNotebookLoading(notebookListInFlight.size > 0);
+      }
+    }
+  };
+
+  const refreshCollegium = async (profileOverride?: string) => {
+    if (typeof props.bridge.getCollegiumStatus !== "function") return;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    try {
+      const res = await props.bridge.getCollegiumStatus(
+        {
+          serverId,
+          profile: (profileOverride ?? collegiumProfile()) || undefined,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId)) return;
+      setCollegiumStatus(res);
+      if (!collegiumProfile() && res.profile) {
+        setCollegiumProfile(res.profile);
+      }
+    } catch {
+      // ignore transient status errors
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+    }
+  };
+
+  const runStagingAction = async (entryId: string, action: StagingEntryAction) => {
+    if (stagingBusy() || typeof props.bridge.actStagingEntry !== "function") return;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setStagingBusy(true);
+    try {
+      const res = await props.bridge.actStagingEntry(
+        {
+          serverId,
+          lane: notebookLane() || "front",
+          entryId,
+          action,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId)) return;
+      setStagingNotice(res);
+      if (res.ok) {
+        if (action === "confirm" || action === "confirm_acknowledge" || action === "reject") {
+          setSelectedNotebookId("");
+          setNotebookDetail(null);
+        }
+        await refreshNotebook({ force: true });
+      }
+    } catch (err) {
+      if (isCurrentRun(controller, serverId)) {
+        setStagingNotice({
+          ok: false,
+          status: "error",
+          action,
+          entryId,
+          destPath: "",
+          message: err instanceof Error ? err.message : String(err),
+          conflictCandidates: [],
+        });
+      }
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setStagingBusy(false);
+      }
+    }
+  };
+
+  const triggerObservePage = async (page: CollegiumObservePage) => {
+    if (collegiumBusy() || typeof props.bridge.openCollegiumObserve !== "function") return;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setCollegiumBusy(true);
+    try {
+      const res = await props.bridge.openCollegiumObserve(
+        {
+          serverId,
+          profile: collegiumProfile() || undefined,
+          page,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId)) return;
+      if (res.ok && res.url) {
+        if (typeof props.openExternalUrl === "function") {
+          props.openExternalUrl(res.url);
+        }
+        setCollegiumNotice({
+          ok: true,
+          text: `${res.message} (${res.memberId || collegiumProfile() || "member"})`,
+          url: res.url,
+        });
+      } else {
+        setCollegiumNotice({ ok: false, text: res.message || "Failed to open Observatory" });
+      }
+    } catch (err) {
+      if (isCurrentRun(controller, serverId)) {
+        setCollegiumNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setCollegiumBusy(false);
+      }
+    }
+  };
+
+  const runShareDraft = async (draftId: string, previewOnly: boolean) => {
+    if (collegiumBusy() || typeof props.bridge.shareCollegiumDraft !== "function") return;
+    const serverId = props.serverId;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
+    setCollegiumBusy(true);
+    try {
+      const res = await props.bridge.shareCollegiumDraft(
+        {
+          serverId,
+          profile: collegiumProfile() || undefined,
+          draftId,
+          previewOnly,
+        },
+        { signal: combined.signal },
+      );
+      if (!isCurrentRun(controller, serverId)) return;
+      setShareOutput(res);
+      setCollegiumNotice({
+        ok: res.ok,
+        text: `${res.message}${res.usedPty ? " (H1 PTY verified)" : ""}`,
+      });
+      if (res.sent) {
+        void refreshCollegium();
+      }
+    } catch (err) {
+      if (isCurrentRun(controller, serverId)) {
+        setCollegiumNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (!props.rootSignal.aborted && props.serverId === serverId) {
+        setCollegiumBusy(false);
+      }
+    }
+  };
+
   const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
     !props.rootSignal.aborted &&
     !controller.signal.aborted &&
@@ -612,6 +948,14 @@ export function WatchPanel(props: WatchPanelProps) {
       setSelectedArtifactPath("");
       setArtifactContent(null);
       setArtifactReading(false);
+      setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
       void refreshWatch({ force: true });
     });
   });
@@ -629,6 +973,8 @@ export function WatchPanel(props: WatchPanelProps) {
     watchSeq += 1;
     artifactListSeq += 1;
     artifactReadSeq += 1;
+    notebookListSeq += 1;
+    notebookReadSeq += 1;
     if (activeDragCleanup) {
       activeDragCleanup();
       activeDragCleanup = null;
@@ -1138,6 +1484,17 @@ export function WatchPanel(props: WatchPanelProps) {
         >
           Artifacts{artifactsList() ? ` (${artifactsList()!.artifacts.length})` : ""}
         </button>
+        <button
+          type="button"
+          style={tabButtonStyle("notebook")}
+          onClick={() => {
+            setViewTab("notebook");
+            void refreshNotebook({ force: true });
+            void refreshCollegium();
+          }}
+        >
+          Notebook{notebookList() ? ` (${notebookList()!.counts.staging})` : ""}
+        </button>
         <button type="button" style={tabButtonStyle("diagnostics")} onClick={() => setViewTab("diagnostics")}>
           Diagnostics
         </button>
@@ -1161,7 +1518,15 @@ export function WatchPanel(props: WatchPanelProps) {
               setArtifactWorkItem("");
               setSelectedArtifactPath("");
               setArtifactContent(null);
-              void refreshWatch({ force: true });
+              setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
+      void refreshWatch({ force: true });
               if (viewTab() === "artifacts") {
                 void refreshArtifacts({ lane: nextLane, workItemId: "", force: true });
               }
@@ -1199,7 +1564,15 @@ export function WatchPanel(props: WatchPanelProps) {
               value={currentGoalId()}
               onChange={(e: Event) => {
                 setSelectedGoalId((e.target as HTMLSelectElement).value);
-                void refreshWatch({ force: true });
+                setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
+      void refreshWatch({ force: true });
               }}
               style={{
                 flex: "1 1 150px",
@@ -1328,7 +1701,15 @@ export function WatchPanel(props: WatchPanelProps) {
                         variant="contrast"
                         onClick={() => {
                           setStatusFilter("all");
-                          void refreshWatch({ force: true });
+                          setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
+      void refreshWatch({ force: true });
                         }}
                       >
                         Show Pending ({lanePending()})
@@ -1352,7 +1733,15 @@ export function WatchPanel(props: WatchPanelProps) {
                             setSelectedLane(gl.name);
                             setSelectedGoalId("");
                             setFetchedDetail(null);
-                            void refreshWatch({ force: true });
+                            setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
+      void refreshWatch({ force: true });
                           }}
                         >
                           Switch to {gl.name} ({gl.goalCount} goals)
@@ -1554,7 +1943,15 @@ export function WatchPanel(props: WatchPanelProps) {
               value={statusFilter()}
               onChange={(e: Event) => {
                 setStatusFilter((e.target as HTMLSelectElement).value as JobStatusFilter);
-                void refreshWatch({ force: true });
+                setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
+      void refreshWatch({ force: true });
               }}
               style={{
                 padding: "2px 6px",
@@ -1615,7 +2012,15 @@ export function WatchPanel(props: WatchPanelProps) {
                             onClick={() => {
                               setSelectedGoalId(j.goalId || "");
                               setViewTab("watch");
-                              void refreshWatch({ force: true });
+                              setSelectedNotebookId("");
+      setNotebookDetail(null);
+      setNotebookList(null);
+      setNotebookError("");
+      setStagingNotice(null);
+      setCollegiumStatus(null);
+      setCollegiumNotice(null);
+      setShareOutput(null);
+      void refreshWatch({ force: true });
                             }}
                           >
                             {j.pendingNonce ? "Review in Watch ->" : "Inspect Goal ->"}
@@ -2283,7 +2688,575 @@ export function WatchPanel(props: WatchPanelProps) {
         })()}
       </Show>
 
-      {/* TAB 4: DIAGNOSTICS (D0/D1 preserved) */}
+      {/* TAB 4: NOTEBOOK (D4 3-tier memory browser + Collegium H1 bridge) */}
+      <Show when={viewTab() === "notebook"}>
+        {(() => {
+          const tiers: ReadonlyArray<{ readonly id: MemoryTier; readonly label: string; readonly count: () => number }> = [
+            { id: "entries", label: "Project", count: () => notebookList()?.counts.entries ?? 0 },
+            { id: "staging", label: "Staging", count: () => notebookList()?.counts.staging ?? 0 },
+            { id: "skills", label: "Skills", count: () => notebookList()?.counts.skills ?? 0 },
+          ];
+          const scopeChoices = createMemo(() => {
+            const list = ["front", ...laneNames()];
+            return [...new Set(list)];
+          });
+          const curDoc = () => notebookDetail();
+
+          return (
+            <>
+              {/* Collegium Observatory & H1 Bridge */}
+              <div style={cardStyle}>
+                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                  <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                    <span
+                      style={{
+                        width: "8px",
+                        height: "8px",
+                        "border-radius": "9999px",
+                        background: collegiumStatus()?.configured ? "#16a34a" : "#9ca3af",
+                        display: "inline-block",
+                      }}
+                    />
+                    <strong>Collegium Hub (H1)</strong>
+                    <Show when={collegiumStatus()?.configured}>
+                      <span style={{ "font-size": "10.5px", opacity: 0.8, "font-family": "monospace" }}>
+                        {collegiumStatus()!.memberId || collegiumStatus()!.profile}
+                      </span>
+                    </Show>
+                  </div>
+                  <div style={{ display: "flex", gap: "4px", "align-items": "center", "flex-wrap": "wrap" }}>
+                    <Show when={(collegiumStatus()?.profiles.length ?? 0) > 1}>
+                      <select
+                        aria-label="Collegium profile"
+                        value={collegiumProfile()}
+                        onChange={(e: Event) => {
+                          const p = (e.target as HTMLSelectElement).value;
+                          setCollegiumProfile(p);
+                          void refreshCollegium(p);
+                        }}
+                        style={{
+                          padding: "2px 5px",
+                          "font-size": "10.5px",
+                          "border-radius": "4px",
+                          border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                          background: "transparent",
+                          color: "inherit",
+                        }}
+                      >
+                        <For each={collegiumStatus()?.profiles ?? []}>
+                          {(p) => <option value={p}>{p}</option>}
+                        </For>
+                      </select>
+                    </Show>
+                    <props.ui.Button
+                      size="small"
+                      variant="neutral"
+                      busy={collegiumBusy()}
+                      disabled={!collegiumStatus()?.configured}
+                      onClick={() => void triggerObservePage("mine")}
+                    >
+                      Observatory
+                    </props.ui.Button>
+                    <props.ui.Button
+                      size="small"
+                      variant="ghost"
+                      busy={collegiumBusy()}
+                      disabled={!collegiumStatus()?.configured}
+                      onClick={() => void triggerObservePage("library")}
+                    >
+                      Library
+                    </props.ui.Button>
+                    <RefreshIconButton
+                      ui={props.ui}
+                      title="Refresh Collegium status"
+                      spinning={collegiumBusy()}
+                      onClick={() => void refreshCollegium()}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ "font-size": "11px", opacity: 0.8 }}>
+                  {collegiumStatus()?.message || "Checking Collegium profile…"}
+                </div>
+
+                <Show when={collegiumNotice()}>
+                  {(cn) => (
+                    <div
+                      style={{
+                        padding: "5px 7px",
+                        "border-radius": "4px",
+                        "font-size": "11px",
+                        border: cn().ok ? "1px solid rgba(22,163,74,0.45)" : "1px solid rgba(220,38,38,0.45)",
+                        background: cn().ok ? "rgba(22,163,74,0.08)" : "rgba(220,38,38,0.08)",
+                        display: "flex",
+                        "flex-direction": "column",
+                        gap: "3px",
+                      }}
+                    >
+                      <span>{cn().text}</span>
+                      <Show when={cn().url}>
+                        <a
+                          href={cn().url}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ "font-family": "monospace", "font-size": "10px", "word-break": "break-all" }}
+                        >
+                          {cn().url}
+                        </a>
+                      </Show>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={(collegiumStatus()?.drafts.length ?? 0) > 0}>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "margin-top": "2px" }}>
+                    <strong style={{ "font-size": "11px" }}>
+                      Prepared Drafts ({collegiumStatus()!.drafts.length})
+                    </strong>
+                    <For each={collegiumStatus()?.drafts ?? []}>
+                      {(d) => (
+                        <div
+                          style={{
+                            padding: "5px 7px",
+                            "border-radius": "4px",
+                            border: "1px solid var(--border-weak-base, rgba(128,128,128,0.25))",
+                            display: "flex",
+                            "justify-content": "space-between",
+                            "align-items": "center",
+                            gap: "6px",
+                          }}
+                        >
+                          <div style={{ "font-size": "11px", overflow: "hidden" }}>
+                            <div style={{ "font-weight": 600 }}>{d.lesson || d.draftId}</div>
+                            <div style={{ "font-size": "10px", opacity: 0.75, "font-family": "monospace" }}>
+                              {d.draftId}{d.project ? ` · ${d.project}` : ""}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: "4px", "flex-shrink": 0 }}>
+                            <props.ui.Button
+                              size="small"
+                              variant="ghost"
+                              busy={collegiumBusy()}
+                              onClick={() => void runShareDraft(d.draftId, true)}
+                            >
+                              Preview
+                            </props.ui.Button>
+                            <props.ui.Button
+                              size="small"
+                              variant="contrast"
+                              busy={collegiumBusy()}
+                              onClick={() => void runShareDraft(d.draftId, false)}
+                            >
+                              Share (PTY)
+                            </props.ui.Button>
+                          </div>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                <Show when={shareOutput()?.output}>
+                  <pre style={{ ...monoPreStyle, "max-height": "160px" }}>{shareOutput()?.output}</pre>
+                </Show>
+              </div>
+
+              {/* 3-Tier Memory Browser */}
+              <div style={cardStyle}>
+                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                  <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                    <strong>Notebook</strong>
+                    <select
+                      aria-label="Notebook scope"
+                      value={notebookLane()}
+                      onChange={(e: Event) => {
+                        const next = (e.target as HTMLSelectElement).value;
+                        setNotebookLane(next);
+                        setSelectedNotebookId("");
+                        setNotebookDetail(null);
+                        setStagingNotice(null);
+                        void refreshNotebook({ lane: next, force: true });
+                      }}
+                      style={{
+                        padding: "2px 6px",
+                        "font-size": "11px",
+                        "border-radius": "4px",
+                        border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                        background: "transparent",
+                        color: "inherit",
+                      }}
+                    >
+                      <For each={scopeChoices()}>
+                        {(sc) => (
+                          <option value={sc}>
+                            {sc === "front" ? "Front Desk (front)" : `lane: ${sc}`}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </div>
+                  <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
+                    <button
+                      type="button"
+                      style={sizeBtnStyle}
+                      title="Decrease notebook list height"
+                      disabled={notebookListCollapsed()}
+                      onClick={() => setNotebookListHeight((h) => clampPx(h - 60, 72, 520))}
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      style={sizeBtnStyle}
+                      title="Increase notebook list height"
+                      disabled={notebookListCollapsed()}
+                      onClick={() => setNotebookListHeight((h) => clampPx(h + 60, 72, 520))}
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      style={sizeBtnStyle}
+                      onClick={() => setNotebookListCollapsed((c) => !c)}
+                    >
+                      {notebookListCollapsed() ? "Show" : "Hide"}
+                    </button>
+                    <RefreshIconButton
+                      ui={props.ui}
+                      title="Refresh notebook entries"
+                      spinning={notebookLoading()}
+                      onClick={() => void refreshNotebook({ force: true })}
+                    />
+                  </div>
+                </div>
+
+                {/* Tier selector bar (Project / Staging / Skills) */}
+                <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
+                  <For each={tiers}>
+                    {(t) => {
+                      const active = () => notebookTier() === t.id;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNotebookTier(t.id);
+                            setSelectedNotebookId("");
+                            setNotebookDetail(null);
+                            setStagingNotice(null);
+                            void refreshNotebook({ tier: t.id, force: true });
+                          }}
+                          style={{
+                            padding: "3px 9px",
+                            "border-radius": "5px",
+                            "font-size": "11px",
+                            "font-weight": active() ? 600 : 500,
+                            border: active()
+                              ? "1px solid var(--border-strong-base, rgba(37,99,235,0.65))"
+                              : "1px solid var(--border-weak-base, rgba(128,128,128,0.28))",
+                            background: active() ? "rgba(37,99,235,0.14)" : "transparent",
+                            color: "inherit",
+                            cursor: "pointer",
+                          }}
+                        >
+                          {t.label} ({t.count()})
+                          {t.id === "staging" && (notebookList()?.counts.parked ?? 0) > 0
+                            ? ` · ${notebookList()!.counts.parked} parked`
+                            : ""}
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+
+                <input
+                  type="text"
+                  aria-label="Search notebook tier"
+                  placeholder={`Search ${notebookTier()} entries (title, tags, tools, text)…`}
+                  value={notebookQuery()}
+                  onInput={(e: Event) => {
+                    setNotebookQuery((e.target as HTMLInputElement).value);
+                    void refreshNotebook({ force: true });
+                  }}
+                  style={{
+                    padding: "4px 7px",
+                    "font-size": "11px",
+                    "border-radius": "4px",
+                    border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                    background: "transparent",
+                    color: "inherit",
+                  }}
+                />
+
+                <Show when={notebookError()}>
+                  <div style={{ "font-size": "11px", color: "#dc2626" }}>{notebookError()}</div>
+                </Show>
+
+                <Show when={!notebookListCollapsed()}>
+                  <Show
+                    when={(notebookList()?.entries.length ?? 0) > 0}
+                    fallback={
+                      <div style={{ "font-size": "11px", opacity: 0.75 }}>
+                        {notebookLoading() ? "Loading notebook…" : `No entries in ${notebookTier()}.`}
+                      </div>
+                    }
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        "flex-direction": "column",
+                        gap: "4px",
+                        height: `${notebookListHeight()}px`,
+                        overflow: "auto",
+                      }}
+                    >
+                      <For each={notebookList()?.entries ?? []}>
+                        {(item) => {
+                          const isSelected = () => selectedNotebookId() === item.id;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => void openNotebookEntry(item)}
+                              style={{
+                                "text-align": "left",
+                                padding: "5px 7px",
+                                "border-radius": "4px",
+                                border: isSelected()
+                                  ? "1px solid rgba(37,99,235,0.65)"
+                                  : "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                                background: isSelected() ? "rgba(37,99,235,0.12)" : "transparent",
+                                color: "inherit",
+                                cursor: "pointer",
+                                display: "flex",
+                                "flex-direction": "column",
+                                gap: "2px",
+                                opacity: item.parked ? 0.62 : 1,
+                              }}
+                            >
+                              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                                <span style={{ "font-size": "11.5px", "font-weight": 600 }}>{item.title}</span>
+                                <span style={{ "font-size": "10px", opacity: 0.75, "white-space": "nowrap", "font-family": "monospace" }}>
+                                  {item.parked ? "parked · " : ""}
+                                  {item.entryType} · conf {item.confidence.toFixed(1)}
+                                </span>
+                              </div>
+                              <Show when={item.tags.length > 0}>
+                                <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
+                                  <For each={item.tags.slice(0, 4)}>
+                                    {(tag) => (
+                                      <span
+                                        style={{
+                                          padding: "0 5px",
+                                          "border-radius": "9999px",
+                                          "font-size": "9.5px",
+                                          background: "rgba(128,128,128,0.16)",
+                                        }}
+                                      >
+                                        {tag}
+                                      </span>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                    <div
+                      role="separator"
+                      aria-label="Resize notebook list"
+                      title="Drag to resize notebook list height"
+                      style={dragHandleStyle}
+                      onMouseDown={(e: MouseEvent) =>
+                        startVerticalDrag(e, notebookListHeight(), 72, 520, setNotebookListHeight)
+                      }
+                    >
+                      <span style={{ width: "36px", height: "3px", "border-radius": "9999px", background: "rgba(128,128,128,0.45)" }} />
+                    </div>
+                  </Show>
+                </Show>
+              </div>
+
+              <Show when={stagingNotice()}>
+                {(sn) => (
+                  <div
+                    style={{
+                      ...cardStyle,
+                      border: sn().ok ? "1px solid rgba(22,163,74,0.45)" : "1px solid rgba(217,119,6,0.55)",
+                      background: sn().ok ? "rgba(22,163,74,0.08)" : "rgba(217,119,6,0.10)",
+                    }}
+                  >
+                    <strong style={{ "font-size": "11.5px" }}>
+                      {sn().status === "conflict_hold" ? "Conflict Hold — Review Before Confirming" : sn().status}
+                    </strong>
+                    <span style={{ "font-size": "11px", "white-space": "pre-wrap" }}>{sn().message}</span>
+                    <Show when={sn().conflictCandidates.length > 0}>
+                      <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "font-size": "10.5px", "font-family": "monospace" }}>
+                        <For each={sn().conflictCandidates}>
+                          {(c) => (
+                            <div>
+                              <strong>vs {c.bFilename} ({c.bTier}):</strong> {c.diffs.join("; ")}
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    <Show when={sn().status === "conflict_hold"}>
+                      <div style={{ display: "flex", gap: "6px" }}>
+                        <props.ui.Button
+                          size="small"
+                          variant="contrast"
+                          busy={stagingBusy()}
+                          onClick={() => void runStagingAction(sn().entryId, "confirm_acknowledge")}
+                        >
+                          Confirm Anyway (Acknowledge)
+                        </props.ui.Button>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={curDoc()}>
+                {(entry) => (
+                  <div style={cardStyle}>
+                    <div style={{ display: "flex", "justify-content": "space-between", "align-items": "flex-start", gap: "6px", "flex-wrap": "wrap" }}>
+                      <div style={{ display: "flex", "flex-direction": "column", gap: "2px", flex: "1 1 200px" }}>
+                        <strong style={{ "font-size": "12.5px" }}>{entry().title}</strong>
+                        <span style={{ "font-size": "10px", opacity: 0.72, "font-family": "monospace" }}>
+                          {entry().relPath || entry().name}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
+                        <button
+                          type="button"
+                          style={sizeBtnStyle}
+                          title="Shrink entry view"
+                          onClick={() => setNotebookDetailHeight((h) => clampPx(h - 80, 180, 900))}
+                        >
+                          −
+                        </button>
+                        <button
+                          type="button"
+                          style={sizeBtnStyle}
+                          title="Expand entry view"
+                          onClick={() => setNotebookDetailHeight((h) => clampPx(h + 80, 180, 900))}
+                        >
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          style={sizeBtnStyle}
+                          onClick={() => setNotebookRaw((r) => !r)}
+                        >
+                          {notebookRaw() ? "Rendered" : "Raw"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Staging action controls (Confirm / Park / Reject) */}
+                    <Show when={entry().tier === "staging" && entry().ok}>
+                      <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+                        <props.ui.Button
+                          size="small"
+                          variant="contrast"
+                          busy={stagingBusy()}
+                          onClick={() => void runStagingAction(entry().id, "confirm")}
+                        >
+                          Confirm -&gt; Project
+                        </props.ui.Button>
+                        <props.ui.Button
+                          size="small"
+                          variant="neutral"
+                          busy={stagingBusy()}
+                          onClick={() => void runStagingAction(entry().id, entry().parked ? "unpark" : "park")}
+                        >
+                          {entry().parked ? "Unpark" : "Park"}
+                        </props.ui.Button>
+                        <props.ui.Button
+                          size="small"
+                          variant="ghost"
+                          busy={stagingBusy()}
+                          onClick={() => void runStagingAction(entry().id, "reject")}
+                        >
+                          Reject -&gt; Archive
+                        </props.ui.Button>
+                      </div>
+                    </Show>
+
+                    {/* Provenance grid */}
+                    <div
+                      style={{
+                        display: "grid",
+                        "grid-template-columns": "auto 1fr",
+                        gap: "2px 10px",
+                        "font-size": "10.5px",
+                        "padding-top": "4px",
+                        "border-top": "1px solid var(--border-weak-base, rgba(128,128,128,0.22))",
+                      }}
+                    >
+                      <span style={{ opacity: 0.65 }}>TYPE</span>
+                      <span style={{ "font-family": "monospace" }}>{entry().entryType}</span>
+                      <span style={{ opacity: 0.65 }}>CONFIDENCE</span>
+                      <span style={{ "font-family": "monospace" }}>
+                        {entry().confidence} · obs {entry().observationCount}
+                        {entry().parked ? " · PARKED" : ""}
+                      </span>
+                      <Show when={entry().source}>
+                        <span style={{ opacity: 0.65 }}>SOURCE</span>
+                        <span style={{ "font-family": "monospace" }}>{entry().source}</span>
+                      </Show>
+                      <Show when={entry().tools.length > 0}>
+                        <span style={{ opacity: 0.65 }}>TOOLS</span>
+                        <span style={{ "font-family": "monospace" }}>{entry().tools.join(", ")}</span>
+                      </Show>
+                      <Show when={entry().tags.length > 0}>
+                        <span style={{ opacity: 0.65 }}>TAGS</span>
+                        <span style={{ "font-family": "monospace" }}>{entry().tags.join(", ")}</span>
+                      </Show>
+                      <Show when={entry().created}>
+                        <span style={{ opacity: 0.65 }}>CREATED</span>
+                        <span style={{ "font-family": "monospace" }}>{entry().created}</span>
+                      </Show>
+                      <Show when={entry().sessions.length > 0}>
+                        <span style={{ opacity: 0.65 }}>SESSIONS</span>
+                        <span style={{ "font-family": "monospace" }}>{entry().sessions.join(", ")}</span>
+                      </Show>
+                    </div>
+
+                    <div style={{ "max-height": `${notebookDetailHeight()}px`, overflow: "auto", "padding-top": "4px" }}>
+                      <Show
+                        when={!notebookRaw() && props.ui.Markdown}
+                        fallback={
+                          <pre style={{ ...monoPreStyle, "max-height": `${notebookDetailHeight()}px` }}>
+                            {notebookRaw() ? entry().rawMarkdown : entry().bodyMarkdown || entry().rawMarkdown}
+                          </pre>
+                        }
+                      >
+                        <props.ui.Markdown text={entry().bodyMarkdown || "_(empty)_"} />
+                      </Show>
+                    </div>
+
+                    <div
+                      role="separator"
+                      aria-label="Resize notebook detail"
+                      title="Drag to resize entry view height"
+                      style={dragHandleStyle}
+                      onMouseDown={(e: MouseEvent) =>
+                        startVerticalDrag(e, notebookDetailHeight(), 180, 900, setNotebookDetailHeight)
+                      }
+                    >
+                      <span style={{ width: "36px", height: "3px", "border-radius": "9999px", background: "rgba(128,128,128,0.45)" }} />
+                    </div>
+                  </div>
+                )}
+              </Show>
+            </>
+          );
+        })()}
+      </Show>
+
+      {/* TAB 5: DIAGNOSTICS (D0/D1 preserved) */}
       <Show when={viewTab() === "diagnostics"}>
         <div style={{ "font-size": "11.5px", opacity: 0.85 }}>
           Server: {props.serverName} ({props.serverId}) · Last poll: {snap()?.checkedAt || "—"}

@@ -653,6 +653,13 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   assert.equal(badArtifactRead.ok, false);
   assert.match(badArtifactRead.message, /\.\.|traversal|relative/i);
 
+  const colStatus = await providedImpl.getCollegiumStatus(
+    {},
+    { window: 1, signal: ac.signal },
+  );
+  assert.equal(colStatus.ok, true);
+  assert.equal("token" in colStatus, false);
+
   // Verify setup() registers Command (with enabled), 2 Slots (session.header + window.bottom), and Panel cleanly.
   const abortedSignals = [];
   const healthResolvers = [];

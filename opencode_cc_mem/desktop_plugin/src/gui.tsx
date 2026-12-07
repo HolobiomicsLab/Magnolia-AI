@@ -37,6 +37,21 @@ import {
   type ListArtifactsResult,
   type ReadArtifactResult,
 } from "./artifacts.js";
+import {
+  buildActStagingEntrySpec,
+  buildCollegiumStatusSpec,
+  buildListNotebookSpec,
+  buildOpenCollegiumObserveSpec,
+  buildReadNotebookEntrySpec,
+  buildShareCollegiumDraftSpec,
+  parseLastJsonLine,
+  type ActStagingEntryResult,
+  type GetCollegiumStatusResult,
+  type ListNotebookResult,
+  type OpenCollegiumObserveResult,
+  type ReadNotebookEntryResult,
+  type ShareCollegiumDraftResult,
+} from "./notebook.js";
 import { WatchPanel } from "./watch_panel.js";
 
 const WATCH_TAB_ID = "watch";
@@ -669,6 +684,305 @@ export default Plugin.define({
           };
         }
       },
+
+      async listNotebook(input, caller): Promise<ListNotebookResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        const tier = input.tier || "entries";
+        const lane = input.lane || "front";
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildListNotebookSpec(target, {
+            lane,
+            tier,
+            query: input.query,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 12_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `notebook list exited ${res.exitCode}`);
+          }
+          const parsed = parseLastJsonLine(res.stdout, "notebook list");
+          const counts = (parsed.counts || {}) as Record<string, unknown>;
+          return {
+            ok: Boolean(parsed.ok),
+            checkedAt:
+              typeof parsed.checkedAt === "string"
+                ? parsed.checkedAt
+                : new Date().toISOString(),
+            lane: typeof parsed.lane === "string" ? parsed.lane : lane,
+            projectDir: typeof parsed.projectDir === "string" ? parsed.projectDir : "",
+            magnoliaDir: typeof parsed.magnoliaDir === "string" ? parsed.magnoliaDir : "",
+            tier,
+            counts: {
+              entries: typeof counts.entries === "number" ? counts.entries : 0,
+              staging: typeof counts.staging === "number" ? counts.staging : 0,
+              parked: typeof counts.parked === "number" ? counts.parked : 0,
+              skills: typeof counts.skills === "number" ? counts.skills : 0,
+            },
+            entries: Array.isArray(parsed.entries)
+              ? (parsed.entries as ListNotebookResult["entries"])
+              : [],
+            message: typeof parsed.message === "string" ? parsed.message : "",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            checkedAt: new Date().toISOString(),
+            lane,
+            projectDir: "",
+            magnoliaDir: "",
+            tier,
+            counts: { entries: 0, staging: 0, parked: 0, skills: 0 },
+            entries: [],
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async readNotebookEntry(input, caller): Promise<ReadNotebookEntryResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        const lane = input.lane || "front";
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildReadNotebookEntrySpec(target, {
+            lane,
+            tier: input.tier,
+            entryId: input.entryId,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 12_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `notebook read exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "notebook read");
+          return {
+            ok: Boolean(p.ok),
+            lane: typeof p.lane === "string" ? p.lane : lane,
+            tier: input.tier,
+            id: typeof p.id === "string" ? p.id : input.entryId,
+            name: typeof p.name === "string" ? p.name : input.entryId,
+            title: typeof p.title === "string" ? p.title : input.entryId,
+            entryType: typeof p.entryType === "string" ? p.entryType : "note",
+            description: typeof p.description === "string" ? p.description : "",
+            confidence: typeof p.confidence === "number" ? p.confidence : 0,
+            observationCount: typeof p.observationCount === "number" ? p.observationCount : 0,
+            source: typeof p.source === "string" ? p.source : "",
+            created: typeof p.created === "string" ? p.created : "",
+            updated: typeof p.updated === "string" ? p.updated : "",
+            lastVerified: typeof p.lastVerified === "string" ? p.lastVerified : "",
+            parked: Boolean(p.parked),
+            tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
+            tools: Array.isArray(p.tools) ? (p.tools as string[]) : [],
+            sessions: Array.isArray(p.sessions) ? (p.sessions as string[]) : [],
+            frontmatterJson: typeof p.frontmatterJson === "string" ? p.frontmatterJson : "{}",
+            bodyMarkdown: typeof p.bodyMarkdown === "string" ? p.bodyMarkdown : "",
+            rawMarkdown: typeof p.rawMarkdown === "string" ? p.rawMarkdown : "",
+            relPath: typeof p.relPath === "string" ? p.relPath : "",
+            message: typeof p.message === "string" ? p.message : "",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            lane,
+            tier: input.tier,
+            id: input.entryId,
+            name: input.entryId,
+            title: input.entryId,
+            entryType: "note",
+            description: "",
+            confidence: 0,
+            observationCount: 0,
+            source: "",
+            created: "",
+            updated: "",
+            lastVerified: "",
+            parked: false,
+            tags: [],
+            tools: [],
+            sessions: [],
+            frontmatterJson: "{}",
+            bodyMarkdown: "",
+            rawMarkdown: "",
+            relPath: "",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async actStagingEntry(input, caller): Promise<ActStagingEntryResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildActStagingEntrySpec(target, {
+            lane: input.lane,
+            entryId: input.entryId,
+            action: input.action,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 20_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `staging action exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "staging action");
+          return {
+            ok: Boolean(p.ok),
+            status: typeof p.status === "string" ? p.status : "error",
+            action: input.action,
+            entryId: input.entryId,
+            destPath: typeof p.destPath === "string" ? p.destPath : "",
+            message: typeof p.message === "string" ? p.message : "",
+            conflictCandidates: Array.isArray(p.conflictCandidates)
+              ? (p.conflictCandidates as ActStagingEntryResult["conflictCandidates"])
+              : [],
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            status: "error",
+            action: input.action,
+            entryId: input.entryId,
+            destPath: "",
+            message: err instanceof Error ? err.message : String(err),
+            conflictCandidates: [],
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async getCollegiumStatus(input, caller): Promise<GetCollegiumStatusResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildCollegiumStatusSpec(target, { profile: input.profile });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 10_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `collegium status exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "collegium status");
+          return {
+            ok: Boolean(p.ok),
+            available: Boolean(p.available),
+            configured: Boolean(p.configured),
+            profile: typeof p.profile === "string" ? p.profile : "default",
+            profiles: Array.isArray(p.profiles) ? (p.profiles as string[]) : [],
+            memberId: typeof p.memberId === "string" ? p.memberId : "",
+            serverUrl: typeof p.serverUrl === "string" ? p.serverUrl : "",
+            message: typeof p.message === "string" ? p.message : "",
+            drafts: Array.isArray(p.drafts)
+              ? (p.drafts as GetCollegiumStatusResult["drafts"])
+              : [],
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            available: false,
+            configured: false,
+            profile: input.profile || "default",
+            profiles: [],
+            memberId: "",
+            serverUrl: "",
+            message: err instanceof Error ? err.message : String(err),
+            drafts: [],
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async openCollegiumObserve(input, caller): Promise<OpenCollegiumObserveResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildOpenCollegiumObserveSpec(target, {
+            profile: input.profile,
+            page: input.page,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 12_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `collegium observe exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "collegium observe");
+          return {
+            ok: Boolean(p.ok),
+            url: typeof p.url === "string" ? p.url : "",
+            page: input.page,
+            memberId: typeof p.memberId === "string" ? p.memberId : "",
+            message: typeof p.message === "string" ? p.message : "",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            url: "",
+            page: input.page,
+            memberId: "",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async shareCollegiumDraft(input, caller): Promise<ShareCollegiumDraftResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        const preview = input.previewOnly !== false;
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildShareCollegiumDraftSpec(target, {
+            profile: input.profile,
+            draftId: input.draftId,
+            previewOnly: preview,
+            confirmPersonalData: input.confirmPersonalData,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 20_000,
+          });
+          const text = (res.stdout || res.stderr || "").trim();
+          return {
+            ok: res.exitCode === 0,
+            draftId: input.draftId,
+            preview,
+            sent: !preview && res.exitCode === 0,
+            usedPty: spec.usedPty,
+            message:
+              res.exitCode === 0
+                ? preview
+                  ? `Preview ready for draft ${input.draftId}`
+                  : `Shared draft ${input.draftId} to Collegium`
+                : text || `collegium share exited ${res.exitCode}`,
+            output: text.slice(0, 6000),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            draftId: input.draftId,
+            preview,
+            sent: false,
+            usedPty: !preview,
+            message: err instanceof Error ? err.message : String(err),
+            output: "",
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
     });
   },
 
@@ -1025,6 +1339,9 @@ export default Plugin.define({
           health={health}
           refreshingHealth={refreshingHealth}
           onRefreshHealth={() => void refreshHealth({ force: true })}
+          openExternalUrl={(url) => {
+            ctx.system?.openExternal(url);
+          }}
           combineSignals={combineSignals}
         />
       ),

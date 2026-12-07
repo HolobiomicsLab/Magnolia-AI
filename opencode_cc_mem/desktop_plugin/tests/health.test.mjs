@@ -159,7 +159,11 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
       ["python3", "-c", HEALTH_BOOTSTRAP_EXPR, HEALTH_PROBE_B64, frontDir, serveCfg],
       { requirePty: false },
     );
-    spec1.env = { ...process.env, HPC_TUNNEL_ENV: join(scratch, "no-tunnel.env") };
+    spec1.env = {
+      ...process.env,
+      HPC_TUNNEL_ENV: join(scratch, "no-tunnel.env"),
+      MAGNOLIA_CLUSTER_PORT: "1",
+    };
     const run1 = await runCommandSpec(spec1);
     assert.equal(run1.exitCode, 0, run1.stderr);
     const parsed1 = parseHealthProbeStdout(run1.stdout, repo, frontDir);
