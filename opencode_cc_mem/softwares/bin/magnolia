@@ -47,9 +47,41 @@ tools_port_for_project() {
 # Python for config rendering + LLM probes (venv preferred, PATH fallback).
 if [ -x "$VENV_PY" ]; then
     PYTHON_CMD="$VENV_PY"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_CMD="$(command -v python3)"
 else
     PYTHON_CMD="python"
 fi
+
+# Optional machine-local secrets file (chmod 600, outside repo) so users don't
+# need to edit shell rc files for memory API keys. Caller env always wins.
+MAGNOLIA_ENV_FILE="${MAGNOLIA_ENV_FILE:-$HOME/.config/magnolia/env}"
+_load_magnolia_env() {
+    [ -f "$MAGNOLIA_ENV_FILE" ] || return 0
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        line="${line#export }"
+        case "$line" in
+            *=*)
+                key="${line%%=*}"
+                val="${line#*=}"
+                key="${key%"${key##*[![:space:]]}"}"
+                [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+                case "$val" in
+                    \"*\") val="${val#\"}"; val="${val%\"}" ;;
+                    \'*\') val="${val#\'}"; val="${val%\'}" ;;
+                esac
+                if [ -z "${!key:-}" ]; then
+                    export "$key=$val"
+                fi
+                ;;
+        esac
+    done < "$MAGNOLIA_ENV_FILE"
+}
+_load_magnolia_env
 
 # Subdirs created under <project>/.magnolia/ for every new project. Matches
 # the layout that ProjectManager + the auto-extractor + the poller all
@@ -59,6 +91,9 @@ MAGNOLIA_SUBDIRS=(entries staging runs sessions queue archive backups session-no
 usage() {
     cat <<EOF
 Usage: magnolia [--profile NAME] [setup] [--critic] <project>
+       magnolia doctor [project]
+       magnolia service [status|restart|start|stop]
+       magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]
        magnolia memory set <model> [--provider P]
        magnolia memory status
 
@@ -321,7 +356,10 @@ import json, os
 try:
     d = json.load(open(os.environ["MAG_SETUP"]))
     v = d.get("'"$1"'", "")
-    print(v if isinstance(v, str) else "")
+    if isinstance(v, bool):
+        print("true" if v else "false")
+    else:
+        print(v if isinstance(v, str) else "")
 except Exception:
     pass
 ' 2>/dev/null
@@ -348,6 +386,70 @@ sp.write_text(json.dumps(d, indent=2) + "\n")
 PY
 }
 
+# Read the same side file for rendering and doctor.
+_read_mcp_skills_servers() {
+    "$PYTHON_CMD" - "$1/.magnolia/mcp-skills.json" "${2:-}" <<'PY'
+import json, pathlib, re, sys
+from urllib.parse import urlsplit
+
+ALLOWED_KEYS = {"type", "enabled", "timeout", "command", "environment", "url", "headers"}
+TEMPLATE_SERVERS = {"compchem-tools", "compchem-memory", "perspicacite"}
+
+def valid_server(server):
+    if not isinstance(server, dict) or type(server.get("enabled", True)) is not bool:
+        return False
+    if set(server) - ALLOWED_KEYS:
+        return False
+    if "timeout" in server and (type(server["timeout"]) is not int or server["timeout"] <= 0):
+        return False
+    for key in ("environment", "headers"):
+        fields = server.get(key, {})
+        if not isinstance(fields, dict) or not all(isinstance(value, str) for value in fields.values()):
+            return False
+    if server.get("type") == "local":
+        command = server.get("command")
+        return (isinstance(command, list) and bool(command) and bool(command[0])
+                and all(isinstance(arg, str) for arg in command))
+    if server.get("type") != "remote":
+        return False
+    url = server.get("url")
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+path = pathlib.Path(sys.argv[1])
+servers = {}
+try:
+    if path.is_symlink():
+        print(f"warning: ignoring symlinked {path}", file=sys.stderr)
+    else:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        entries = config.get("servers") if isinstance(config, dict) else None
+        if not isinstance(entries, dict) or not all(
+            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", name) and valid_server(server)
+            for name, server in entries.items()
+        ):
+            raise ValueError("expected a servers object with v1 MCP server definitions")
+        servers = entries
+except FileNotFoundError:
+    pass
+except (OSError, ValueError, RecursionError):
+    print(f"warning: ignoring unreadable or malformed {path}", file=sys.stderr)
+if sys.argv[2] == "names":
+    names = [
+        name for name, server in servers.items()
+        if server.get("enabled", True) and name not in TEMPLATE_SERVERS
+    ]
+    print(json.dumps(names))
+else:
+    print(json.dumps(servers))
+PY
+}
+
 # Render opencode.json: template substitutions + side-file LLM policy.
 # Memory MCP stays DISABLED until a memory model is configured and verified —
 # a half-configured memory server silently degrades (the 2026-08 freeze).
@@ -358,17 +460,22 @@ render_config() {
     # A single shared default let a session pin a daemon started by another
     # tree/project and inherit its env (2026-10-05 cross-tree, 2026-11-10
     # cross-project). Bases: master v1 8001, non-master v1 8101, v2 8201.
-    local branch base project_port
+    local branch base project_port mcp_skills='{}'
     branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
     base=8001
     [ "$branch" = "master" ] || base=8101
     [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ] && base=8201
     project_port="$(tools_port_for_project "${project:-unknown}" "$base")"
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+        mcp_skills="$(_read_mcp_skills_servers "$PROJECTS_DIR/$project")"
+    fi
     MAG_TPL="$TEMPLATE" MAG_CFG="$CONFIG" MAG_PROJ="$project" \
     MAG_ROOT="$REPO_ROOT" MAG_PY="$PYTHON_CMD" MAG_SETUP="$LLM_SETUP" \
     MAG_PORT="${COMPCHEM_TOOLS_PORT:-$project_port}" \
-    "$PYTHON_CMD" - <<'PY'
-import json, os, pathlib
+    MAG_PIN="$([ "$project" = "${MAGNOLIA_FRONT_PROJECT:-front}" ] && echo 1 || echo 0)" \
+    MAG_OC_BIN="${OPENCODE_BIN:-}" \
+    "$PYTHON_CMD" - 3<<< "$mcp_skills" <<'PY'
+import json, os, pathlib, sys
 setup = {}
 sp = pathlib.Path(os.environ["MAG_SETUP"])
 if sp.exists():
@@ -382,7 +489,8 @@ cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
           .replace("@@MAGNOLIA_ROOT@@", os.environ["MAG_ROOT"])
           .replace("@@PYTHON@@", os.environ["MAG_PY"])
           .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
-          .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"]))
+          .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"])
+          .replace("@@PROJECT_PIN@@", os.environ["MAG_PIN"]))
 cfg = json.loads(cfg)
 if setup.get("main_model"):
     cfg["model"] = setup["main_model"]
@@ -391,6 +499,19 @@ if mem_on:
     env["MAGNOLIA_MEMORY_MODEL"] = setup["memory_model"]
     if setup.get("memory_provider"):
         env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
+    if (setup.get("memory_provider") == "opencode"
+            or str(setup["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
+        if os.environ.get("MAG_OC_BIN"):
+            env["MAGNOLIA_OPENCODE_BIN"] = os.environ["MAG_OC_BIN"]
+
+with os.fdopen(3, encoding="utf-8") as side:
+    mcp_skills = json.load(side)
+for name, server in mcp_skills.items():
+    mcp = cfg.setdefault("mcp", {})
+    if name in mcp:
+        print(f"warning: mcp-skills.json cannot override template MCP server '{name}'", file=sys.stderr)
+    else:
+        mcp[name] = server
 
 # opencode v2 shape translation (2026-10-06, gate-1 follow-up). Applied ONLY
 # in v2 mode (--opencode-v2): the template stays the single source of truth
@@ -462,6 +583,7 @@ PY
 probe_memory() {
     local model="$1" provider="${2:-}"
     MAGNOLIA_MEMORY_MODEL="$model" MAGNOLIA_MEMORY_PROVIDER="$provider" \
+    MAGNOLIA_OPENCODE_BIN="${OPENCODE_BIN:-}" \
     MEM_SRC="$OPENCODE_DIR/mcp-servers/compchem-memory/src" \
     "$PYTHON_CMD" - <<'PY'
 import os, sys
@@ -581,6 +703,886 @@ print("rendered opencode.json: memory enabled =", m.get("enabled"),
     fi
 }
 
+# Portable timeout wrapper (macOS ships no GNU `timeout`).
+_run_with_timeout() {
+    local secs="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "$secs" "$@"
+    else
+        "$PYTHON_CMD" -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.call(sys.argv[2:], timeout=int(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$secs" "$@"
+    fi
+}
+
+_save_env_key() {
+    local key="$1" val="$2"
+    mkdir -p "$(dirname "$MAGNOLIA_ENV_FILE")"
+    MAG_ENV_F="$MAGNOLIA_ENV_FILE" MAG_ENV_K="$key" MAG_ENV_V="$val" "$PYTHON_CMD" - <<'PY'
+import os, pathlib
+p = pathlib.Path(os.environ["MAG_ENV_F"])
+k = os.environ["MAG_ENV_K"]
+v = os.environ["MAG_ENV_V"]
+lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+out = [ln for ln in lines if not ln.lstrip().startswith((f"{k}=", f"export {k}="))]
+safe = v.replace("\\", "\\\\").replace('"', '\\"')
+out.append(f'{k}="{safe}"')
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+os.chmod(p, 0o600)
+PY
+}
+
+_key_var_for_model() {
+    local m
+    m="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$m" in
+        *deepseek*) echo "DEEPSEEK_API_KEY" ;;
+        *claude*|*anthropic*) echo "ANTHROPIC_API_KEY" ;;
+        *gpt*|*o1*|*o3*|*o4*|*openai*) echo "OPENAI_API_KEY" ;;
+        *kimi*|*moonshot*) echo "KIMI_API_KEY" ;;
+        *mistral*) echo "MISTRAL_API_KEY" ;;
+        *glm*|*zhipu*) echo "ZHIPU_API_KEY" ;;
+        *) echo "DEEPSEEK_API_KEY" ;;
+    esac
+}
+
+# Resolve the OpenCode v2 binary path (prints path on stdout, returns 1 if missing/v1).
+_find_opencode_v2_bin() {
+    local cand="" ver=""
+    if [ -n "${MAGNOLIA_OPENCODE_V2_BIN:-}" ]; then
+        [ -x "$MAGNOLIA_OPENCODE_V2_BIN" ] || return 1
+        printf '%s' "$MAGNOLIA_OPENCODE_V2_BIN"
+        return 0
+    elif [ -x "$HOME/.local/share/magnolia-v2/bin/opencode" ]; then
+        printf '%s' "$HOME/.local/share/magnolia-v2/bin/opencode"
+        return 0
+    elif command -v opencode >/dev/null 2>&1; then
+        cand="$(command -v opencode)"
+        ver="$("$cand" --version 2>/dev/null | head -1 || true)"
+        case "$ver" in
+            *2.*|2.*) printf '%s' "$cand"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+_supports_mcp_skills() {
+    [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && "$PYTHON_CMD" - "$1" <<'PY'
+import re, sys
+
+match = re.fullmatch(r"(?:opencode\s+)?v?([0-9]+)\.([0-9]+)\.([0-9]+)", sys.argv[1].strip())
+sys.exit(0 if match and tuple(map(int, match.groups())) >= (2, 4, 4) else 1)
+PY
+}
+
+_require_mcp_skills() {
+    local version
+    version="$("$1" --version 2>/dev/null | head -1)" || version=""
+    if ! _supports_mcp_skills "$version"; then
+        echo "error: MAGNOLIA_MCP_SKILLS requires OpenCode 2.4.4 or newer in v2 mode (found ${version:-unknown}); unset MAGNOLIA_MCP_SKILLS to launch without MCP skills." >&2
+        return 1
+    fi
+}
+
+# True when a flag list turns mcp_skills on: named, or through the wildcard
+# `all` (every flag that is not opt-in only), and not negated.
+_has_mcp_skills_flag() {
+    local enabled='(^|,)[[:space:]]*(mcp_skills|all)[[:space:]]*(,|$)'
+    local disabled='(^|,)[[:space:]]*-mcp_skills[[:space:]]*(,|$)'
+    [[ "$1" =~ $enabled && ! "$1" =~ $disabled ]]
+}
+
+_with_mcp_skills_flag() {
+    "$PYTHON_CMD" - "$1" <<'PY'
+import sys
+
+flags = []
+enabled = False
+for flag in sys.argv[1].split(",") if sys.argv[1] else []:
+    if flag.strip() == "-mcp_skills":
+        continue
+    if flag.strip() == "mcp_skills":
+        if enabled:
+            continue
+        enabled = True
+    flags.append(flag)
+if not enabled:
+    flags.append("mcp_skills")
+print(",".join(flags))
+PY
+}
+
+# Persist OPENCODE_DB in OpenCode v2's service config when unset so even a bare
+# `opencode service restart` or reboot stays on Magnolia's isolated v2 database.
+_ensure_v2_service_db() {
+    local oc_bin="$1" db_path="$2"
+    [ -n "$oc_bin" ] && [ -x "$oc_bin" ] && [ -n "$db_path" ] || return 0
+    local cur=""
+    cur="$("$oc_bin" service get env OPENCODE_DB 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$cur" ]; then
+        "$oc_bin" service set env OPENCODE_DB "$db_path" >/dev/null 2>&1 || true
+    fi
+}
+
+# Persist mcp_skills in the service's OPENCODE_FLAGS, keeping the flags already
+# there. OpenCode 2.4.4 stops a running service when a service env value is
+# written, and every project shares that service: a launch never does it on its
+# own (it refuses and names the command), `magnolia service start|restart` does.
+_ensure_v2_service_mcp_skills() {
+    local oc_bin="$1" caller="${2:-launch}" current merged status
+    if ! current="$("$oc_bin" service get env OPENCODE_FLAGS 2>/dev/null)"; then
+        echo "error: could not read persisted OpenCode service OPENCODE_FLAGS." >&2
+        return 1
+    fi
+    current="${current%$'\r'}"
+    ! _has_mcp_skills_flag "$current" || return 0
+    merged="$(_with_mcp_skills_flag "$current")" || return 1
+    if [ "$caller" = "launch" ]; then
+        # `service status` prints the service URL, or "stopped". Anything but
+        # "stopped" is taken for a running service.
+        status="$("$oc_bin" service status 2>/dev/null)" || status=""
+        if [ "$status" != "stopped" ]; then
+            echo "error: the OpenCode service is not stopped and has no mcp_skills recorded; recording the flag stops it for every project." >&2
+            echo "  when no other project is at work, run: MAGNOLIA_MCP_SKILLS=1 magnolia service restart" >&2
+            echo "  then launch again, or unset MAGNOLIA_MCP_SKILLS to launch without MCP skills." >&2
+            return 1
+        fi
+    fi
+    if ! "$oc_bin" service set env OPENCODE_FLAGS "$merged" >/dev/null 2>&1; then
+        echo "error: could not persist mcp_skills in OpenCode service OPENCODE_FLAGS." >&2
+        return 1
+    fi
+}
+
+# Inspect a running `opencode serve --service` process on Linux and print
+# `<pid><TAB><opencode_db_or_empty>` when its OPENCODE_DB differs from expected.
+_find_service_db_mismatch() {
+    local expected_db="$1"
+    [ -n "$expected_db" ] && [ -d /proc ] || return 1
+    command -v pgrep >/dev/null 2>&1 || return 1
+    local uid pid actual
+    uid="$(id -u)"
+    while IFS= read -r pid; do
+        [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || continue
+        actual="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^OPENCODE_DB=//p' | head -1 || true)"
+        if [ "$actual" != "$expected_db" ]; then
+            printf '%s\t%s\n' "$pid" "$actual"
+            return 0
+        fi
+    done < <(pgrep -u "$uid" -f "opencode serve --service" 2>/dev/null || true)
+    return 1
+}
+
+# Use the registration for the selected channel, as OpenCode does.
+_opencode_service_api() {
+    "$PYTHON_CMD" - "$@" <<'PY'
+import base64, json, os, pathlib, re, subprocess, sys, time
+from urllib.parse import quote, urlencode, urlsplit
+
+def registration():
+    channel = os.environ.get("OPENCODE_CHANNEL", "")
+    name = "service.json"
+    if channel not in ("", "latest", "dev", "beta", "next"):
+        name = "service-" + re.sub(r"[^a-zA-Z0-9._-]", "-", channel) + ".json"
+    state = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state")
+    try:
+        info = json.loads((state / "opencode" / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+def running_flags(info):
+    pid = info.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return 1
+    try:
+        environment = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return 1
+    key = b"OPENCODE_FLAGS="
+    for entry in environment.split(b"\0"):
+        if entry.startswith(key):
+            print(entry[len(key):].decode(errors="replace"))
+            break
+    return 0
+
+def password_may_go_to(address):
+    try:
+        parts = urlsplit(address)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    # The service password is local only: loopback for http and https, a real
+    # host, and no query, fragment or userinfo that could reshape the request.
+    if parts.scheme not in ("http", "https") or not host:
+        return False
+    if parts.query or parts.fragment or parts.username or parts.password:
+        return False
+    return host in ("localhost", "::1") or re.fullmatch(r"127(\.[0-9]{1,3}){3}", host) is not None
+
+def request(method, route, seconds):
+    if not isinstance(url, str) or not url or not isinstance(password, str):
+        return 0, {}
+    auth = base64.b64encode(f"opencode:{password}".encode()).decode("ascii")
+    curl_config = f'header = "Authorization: Basic {auth}"\n'
+    try:
+        response = subprocess.run(
+            ["curl", "-q", "-K", "-", "--silent", "--noproxy", "*", "--proto", "=http,https",
+             "--globoff", "--path-as-is", "--max-time", str(seconds), "--request", method,
+             "--url", f"{url.rstrip('/')}{route}?{location}", "--write-out", "\n%{http_code}"],
+            input=curl_config.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError):
+        return 0, {}
+    body, _, code = response.stdout.rpartition(b"\n")
+    if response.returncode or not code.isdigit():
+        return 0, {}
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = {}
+    return int(code), data if isinstance(data, dict) else {}
+
+def rows(route):
+    status, payload = request("GET", route, 5)
+    data = payload.get("data")
+    return [entry for entry in data if isinstance(entry, dict)] if status == 200 and isinstance(data, list) else []
+
+def check_skills(names):
+    for attempt in range(3):
+        connected = {
+            entry["name"] for entry in rows("/api/mcp")
+            if isinstance(entry.get("name"), str)
+            and isinstance(entry.get("status"), dict) and entry["status"].get("status") == "connected"
+        }
+        sources = set()
+        for entry in rows("/api/skill"):
+            skill_id = entry.get("id")
+            if isinstance(skill_id, str):
+                server, _, skill = skill_id.partition(":")
+                if skill:
+                    sources.add(server)
+        if set(names) <= connected & sources:
+            break
+        if attempt < 2:
+            time.sleep(1)
+    for name in names:
+        print(f"{name}\t{int(name in connected)}\t{int(name in sources)}")
+
+def reconnect(server):
+    status, data = request("POST", f"/api/experimental/mcp/{server}/connect", 30)
+    if status == 204:
+        print(f"MCP server '{server}' reconnected for {directory}.")
+        return 0
+    if status == 404 and data.get("_tag") == "McpServerNotFoundError":
+        message = f"MCP server '{server}' is not configured for {directory}."
+    elif status == 404:
+        message = "This OpenCode has no MCP reconnect endpoint (requires 2.4.4 or newer)."
+    elif status == 401:
+        message = "OpenCode service refused the password."
+    elif status == 0:
+        message = "no OpenCode service is reachable."
+    else:
+        message = f"OpenCode service rejected the reconnect (HTTP {status})."
+    print(f"error: {message} MCP skills refresh at the next restart of the service.", file=sys.stderr)
+    return 1
+
+action = sys.argv[1]
+if action == "running-flags":
+    sys.exit(running_flags(registration()))
+
+directory = sys.argv[2]
+location = urlencode({"location[directory]": directory}, quote_via=quote)
+override = sys.argv[4] if action == "reconnect" else ""
+info = {} if override else registration()
+url = override or info.get("url")
+password = os.environ.get("OPENCODE_SERVER_PASSWORD", "") if override else info.get("password")
+if isinstance(url, str) and url and not password_may_go_to(url):
+    print("error: the service URL must be a loopback address (http or https), with no "
+          "query, fragment or user information; the password is not sent anywhere else.", file=sys.stderr)
+    sys.exit(1)
+if action == "reconnect":
+    sys.exit(reconnect(sys.argv[3]))
+if not url or not isinstance(password, str):
+    sys.exit(1)
+check_skills(json.loads(sys.argv[3]))
+PY
+}
+
+_cmd_mcp_reconnect() {
+    local server="${1:-}" project="" server_url="" directory
+    if [[ ! "$server" =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ ]]; then
+        echo "error: invalid MCP server name (letters, digits, dot, underscore or hyphen, starting with a letter, a digit or an underscore)." >&2
+        return 1
+    fi
+    shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --project|--server-url)
+                if [ -z "${2:-}" ]; then
+                    echo "error: '$1' requires a value." >&2
+                    return 1
+                fi
+                if [ "$1" = "--project" ]; then project="$2"; else server_url="$2"; fi
+                shift 2
+                ;;
+            *) echo "error: unknown mcp-reconnect option '$1'." >&2; return 1 ;;
+        esac
+    done
+    if [ ! -d "$project" ] || ! directory="$(CDPATH= cd -- "$project/." 2>/dev/null && pwd -P)"; then
+        echo "error: mcp-reconnect requires --project <dir> with an existing directory." >&2
+        return 1
+    fi
+    _opencode_service_api reconnect "$directory" "$server" "$server_url"
+}
+
+# Manage the OpenCode v2 background service with Magnolia's OPENCODE_DB and env.
+cmd_service() {
+    local action="${1:-status}"
+    case "$action" in
+        status|restart|start|stop) ;;
+        mcp-reconnect) shift; _cmd_mcp_reconnect "$@"; return $? ;;
+        -h|--help)
+            echo "Usage: magnolia service [status|restart|start|stop]"
+            echo "       magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]"
+            echo "Manage the OpenCode v2 background daemon with Magnolia's OPENCODE_DB."
+            return 0
+            ;;
+        *)
+            echo "error: unknown service action '$action' (expected status|restart|start|stop|mcp-reconnect)" >&2
+            return 1
+            ;;
+    esac
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+        echo "error: 'magnolia service' requires OpenCode v2 (MAGNOLIA_OPENCODE_V2=1)." >&2
+        return 1
+    fi
+    local oc_bin="" skills=0
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ] && { [ "$action" = "start" ] || [ "$action" = "restart" ]; }; then
+        skills=1
+    fi
+    if ! oc_bin="$(_find_opencode_v2_bin)"; then
+        echo "error: opencode v2 binary not found (install opencode or set MAGNOLIA_OPENCODE_V2_BIN)" >&2
+        return 1
+    fi
+    if [ -z "${OPENCODE_DB:-}" ]; then
+        OPENCODE_DB="$HOME/.local/share/opencode/opencode-v2.db"
+        mkdir -p "$(dirname "$OPENCODE_DB")"
+        export OPENCODE_DB
+    fi
+    if [ "$action" = "start" ] || [ "$action" = "restart" ]; then
+        if [ "$skills" = "1" ]; then
+            _require_mcp_skills "$oc_bin" || return 1
+            _ensure_v2_service_mcp_skills "$oc_bin" service || return 1
+        fi
+        _ensure_v2_service_db "$oc_bin" "$OPENCODE_DB"
+    fi
+    OPENCODE_DB="$OPENCODE_DB" "$oc_bin" service "$action"
+    local rc=$?
+    if [ "$rc" -eq 0 ] && { [ "$action" = "start" ] || [ "$action" = "restart" ]; }; then
+        echo "OpenCode v2 service (${action}) ready with OPENCODE_DB=$OPENCODE_DB"
+    fi
+    return "$rc"
+}
+
+_doctor_mcp_skills_env() {
+    local oc_bin="$1" persisted="" running
+    [ -n "$oc_bin" ] && [ -x "$oc_bin" ] || return 0
+    persisted="$("$oc_bin" service get env OPENCODE_FLAGS 2>/dev/null)" || persisted=""
+    if _has_mcp_skills_flag "$persisted"; then
+        _ok "OpenCode service OPENCODE_FLAGS has mcp_skills persisted"
+    else
+        _fail "OpenCode service OPENCODE_FLAGS is missing persisted mcp_skills — run: MAGNOLIA_MCP_SKILLS=1 magnolia service restart"
+    fi
+    if [ "$(uname -s)" != "Linux" ]; then
+        _info "The running OpenCode service environment cannot be read on this platform"
+    elif ! running="$(_opencode_service_api running-flags)"; then
+        _info "The running OpenCode service environment is unavailable"
+    elif _has_mcp_skills_flag "$running"; then
+        _ok "Running OpenCode service OPENCODE_FLAGS has mcp_skills"
+    else
+        _warn "Running OpenCode service OPENCODE_FLAGS is missing mcp_skills — run: MAGNOLIA_MCP_SKILLS=1 magnolia service restart"
+    fi
+}
+
+_doctor_mcp_skills_project() {
+    local directory="$1" names rows server connected listed
+    names="$(_read_mcp_skills_servers "$directory" names)"
+    [ "$names" != "[]" ] || return 0
+    directory="$(cd -- "$directory" >/dev/null 2>&1 && pwd -P)" || return 0
+    if ! rows="$(_opencode_service_api check "$directory" "$names")"; then
+        _fail "Cannot check served MCP skills for $directory. No usable OpenCode service registration."
+        return 0
+    fi
+    while IFS=$'\t' read -r server connected listed; do
+        if [ "$connected" = "1" ]; then
+            _ok "MCP skills server '$server' is connected"
+        else
+            _fail "MCP skills server '$server' is not connected"
+        fi
+        if [ "$listed" = "1" ]; then
+            _ok "MCP server '$server' has a skill listed"
+        else
+            _fail "MCP server '$server' has no skill listed"
+        fi
+    done <<< "$rows"
+}
+
+cmd_doctor() {
+    local proj="${1:-}"
+    local fails=0 warns=0
+    local _ok _warn _fail _info
+    _ok()   { printf '  [OK]   %s\n' "$1"; }
+    _warn() { warns=$((warns + 1)); printf '  [WARN] %s\n' "$1"; }
+    _fail() { fails=$((fails + 1)); printf '  [FAIL] %s\n' "$1"; }
+    _info() { printf '  [INFO] %s\n' "$1"; }
+
+    echo "=== Magnolia doctor ==="
+    echo "  repo: $REPO_ROOT"
+
+    # 1. Python & Magnolia packages
+    if [ -x "$PYTHON_CMD" ] || command -v "$PYTHON_CMD" >/dev/null 2>&1; then
+        local py_ver
+        py_ver="$("$PYTHON_CMD" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || echo "")"
+        if "$PYTHON_CMD" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+            _ok "Python $py_ver ($PYTHON_CMD)"
+        else
+            _fail "Python 3.11+ required (found ${py_ver:-unknown} at $PYTHON_CMD) — run ./install.sh"
+        fi
+        local chk_dir imp_info
+        chk_dir="$(mktemp -d)"
+        if imp_info="$(MAGNOLIA_PROJECT_DIR="$chk_dir" \
+                       MAGNOLIA_RULES_DIR="$OPENCODE_DIR/rules" \
+                       MAGNOLIA_DISABLE_BACKGROUND_POLLER=1 \
+                       "$PYTHON_CMD" -c 'import compchem_tools.server, compchem_memory.server, fastmcp; print(getattr(fastmcp, "__version__", "unknown"))' 2>&1)"; then
+            _ok "Magnolia packages import cleanly (fastmcp $imp_info)"
+        else
+            _fail "Magnolia Python packages failed to import — run ./install.sh"
+            echo "         detail: $(printf '%s' "$imp_info" | tail -n 1)"
+        fi
+        rm -rf "$chk_dir"
+    else
+        _fail "Python not found ($PYTHON_CMD) — run ./install.sh"
+    fi
+
+    # 2. OpenCode binary & mode compatibility
+    local oc_bin="" oc_ver=""
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ]; then
+        if [ -n "${MAGNOLIA_OPENCODE_V2_BIN:-}" ] && [ -x "$MAGNOLIA_OPENCODE_V2_BIN" ]; then
+            oc_bin="$MAGNOLIA_OPENCODE_V2_BIN"
+        elif [ -x "$HOME/.local/share/magnolia-v2/bin/opencode" ]; then
+            oc_bin="$HOME/.local/share/magnolia-v2/bin/opencode"
+        elif command -v opencode >/dev/null 2>&1; then
+            oc_bin="$(command -v opencode)"
+        fi
+        if [ -z "$oc_bin" ]; then
+            _fail "OpenCode v2 not found — install with: npm install -g opencode-ai"
+        else
+            oc_ver="$("$oc_bin" --version 2>/dev/null | head -1 || true)"
+            if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+                if _supports_mcp_skills "$oc_ver"; then
+                    _ok "OpenCode ${oc_ver} ($oc_bin) supports MCP skills (requires 2.4.4 or newer)"
+                else
+                    _fail "MCP skills require OpenCode 2.4.4 or newer (found ${oc_ver:-unknown})"
+                fi
+            else
+                case "$oc_ver" in
+                    *2.*|2.*) _ok "OpenCode ${oc_ver} ($oc_bin)" ;;
+                    *)
+                        _fail "OpenCode ${oc_ver:-unknown} ($oc_bin) is not v2 — upgrade (npm install -g opencode-ai) or run with MAGNOLIA_OPENCODE_V2=0"
+                        ;;
+                esac
+            fi
+        fi
+    else
+        if command -v opencode >/dev/null 2>&1; then
+            oc_bin="$(command -v opencode)"
+            oc_ver="$("$oc_bin" --version 2>/dev/null | head -1 || true)"
+            _ok "OpenCode v1 mode: ${oc_ver:-unknown} ($oc_bin)"
+        else
+            _fail "opencode not found on PATH"
+        fi
+        if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+            _fail "MCP skills require OpenCode 2.4.4 or newer in v2 mode (found ${oc_ver:-unknown} in v1 mode)"
+        fi
+    fi
+    if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ] && [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ]; then
+        _doctor_mcp_skills_env "$oc_bin"
+    fi
+
+    # 3. Daemon script & shell helpers
+    if [ -x "$SCRIPT_DIR/compchem-tools-daemon.sh" ]; then
+        _ok "compchem-tools-daemon.sh is executable"
+    else
+        _fail "compchem-tools-daemon.sh missing or not executable — run chmod +x $SCRIPT_DIR/compchem-tools-daemon.sh"
+    fi
+
+    if ! command -v setsid >/dev/null 2>&1; then
+        _info "setsid not installed (normal on macOS; compchem-tools-daemon.sh uses Python os.setsid fallback)"
+    fi
+    case "$(date +%s%N 2>/dev/null || echo N)" in
+        *[!0-9]*) _info "BSD date detected (fine for magnolia & daemon; magnolia-run needs GNU coreutils on PATH)" ;;
+    esac
+
+    # 4. Model & memory setup
+    local main_m mem_m mem_en
+    main_m="$(setup_get main_model)"
+    mem_m="$(setup_get memory_model)"
+    mem_en="$(setup_get memory_enabled)"
+    if [ -n "$main_m" ]; then
+        _ok "Main model: $main_m"
+    else
+        _info "Main model: OpenCode default (run 'magnolia setup <project>' to pin one)"
+    fi
+    if [ "$mem_en" = "true" ] && [ -n "$mem_m" ]; then
+        _ok "Memory model: $mem_m (enabled)"
+    else
+        _warn "Memory is OFF — run 'magnolia setup ${proj:-my_project}' (or 'magnolia memory set <model>')"
+    fi
+    if [ -f "$MAGNOLIA_ENV_FILE" ]; then
+        _ok "Credential file loaded: $MAGNOLIA_ENV_FILE"
+    fi
+
+    # 5. Project-specific checks (explicit arg or last active project)
+    if [ -z "$proj" ] && [ -s "$ACTIVE_PROJECT_FILE" ]; then
+        proj="$(cat "$ACTIVE_PROJECT_FILE")"
+    fi
+    if [ -n "$proj" ]; then
+        echo "  project: $proj"
+        local pdir="$PROJECTS_DIR/$proj"
+        if [ -d "$pdir/.magnolia" ]; then
+            _ok "Project notebook exists: $pdir/.magnolia"
+        else
+            _warn "Project '$proj' not scaffolded yet — run: magnolia $proj"
+        fi
+
+        local pcfg="$pdir/opencode.json"
+        if [ -f "$pcfg" ]; then
+            if "$PYTHON_CMD" - "$pcfg" "${MAGNOLIA_OPENCODE_V2:-1}" <<'PY' 2>/dev/null
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+v2 = sys.argv[2] == "1"
+servers = cfg.get("mcp", {}).get("servers", {}) if v2 else cfg.get("mcp", {})
+sys.exit(0 if "compchem-tools" in servers else 1)
+PY
+            then
+                _ok "Rendered config has compchem-tools MCP ($pcfg)"
+            else
+                _fail "Rendered config missing compchem-tools MCP ($pcfg) — re-launch via: magnolia $proj"
+            fi
+        else
+            _info "No $pcfg yet (created automatically on first 'magnolia $proj' launch)"
+        fi
+
+        local branch base port
+        branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
+        base=8001
+        [ "$branch" = "master" ] || base=8101
+        [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && base=8201
+        port="${COMPCHEM_TOOLS_PORT:-$(tools_port_for_project "$proj" "$base")}"
+        if MAGNOLIA_PROJECT_DIR="$pdir" COMPCHEM_TOOLS_PORT="$port" \
+           bash "$SCRIPT_DIR/compchem-tools-daemon.sh" status >/dev/null 2>&1; then
+            local code
+            code="$(curl --noproxy '*' -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null)" || code="000"
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+                _ok "compchem-tools daemon is UP and answering on http://127.0.0.1:$port/mcp"
+            else
+                _fail "compchem-tools supervisor is running but 127.0.0.1:$port is not answering — check $OPENCODE_DIR/logs/compchem-tools-http.log"
+            fi
+        else
+            _info "compchem-tools daemon is stopped on port $port (starts automatically when you run: magnolia $proj)"
+        fi
+
+        if [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && [ -n "$oc_bin" ] && [ -x "$oc_bin" ]; then
+            local want_db="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode-v2.db}"
+            local svc_db mismatch=""
+            svc_db="$("$oc_bin" service get env OPENCODE_DB 2>/dev/null | tr -d '\r\n' || true)"
+            if [ -n "$svc_db" ]; then
+                _ok "OpenCode service OPENCODE_DB persisted: $svc_db"
+            else
+                _info "OpenCode service OPENCODE_DB not persisted yet (set automatically on next 'magnolia' launch)"
+            fi
+            if [ -f "$pcfg" ] && "$oc_bin" service status >/dev/null 2>&1; then
+                if mismatch="$(_find_service_db_mismatch "$want_db")"; then
+                    local m_pid="${mismatch%%$'\t'*}" m_db="${mismatch#*$'\t'}"
+                    _warn "OpenCode background service (PID $m_pid) is using ${m_db:-default opencode.db} instead of $want_db — run: magnolia service restart"
+                fi
+                local mcp_out="" attempt=1 tries=1 connected_pattern="compchem-memory.*connected"
+                if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+                    tries=3
+                    connected_pattern="compchem-memory[[:space:]]+connected[[:space:]]*$"
+                fi
+                while :; do
+                    mcp_out="$(_run_with_timeout 10 bash -c 'cd "$1" && "$2" mcp list' _ "$pdir" "$oc_bin" 2>/dev/null || true)"
+                    if [ "$attempt" -eq "$tries" ] || printf '%s\n' "$mcp_out" | grep -qE "$connected_pattern"; then
+                        break
+                    fi
+                    sleep 1
+                    attempt=$((attempt + 1))
+                done
+                if printf '%s\n' "$mcp_out" | grep -qE "$connected_pattern"; then
+                    _ok "compchem-memory MCP is connected in OpenCode"
+                elif printf '%s\n' "$mcp_out" | grep -qE "compchem-memory.*failed"; then
+                    _fail "compchem-memory MCP is failed in OpenCode — run: magnolia service restart"
+                fi
+            fi
+        fi
+        if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+            _doctor_mcp_skills_project "$pdir"
+        fi
+    fi
+
+    echo
+    if [ "$fails" -eq 0 ]; then
+        echo "Doctor summary: OK ($warns warning(s), 0 failure(s))."
+        return 0
+    else
+        echo "Doctor summary: $fails failure(s), $warns warning(s)." >&2
+        return 1
+    fi
+}
+
+_looks_cheap_model() {
+    local m
+    m="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$m" in
+        *flash*|*mini*|*haiku*|*small*|*nano*|*lite*|k3|*/k3) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Print available OpenCode `provider/model` ids, one per line (best-effort).
+# Uses --standalone when supported so caller env keys (~/.config/magnolia/env)
+# are included instead of only whatever the background OpenCode daemon loaded.
+_list_opencode_models() {
+    local bin="${OPENCODE_BIN:-opencode}"
+    command -v "$bin" >/dev/null 2>&1 || [ -x "$bin" ] || return 0
+    local raw=""
+    raw="$("$bin" models --standalone 2>/dev/null)" || raw="$("$bin" models 2>/dev/null)" || true
+    printf '%s\n' "$raw" | awk '{
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:-]+$/ && !seen[$i]++) {
+                print $i
+                break
+            }
+        }
+    }'
+}
+
+# Print `provider/<model>` lines from OpenCode's local models.json cache for a
+# provider that is not yet authenticated (with a minimal fallback for anthropic).
+_cached_provider_models() {
+    local prov="$1"
+    MAG_PROV="$prov" "$PYTHON_CMD" -c '
+import json, os, pathlib
+prov = os.environ["MAG_PROV"]
+cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+p = pathlib.Path(cache_root) / "opencode" / "models.json"
+models = []
+if p.exists():
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        entry = data.get(prov)
+        if isinstance(entry, dict) and isinstance(entry.get("models"), dict):
+            models = sorted(f"{prov}/{k}" for k in entry["models"].keys())
+    except Exception:
+        models = []
+if not models and prov == "anthropic":
+    models = [
+        "anthropic/claude-haiku-4-5-20251001",
+        "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-opus-4-6",
+    ]
+for m in models:
+    print(m)
+'
+}
+
+# Summarize providers from a newline-delimited model list (stdin):
+# outputs `provider<TAB>count` with opencode-go, opencode, and anthropic first.
+_oc_list_providers() {
+    "$PYTHON_CMD" -c '
+import sys
+counts = {}
+for raw in sys.stdin:
+    m = raw.strip()
+    if "/" not in m:
+        continue
+    p = m.split("/", 1)[0]
+    counts[p] = counts.get(p, 0) + 1
+priority = {"opencode-go": 0, "opencode": 1, "anthropic": 2}
+for p in sorted(counts, key=lambda x: (priority.get(x, 3), x)):
+    print(f"{p}\t{counts[p]}")
+'
+}
+
+# Filter models (stdin) by optional provider and optional substring query.
+# When cheap_first=1, flash/mini/haiku/free/lite/small/nano/k3 models sort first.
+_oc_filter_models() {
+    local prov="${1:-}" query="${2:-}" cheap_first="${3:-0}"
+    MAG_PROV="$prov" MAG_QUERY="$query" MAG_CHEAP="$cheap_first" "$PYTHON_CMD" -c '
+import os, sys
+prov = os.environ.get("MAG_PROV", "").lower()
+query = os.environ.get("MAG_QUERY", "").lower()
+cheap_first = os.environ.get("MAG_CHEAP") == "1"
+cheap_tokens = ("flash", "mini", "haiku", "small", "nano", "lite", "free", "/k3")
+out = []
+for raw in sys.stdin:
+    m = raw.strip()
+    if not m or "/" not in m:
+        continue
+    ml = m.lower()
+    p = ml.split("/", 1)[0]
+    if prov and p != prov:
+        continue
+    if query and query not in ml:
+        continue
+    out.append(m)
+if cheap_first:
+    out.sort(key=lambda m: (0 if any(t in m.lower() for t in cheap_tokens) else 1, m))
+for m in out:
+    print(m)
+'
+}
+
+# Interactive provider-first model picker over a newline-delimited model catalog.
+# Args: <catalog_str> <cheap_first:0|1> <default_desc> [unauth_provs_csv]
+# Prints chosen provider/model id on stdout (or "" if user pressed Enter to keep default).
+_browse_opencode_models() {
+    local catalog="$1" cheap_first="${2:-0}" default_desc="${3:-OpenCode default}"
+    local unauth_provs="${4:-}"
+    local providers=() counts=() line p c
+    while IFS=$'\t' read -r p c; do
+        [ -n "$p" ] || continue
+        providers+=("$p")
+        counts+=("$c")
+    done < <(printf '%s\n' "$catalog" | _oc_list_providers)
+
+    if [ "${#providers[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    while true; do
+        echo "  OpenCode providers:" >&2
+        local i=1 note=""
+        while [ "$i" -le "${#providers[@]}" ]; do
+            p="${providers[$((i - 1))]}"
+            c="${counts[$((i - 1))]}"
+            note=""
+            case ",$unauth_provs," in
+                *",$p,"*) note=" — sign in needed" ;;
+            esac
+            printf '    %2d) %-22s (%s models%s)\n' "$i" "$p" "$c" "$note" >&2
+            i=$((i + 1))
+        done
+        echo "  Tip: in 'opencode auth login', OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate providers." >&2
+        echo "  Press Enter to keep $default_desc, pick a provider number to browse, or type a provider/model id." >&2
+
+        local pick chosen_prov="" filter_q=""
+        pick="$(_read_from_tty "  provider or model: " || true)"
+        [ -z "$pick" ] && return 0
+
+        # Direct provider/model id (no spaces)? Return as-is.
+        case "$pick" in
+            *' '*)
+                echo "  (Ignoring '$pick' — enter a provider number or a provider/model id with no spaces.)" >&2
+                continue
+                ;;
+            */*)
+                printf '%s' "$pick"
+                return 0
+                ;;
+        esac
+
+        # Provider number, provider name, or global filter keyword.
+        case "$pick" in
+            *[!0-9]*)
+                local matched_prov=""
+                for p in "${providers[@]}"; do
+                    if [ "$p" = "$pick" ]; then
+                        matched_prov="$p"; break
+                    fi
+                done
+                if [ -n "$matched_prov" ]; then
+                    chosen_prov="$matched_prov"
+                else
+                    filter_q="$pick"
+                fi
+                ;;
+            *)
+                if [ "$pick" -ge 1 ] && [ "$pick" -le "${#providers[@]}" ]; then
+                    chosen_prov="${providers[$((pick - 1))]}"
+                else
+                    echo "  Invalid selection '$pick' (choose 1..${#providers[@]})." >&2
+                    continue
+                fi
+                ;;
+        esac
+
+        # Model selection loop (supports keyword narrowing and 0/b to go back).
+        while true; do
+            local models=()
+            while IFS= read -r line; do
+                [ -n "$line" ] && models+=("$line")
+            done < <(printf '%s\n' "$catalog" | _oc_filter_models "$chosen_prov" "$filter_q" "$cheap_first")
+
+            if [ "${#models[@]}" -eq 0 ]; then
+                if [ -n "$chosen_prov" ] && [ -n "$filter_q" ]; then
+                    echo "  No models matched in $chosen_prov for '$filter_q' — clearing filter." >&2
+                    filter_q=""
+                    continue
+                fi
+                echo "  No models matched${chosen_prov:+ in $chosen_prov}${filter_q:+ for '$filter_q'}." >&2
+                break
+            fi
+
+            local max_show=20
+            echo "  Models${chosen_prov:+ in $chosen_prov}${filter_q:+ matching '$filter_q'} (${#models[@]} found):" >&2
+            i=1
+            for line in "${models[@]}"; do
+                [ "$i" -gt "$max_show" ] && break
+                printf '    %2d) %s\n' "$i" "$line" >&2
+                i=$((i + 1))
+            done
+            if [ "${#models[@]}" -gt "$max_show" ]; then
+                echo "    … ($(( ${#models[@]} - max_show )) more — type a keyword like 'flash' or 'claude' to narrow)" >&2
+            fi
+            echo "     0) <- back to providers" >&2
+            local mpick
+            mpick="$(_read_from_tty "  model number (0/b = back), filter keyword, or Enter to keep $default_desc: " || true)"
+            [ -z "$mpick" ] && return 0
+            case "$mpick" in
+                0|b|B|back|..)
+                    break
+                    ;;
+                *' '*)
+                    echo "  Enter a number, '0'/'b' to go back, a filter keyword, or a provider/model id." >&2
+                    continue
+                    ;;
+                */*)
+                    printf '%s' "$mpick"
+                    return 0
+                    ;;
+                *[!0-9]*)
+                    filter_q="$mpick"
+                    continue
+                    ;;
+                *)
+                    if [ "$mpick" -ge 1 ] && [ "$mpick" -le "${#models[@]}" ]; then
+                        printf '%s' "${models[$((mpick - 1))]}"
+                        return 0
+                    fi
+                    echo "  Number out of range (0..${#models[@]})." >&2
+                    ;;
+            esac
+        done
+    done
+}
+
 # Interactive two-step setup (step 2 can also be done later via the agent
 # + `magnolia memory set` — see rules/memory-setup.md).
 setup_run() {
@@ -605,44 +1607,238 @@ except Exception:
         fi
     fi
 
-    echo
-    echo "Step 1 — main model (drives the agent you talk to)."
-    local cur_main
-    cur_main="$(setup_get main_model)"
-    echo "  opencode model id, e.g. deepseek/deepseek-v4-pro. Enter = keep ${cur_main:-opencode default}."
-    local ans
-    ans="$(_read_from_tty "  main model: " || true)"
-    if [ -n "$ans" ]; then
-        echo "  verifying with one real round-trip (may take ~1 min)…"
-        if timeout 180 opencode run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
-            setup_set "main_model=$ans"
-            echo "  OK — main model verified."
-        else
-            echo "  FAILED to verify '$ans'." >&2
-            echo "  hints: 'opencode auth login' for your provider; id must be provider/model; check network." >&2
-            exit 1
+    # Collect authenticated OpenCode models once for provider-first menus.
+    local oc_models=() oc_catalog="" line has_anthropic=0
+    while IFS= read -r line; do
+        if [ -n "$line" ]; then
+            oc_models+=("$line")
+            oc_catalog="${oc_catalog}${line}
+"
+            case "$line" in
+                anthropic/*) has_anthropic=1 ;;
+            esac
         fi
-    else
-        echo "  keeping ${cur_main:-opencode default}."
+    done < <(_list_opencode_models)
+
+    # Keep Anthropic visible as a Step 1 provider even before 'opencode auth login'
+    # so users wanting Claude models can pick one and authenticate on the spot.
+    local step1_catalog="$oc_catalog" unauth_provs=""
+    if [ "$has_anthropic" -eq 0 ]; then
+        local anth_models=""
+        anth_models="$(_cached_provider_models anthropic)"
+        if [ -n "$anth_models" ]; then
+            step1_catalog="${step1_catalog}${anth_models}
+"
+            unauth_provs="anthropic"
+        fi
     fi
 
     echo
-    echo "Step 2 — memory model (background only: distillation, handover, re-ranking)."
-    echo "  Cheap is recommended; the provider is derived from the model name."
-    local cur_mem def_mem
-    cur_mem="$(setup_get memory_model)"
-    def_mem="${cur_mem:-deepseek-flash}"
-    ans="$(_read_from_tty "  memory model [$def_mem]: " || true)"
-    local mem="${ans:-$def_mem}"
-    echo "  verifying with one real call…"
-    if probe_memory "$mem" ""; then
-        setup_set "memory_model=$mem" "memory_enabled=true"
-        echo "  OK — memory verified and enabled."
+    echo "Step 1 — main model (drives the agent you talk to)."
+    echo "  Recommended: press Enter to use OpenCode's default (you can switch"
+    echo "  anytime inside OpenCode with /models), or pick a specific model below."
+    local cur_main chosen_main ans=""
+    cur_main="$(setup_get main_model)"
+    chosen_main="$cur_main"
+    if [ -n "$step1_catalog" ]; then
+        ans="$(_browse_opencode_models "$step1_catalog" 0 "${cur_main:-OpenCode default}" "$unauth_provs" || true)"
     else
-        setup_set "memory_model=$mem" "memory_enabled=false"
-        echo "  verification FAILED — memory left OFF (main model still works)." >&2
-        echo "  Fix the key/model and re-run setup, or ask your agent: \"set up memory\"." >&2
+        echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
+        ans="$(_read_from_tty "  main model: " || true)"
     fi
+    if [ -n "$ans" ]; then
+        case "$ans" in
+            anthropic/*)
+                if [ "$has_anthropic" -eq 0 ] && [ -t 0 ]; then
+                    echo "  Anthropic is not signed in to OpenCode yet."
+                    local auth_now
+                    auth_now="$(_read_from_tty "  Run 'opencode auth login' for Anthropic now? [Y/n]: " || true)"
+                    case "${auth_now:-y}" in
+                        y|Y|yes|YES)
+                            "${OPENCODE_BIN:-opencode}" auth login || true
+                            ;;
+                    esac
+                fi
+                ;;
+        esac
+        echo "  verifying '$ans' with one real round-trip (may take ~1 min)…"
+        local verify_ok=0 verify_out=""
+        if verify_out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
+            :
+        fi
+        if printf '%s\n' "$verify_out" | grep -q MAIN_MODEL_OK; then
+            verify_ok=1
+        elif printf '%s\n' "$verify_out" | grep -q -- '--standalone'; then
+            # OpenCode v1 fallback (no --standalone flag).
+            if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
+                verify_ok=1
+            fi
+        fi
+        if [ "$verify_ok" -eq 1 ]; then
+            setup_set "main_model=$ans"
+            chosen_main="$ans"
+            echo "  OK — main model verified."
+        else
+            echo "  FAILED to verify '$ans'." >&2
+            echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
+            echo "         id must be provider/model; check credits/network." >&2
+            exit 1
+        fi
+    else
+        echo "  keeping ${cur_main:-OpenCode default}."
+    fi
+
+    echo
+    echo "Step 2 — memory model (runs frequently in the background: distillation,"
+    echo "         handover, re-ranking)."
+    echo "  NOTE: Because it runs often in the background, a fast, inexpensive model is"
+    echo "        strongly recommended — e.g. 'opencode-go/deepseek-v4.1-flash' (OpenCode Go"
+    echo "        plan) or 'opencode/deepseek-v4.1-flash-free' — rather than an expensive"
+    echo "        flagship model."
+    echo
+    echo "  How should Magnolia run background memory?"
+    echo "    1) Use your OpenCode login (no separate API key) [recommended]"
+    echo "    2) Use a separate direct API key (fastest: DeepSeek / OpenAI / Anthropic / OpenRouter / Mistral / Kimi / Z.ai)"
+    echo "    3) Skip memory for now"
+    local mode
+    mode="$(_read_from_tty "  choice [1]: " || true)"
+    mode="${mode:-1}"
+
+    local cur_mem cur_prov mem="" mem_prov=""
+    cur_mem="$(setup_get memory_model)"
+    cur_prov="$(setup_get memory_provider)"
+
+    case "$mode" in
+        1)
+            mem_prov="opencode"
+            # Pick the best cheap default matching whichever OpenCode provider is authenticated.
+            local def_oc=""
+            if [ -n "$cur_mem" ] && { [ "$cur_prov" = "opencode" ] || [[ "$cur_mem" == opencode-go/* ]] || [[ "$cur_mem" == opencode/* ]]; }; then
+                def_oc="$cur_mem"
+            fi
+            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
+                for pref in \
+                    "opencode-go/deepseek-v4.1-flash" \
+                    "opencode/deepseek-v4.1-flash-free" \
+                    "opencode/deepseek-v4.1-flash"; do
+                    for m in "${oc_models[@]}"; do
+                        if [ "$m" = "$pref" ]; then
+                            def_oc="$m"; break 2
+                        fi
+                    done
+                done
+            fi
+            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
+                for m in "${oc_models[@]}"; do
+                    case "$m" in
+                        opencode-go/*|opencode/*)
+                            if _looks_cheap_model "$m"; then
+                                def_oc="$m"; break
+                            fi
+                            ;;
+                    esac
+                done
+            fi
+            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
+                for m in "${oc_models[@]}"; do
+                    if _looks_cheap_model "$m"; then
+                        def_oc="$m"; break
+                    fi
+                done
+            fi
+            def_oc="${def_oc:-${chosen_main:-opencode-go/deepseek-v4.1-flash}}"
+            echo "  Press Enter to use [$def_oc], type 'b' to browse providers/models, or type a provider/model id."
+            ans="$(_read_from_tty "  memory model [$def_oc]: " || true)"
+            case "$ans" in
+                b|B|browse|\?)
+                    if [ "${#oc_models[@]}" -gt 0 ]; then
+                        local browsed=""
+                        browsed="$(_browse_opencode_models "$oc_catalog" 1 "$def_oc" || true)"
+                        mem="${browsed:-$def_oc}"
+                    else
+                        mem="$def_oc"
+                    fi
+                    ;;
+                *)
+                    mem="${ans:-$def_oc}"
+                    ;;
+            esac
+            if ! _looks_cheap_model "$mem"; then
+                echo "  WARNING: '$mem' does not look like a flash/mini/haiku model and may use" >&2
+                echo "           significant quota in background memory calls. Consider a cheaper" >&2
+                echo "           model such as 'opencode-go/deepseek-v4.1-flash'." >&2
+            fi
+            echo "  verifying '$mem' via OpenCode…"
+            if probe_memory "$mem" "opencode"; then
+                setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=true"
+                echo "  OK — memory verified and enabled ($mem via OpenCode)."
+            else
+                setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=false"
+                echo "  verification FAILED — memory left OFF (main model still works)." >&2
+                echo "  Check 'opencode auth login' (OpenCode vs OpenCode Go are separate) or re-run 'magnolia setup'." >&2
+            fi
+            ;;
+        2)
+            echo "  Pick a direct API provider (cheap default model pre-selected):"
+            echo "    1) DeepSeek   — deepseek-flash        (DEEPSEEK_API_KEY)"
+            echo "    2) OpenAI     — gpt-4o-mini           (OPENAI_API_KEY)"
+            echo "    3) Anthropic  — claude-haiku-4-5-20251001 (ANTHROPIC_API_KEY)"
+            echo "    4) OpenRouter — deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY)"
+            echo "    5) Mistral    — mistral-small-latest  (MISTRAL_API_KEY)"
+            echo "    6) Kimi       — k3                    (KIMI_API_KEY)"
+            echo "    7) Z.ai       — glm-5.3-flash         (ZHIPU_API_KEY)"
+            local pchoice def_direct=""
+            pchoice="$(_read_from_tty "  provider [1]: " || true)"
+            case "${pchoice:-1}" in
+                1|deepseek)   mem_prov="deepseek";   def_direct="deepseek-flash" ;;
+                2|openai)     mem_prov="openai";     def_direct="gpt-4o-mini" ;;
+                3|anthropic)  mem_prov="anthropic";  def_direct="claude-haiku-4-5-20251001" ;;
+                4|openrouter) mem_prov="openrouter"; def_direct="deepseek/deepseek-v4.1-flash" ;;
+                5|mistral)    mem_prov="mistral";    def_direct="mistral-small-latest" ;;
+                6|kimi)       mem_prov="kimi";       def_direct="k3" ;;
+                7|zai)        mem_prov="zai";        def_direct="glm-5.3-flash" ;;
+                *)            mem_prov="";           def_direct="${cur_mem:-deepseek-flash}" ;;
+            esac
+            ans="$(_read_from_tty "  memory model [$def_direct]: " || true)"
+            mem="${ans:-$def_direct}"
+            echo "  verifying '$mem' with one real call…"
+            if probe_memory "$mem" "$mem_prov"; then
+                setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+                echo "  OK — memory verified and enabled."
+            else
+                local key_var key_val=""
+                key_var="$(_key_var_for_model "$mem")"
+                if [ -t 0 ] && [ -z "${!key_var:-}" ]; then
+                    echo "  No $key_var found in your environment." >&2
+                    printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
+                    IFS= read -rs key_val || key_val=""
+                    echo >&2
+                    if [ -n "$key_val" ]; then
+                        _save_env_key "$key_var" "$key_val"
+                        export "$key_var=$key_val"
+                        echo "  re-verifying with saved $key_var…"
+                        if probe_memory "$mem" "$mem_prov"; then
+                            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+                            echo "  OK — memory verified and enabled."
+                        else
+                            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
+                            echo "  verification FAILED — memory left OFF (main model still works)." >&2
+                        fi
+                    else
+                        setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
+                        echo "  skipped — memory left OFF (main model still works)." >&2
+                    fi
+                else
+                    setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
+                    echo "  verification FAILED — memory left OFF (main model still works)." >&2
+                    echo "  Fix the key/model and re-run setup, or ask your agent: \"set up memory\"." >&2
+                fi
+            fi
+            ;;
+        *)
+            echo "  skipping memory setup — memory left OFF (main model still works)."
+            ;;
+    esac
 
     render_active_project
     echo
@@ -667,7 +1863,17 @@ if [ -z "${MAGNOLIA_OPENCODE_V2:-}" ]; then
     export MAGNOLIA_OPENCODE_V2=1
 fi
 
-# Subcommand dispatch: `magnolia memory …` configures and exits (no launch).
+# Subcommand dispatch: `magnolia doctor` / `magnolia service` / `magnolia memory …` run and exit.
+if [ "${1:-}" = "doctor" ]; then
+    shift
+    cmd_doctor "${1:-}"
+    exit $?
+fi
+if [ "${1:-}" = "service" ]; then
+    shift
+    cmd_service "$@"
+    exit $?
+fi
 if [ "${1:-}" = "memory" ]; then
     shift
     case "${1:-}" in
@@ -722,6 +1928,32 @@ if [ -z "$PROJECT" ]; then
     exit 1
 fi
 
+# MCP skills are refused here, before a project is created, when the OpenCode
+# in use cannot serve them. A missing or v1 binary is reported further down,
+# as without the switch.
+if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+    if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+        echo "error: MAGNOLIA_MCP_SKILLS requires OpenCode 2.4.4 or newer in v2 mode (MAGNOLIA_OPENCODE_V2=${MAGNOLIA_OPENCODE_V2:-} selects v1); unset MAGNOLIA_MCP_SKILLS to launch without MCP skills." >&2
+        exit 1
+    fi
+    if mcp_skills_bin="$(_find_opencode_v2_bin)"; then
+        _require_mcp_skills "$mcp_skills_bin" || exit 1
+    fi
+fi
+
+# The front session gets a home project without a prompt. It is not a lane:
+# there is no agent.json, so no mailbox lane and no always-on loop starts for it.
+FRONT_PROJECT="${MAGNOLIA_FRONT_PROJECT:-front}"
+if [ "$PROJECT" = "$FRONT_PROJECT" ] && [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
+    create_project_structure "$PROJECT"
+    if [ -f "$OPENCODE_DIR/router_runner/assets/front-GOAL.md" ]; then
+        cp "$OPENCODE_DIR/router_runner/assets/front-GOAL.md" "$PROJECTS_DIR/$PROJECT/GOAL.md"
+    else
+        printf '# Goal: %s\n\nFront desk.\n' "$PROJECT" > "$PROJECTS_DIR/$PROJECT/GOAL.md"
+    fi
+    echo "note: created the front home project at $PROJECTS_DIR/$PROJECT" >&2
+fi
+
 if [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
     prompt_create_project "$PROJECT"
 fi
@@ -754,7 +1986,25 @@ if [ -z "${MAGNOLIA_OPENCODE_V2:-}" ]; then
 fi
 OPENCODE_BIN="opencode"
 if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
-    V2_BIN="${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
+    if [ -n "${MAGNOLIA_OPENCODE_V2_BIN:-}" ]; then
+        V2_BIN="$MAGNOLIA_OPENCODE_V2_BIN"
+    elif [ -x "$HOME/.local/share/magnolia-v2/bin/opencode" ]; then
+        V2_BIN="$HOME/.local/share/magnolia-v2/bin/opencode"
+    elif command -v opencode >/dev/null 2>&1; then
+        _path_oc="$(command -v opencode)"
+        _path_ver="$("$_path_oc" --version 2>/dev/null | head -1 || true)"
+        case "$_path_ver" in
+            *2.*|2.*) V2_BIN="$_path_oc" ;;
+            *)
+                echo "error: MAGNOLIA_OPENCODE_V2=1 requires OpenCode v2, but '$_path_oc' is '${_path_ver:-unknown}'." >&2
+                echo "  install OpenCode v2, set MAGNOLIA_OPENCODE_V2_BIN, or pass MAGNOLIA_OPENCODE_V2=0 for v1." >&2
+                exit 1
+                ;;
+        esac
+    else
+        echo "error: opencode v2 binary not found (install opencode or set MAGNOLIA_OPENCODE_V2_BIN)" >&2
+        exit 1
+    fi
     if [ ! -x "$V2_BIN" ]; then
         echo "error: v2 binary not found at $V2_BIN (set MAGNOLIA_OPENCODE_V2_BIN)" >&2
         exit 1
@@ -764,6 +2014,21 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
         OPENCODE_DB="$HOME/.local/share/opencode/opencode-v2.db"
         mkdir -p "$(dirname "$OPENCODE_DB")"
         export OPENCODE_DB
+    fi
+    if [ "${PRINT_ENV:-0}" != "1" ]; then
+        if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
+            _ensure_v2_service_mcp_skills "$OPENCODE_BIN" || exit 1
+            OPENCODE_FLAGS="$(_with_mcp_skills_flag "${OPENCODE_FLAGS:-}")"
+            export OPENCODE_FLAGS
+        fi
+        _ensure_v2_service_db "$OPENCODE_BIN" "$OPENCODE_DB"
+        _db_mismatch=""
+        if _db_mismatch="$(_find_service_db_mismatch "$OPENCODE_DB")"; then
+            _m_pid="${_db_mismatch%%$'\t'*}"
+            _m_db="${_db_mismatch#*$'\t'}"
+            echo "warning: OpenCode background service (PID $_m_pid) is using ${_m_db:-default opencode.db} instead of $OPENCODE_DB." >&2
+            echo "         Your Magnolia sessions live in $OPENCODE_DB — run: magnolia service restart" >&2
+        fi
     fi
     # Per-project v2 daemon port (base 8201). The old fixed 8012 let every v2
     # project reuse the first project's daemon env (2026-11-10 cross-project
@@ -831,6 +2096,7 @@ export MAGNOLIA_PROJECT_DIR="$REPO_ROOT/opencode_cc_mem/projects/$PROJECT"
 # is active. opencode does not pass shell env vars to plugin code; this file
 # is the only reliable channel. The workspace marker is kept for legacy; the
 # project-store marker is the authoritative one in project-root mode.
+mkdir -p "$OPENCODE_DIR/.magnolia" "$PROJECT_WORKSPACE/.magnolia"
 echo "$PROJECT" > "$OPENCODE_DIR/.magnolia/.active-project"
 echo "$PROJECT" > "$PROJECT_WORKSPACE/.magnolia/.active-project"
 # Absolute workspace path for compchem-memory's stale-server override. The
@@ -956,6 +2222,20 @@ if [ "${MAGNOLIA_AGENTS:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-agents-daemo
     nohup python3 "$SCRIPT_DIR/magnolia-agents-daemon" \
         --root "$REPO_ROOT" >/dev/null 2>&1 &
     disown || true
+fi
+
+# Start one always-on loop per enabled lane (M1). Idempotent: a lane that
+# already has a loop (even one started by hand) gets no second loop. The
+# starter never kills a process. Kill switch: MAGNOLIA_ALWAYS_ON=0.
+if [ "${MAGNOLIA_ALWAYS_ON:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-always-on-loops" ]; then
+    python3 "$SCRIPT_DIR/magnolia-always-on-loops" --root "$REPO_ROOT" >/dev/null 2>&1 || true
+fi
+
+# Start one change executor per enabled lane (M5). It holds a lock, opens the
+# control engine once, and runs approved Work Items one at a time. The starter
+# never kills a process. Kill switch: MAGNOLIA_CHANGE_EXECUTOR=0.
+if [ "${MAGNOLIA_CHANGE_EXECUTOR:-1}" != "0" ] && [ -f "$SCRIPT_DIR/magnolia-change-executors" ]; then
+    python3 "$SCRIPT_DIR/magnolia-change-executors" --root "$REPO_ROOT" >/dev/null 2>&1 || true
 fi
 
 # Run opencode with the project directory as its location. MAGNOLIA_PROJECT_DIR

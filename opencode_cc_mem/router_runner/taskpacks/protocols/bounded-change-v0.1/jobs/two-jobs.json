@@ -1,0 +1,16 @@
+{
+  "jobs": [
+    {
+      "key": "first",
+      "command": ["python3", "-c", "open('first.txt', 'w').write('one')"],
+      "working_dir": "work",
+      "submit": {"scheduler": "local"}
+    },
+    {
+      "key": "second",
+      "command": ["python3", "-c", "open('second.txt', 'w').write('two')"],
+      "working_dir": "work",
+      "submit": {"scheduler": "local"}
+    }
+  ]
+}

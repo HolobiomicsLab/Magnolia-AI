@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "id": "apply-change-v0.1",
+  "worker": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "agent": "campaign-worker",
+    "max_steps": 30,
+    "timeout_seconds": 900
+  },
+  "reviewer": {"enabled": false},
+  "budget": {
+    "max_tokens": 200000,
+    "max_wall_minutes": 30,
+    "max_cost_usd": 0.5,
+    "max_core_hours": 1
+  },
+  "apply": {
+    "timeout_seconds": 900,
+    "verify_timeout_seconds": 300
+  }
+}

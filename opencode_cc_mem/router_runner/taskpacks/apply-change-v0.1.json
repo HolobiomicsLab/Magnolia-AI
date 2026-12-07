@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "apply-change-v0.1",
+  "kind": "apply-change",
+  "status": "active",
+  "protocol_file": "protocols/apply-change-v0.1.json",
+  "adapter": "router_runner.taskpacks:ApplyChangeTaskPack",
+  "entry": null,
+  "scope": "one human-approved apply of a checked patch to the real project files, with a rollback; no worker, no model",
+  "budget": {"max_tokens": 200000, "max_wall_minutes": 30, "max_cost_usd": 0.5}
+}

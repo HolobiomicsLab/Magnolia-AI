@@ -1,5 +1,5 @@
 """LLM integration: provider-aware (DeepSeek / Anthropic / OpenAI / Kimi /
-OpenRouter / Mistral / Z.ai / OpenCode Go).
+OpenRouter / Mistral / Z.ai).
 
 Magnolia uses the LLM for memory extraction, retrieval re-ranking,
 compaction, and (via the magnolia wrapper) GOAL.md scaffolding. Until
@@ -14,15 +14,14 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
 *derived from the model name* (step 2) and normally never configured.
 
 1. `MAGNOLIA_MEMORY_PROVIDER` (`deepseek`/`anthropic`/`openai`/`kimi`/
-   `openrouter`/`mistral`/`zai`/`opencode-go`) —
+   `openrouter`/`mistral`/`zai`) —
    explicit override, for proxy/OpenAI-compatible endpoints where the model
    name does not identify the vendor. Not part of normal setup.
 2. Model-name prefix: `deepseek-*` → deepseek, `claude*` → anthropic,
    `gpt-*`/`o1-*`/`o3-*`/`o4-*`/`chatgpt*` → openai, `kimi*`/`k3*`/
    `moonshot*` → kimi, `mistral*`/`ministral*`/`magistral*`/`devstral*`/
-   `codestral*`/`pixtral*`/`open-mistral*` → mistral, `glm*` → zai,
-   `opencode-go/*` → opencode-go, and any other `vendor/model` id →
-   openrouter.
+   `codestral*`/`pixtral*`/`open-mistral*` → mistral, `glm*` → zai, and any
+   `vendor/model` id → openrouter.
 3. Autodetect by first key present, in order: `MAGNOLIA_LLM_API_KEY`
    (backward-compat: this was the old hardcoded Anthropic path) →
    `DEEPSEEK_API_KEY` → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → Kimi
@@ -44,10 +43,9 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
   OpenAI-compatible endpoints where the model name doesn't identify the
   vendor. (Legacy `MAGNOLIA_LLM_PROVIDER` still honored, warns once.)
 - `DEEPSEEK_BASE_URL` / `OPENAI_BASE_URL` / `KIMI_BASE_URL` /
-  `OPENROUTER_BASE_URL` / `MISTRAL_BASE_URL` / `ZAI_BASE_URL` /
-  `OPENCODE_GO_BASE_URL` override the API base URL; `/v1` is appended
-  automatically if no `/vN` suffix is present (DeepSeek's docs show both
-  forms).
+  `OPENROUTER_BASE_URL` / `MISTRAL_BASE_URL` / `ZAI_BASE_URL` override the API
+  base URL; `/v1` is appended automatically if no `/vN` suffix is present
+  (DeepSeek's docs show both forms).
 - Mistral (`https://api.mistral.ai/v1`): a key created in Mistral Studio draws
   on the account's plan, whose monthly usage is shared across Vibe, Studio and
   the API.
@@ -57,13 +55,6 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
 - Kimi is the Kimi-for-Coding plan endpoint (`https://api.kimi.com/coding/v1`),
   which speaks the Anthropic Messages schema — key from
   `KIMI_PLAN_MAGNOLIA_API_KEY` (Magnolia-specific) or `KIMI_API_KEY`.
-- OpenCode Go is the subscription endpoint
-  (`https://opencode.ai/inference/go/openai/v1`), OpenAI-compatible. The key
-  is `OPENCODE_GO_API_KEY` (the OpenCode Go plan key) or `OPENCODE_API_KEY`.
-  The endpoint requires an `x-opencode-session` header; the client sends a
-  stable UUID per process. A `opencode-go/<model>` id is accepted and the
-  prefix is stripped before the call. The model id is the bare one
-  (`deepseek-v4.1-flash`), not the `deepseek-` direct-API name.
 - All errors are swallowed and surface as `None` — callers must handle the
   None case. (The heuristic extractor and prompt-fallback in the wrapper
   both rely on this contract.)
@@ -72,9 +63,11 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,11 +84,11 @@ PROVIDER_KIMI = "kimi"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_MISTRAL = "mistral"
 PROVIDER_ZAI = "zai"
-PROVIDER_OPENCODE_GO = "opencode-go"
+PROVIDER_OPENCODE = "opencode"
 
 _VALID_PROVIDERS = {
     PROVIDER_DEEPSEEK, PROVIDER_ANTHROPIC, PROVIDER_OPENAI, PROVIDER_KIMI,
-    PROVIDER_OPENROUTER, PROVIDER_MISTRAL, PROVIDER_ZAI, PROVIDER_OPENCODE_GO,
+    PROVIDER_OPENROUTER, PROVIDER_MISTRAL, PROVIDER_ZAI, PROVIDER_OPENCODE,
 }
 
 _DEFAULT_MODEL = {
@@ -113,8 +106,8 @@ _DEFAULT_MODEL = {
     # Cheapest current general model on each (models.dev, 2026-11-15).
     PROVIDER_MISTRAL: "mistral-small-latest",
     PROVIDER_ZAI: "glm-5.3-flash",
-    # OpenCode Go plan: the bare model id, no vendor prefix.
-    PROVIDER_OPENCODE_GO: "deepseek-v4.1-flash",
+    # OpenCode CLI login (no separate Python API key; Go plan default).
+    PROVIDER_OPENCODE: "opencode-go/deepseek-v4.1-flash",
 }
 
 _DEFAULT_BASE = {
@@ -124,7 +117,6 @@ _DEFAULT_BASE = {
     PROVIDER_OPENROUTER: "https://openrouter.ai/api/v1",
     PROVIDER_MISTRAL: "https://api.mistral.ai/v1",
     PROVIDER_ZAI: "https://api.z.ai/api/paas/v4",
-    PROVIDER_OPENCODE_GO: "https://opencode.ai/inference/go/openai/v1",
 }
 
 _BASE_URL_ENV = {
@@ -134,12 +126,7 @@ _BASE_URL_ENV = {
     PROVIDER_OPENROUTER: "OPENROUTER_BASE_URL",
     PROVIDER_MISTRAL: "MISTRAL_BASE_URL",
     PROVIDER_ZAI: "ZAI_BASE_URL",
-    PROVIDER_OPENCODE_GO: "OPENCODE_GO_BASE_URL",
 }
-
-# The Go endpoint requires this header. Any UUID is accepted (verified
-# 2026-11-30: a random UUID returned 200; a non-UUID returned empty content).
-_OPENCODE_GO_SESSION = str(uuid.uuid4())
 
 
 def _explicit_provider() -> str | None:
@@ -163,8 +150,6 @@ def _autodetect_provider() -> str | None:
         return PROVIDER_ANTHROPIC
     if os.environ.get("DEEPSEEK_API_KEY"):
         return PROVIDER_DEEPSEEK
-    if os.environ.get("OPENCODE_GO_API_KEY"):
-        return PROVIDER_OPENCODE_GO
     if os.environ.get("ANTHROPIC_API_KEY"):
         return PROVIDER_ANTHROPIC
     if os.environ.get("OPENAI_API_KEY"):
@@ -202,10 +187,6 @@ def _get_api_key(provider: str) -> str | None:
     if provider == PROVIDER_ZAI:
         # ZHIPU_API_KEY is the name OpenCode/models.dev use for Z.ai.
         return os.environ.get("ZHIPU_API_KEY") or os.environ.get("ZAI_API_KEY")
-    if provider == PROVIDER_OPENCODE_GO:
-        # The user's bashrc name first; OPENCODE_API_KEY is the models.dev
-        # env name for the same endpoint.
-        return os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY")
     return None
 
 
@@ -242,11 +223,11 @@ _MODEL_PREFIX_PROVIDERS: tuple[tuple[str, str], ...] = (
 
 def _provider_for_model(model: str) -> str | None:
     m = model.strip().lower()
-    # The OpenCode Go plan uses provider-prefixed ids
-    # (opencode-go/deepseek-v4.1-flash). Check it before the generic
-    # vendor/model rule, which means OpenRouter.
-    if m.startswith("opencode-go/"):
-        return PROVIDER_OPENCODE_GO
+    # OpenCode / OpenCode Go models (e.g. opencode-go/deepseek-v4.1-flash or
+    # opencode/deepseek-v4.1-flash-free) run through the user's authenticated
+    # OpenCode CLI rather than OpenRouter.
+    if m.startswith(("opencode-go/", "opencode/")):
+        return PROVIDER_OPENCODE
     # OpenRouter uses vendor/model ids (e.g. deepseek/deepseek-v4.1-flash).
     # Check the slash form BEFORE the plain-vendor prefixes so an OpenRouter
     # id is not hijacked by the direct provider with the same prefix.
@@ -256,13 +237,6 @@ def _provider_for_model(model: str) -> str | None:
         if m.startswith(prefix):
             return provider
     return None
-
-
-def _strip_provider_prefix(provider: str, model: str) -> str:
-    """The wire model id: ``opencode-go/deepseek-v4.1-flash`` -> ``deepseek-v4.1-flash``."""
-
-    prefix = f"{provider}/"
-    return model[len(prefix):] if model.startswith(prefix) else model
 
 
 def _requested_model() -> str | None:
@@ -299,12 +273,11 @@ def _resolve_call() -> tuple[str | None, str | None]:
     )
     if not provider:
         return None, None
-    return provider, _strip_provider_prefix(provider, model or _DEFAULT_MODEL[provider])
+    return provider, (model or _DEFAULT_MODEL[provider])
 
 
 def _get_model(provider: str) -> str:
-    model = _requested_model() or _DEFAULT_MODEL[provider]
-    return _strip_provider_prefix(provider, model)
+    return _requested_model() or _DEFAULT_MODEL[provider]
 
 
 def _get_base_url(provider: str) -> str:
@@ -352,7 +325,6 @@ _PROVIDER_KEYS = {
     PROVIDER_OPENROUTER: ("OPENROUTER_API_KEY",),
     PROVIDER_MISTRAL: ("MISTRAL_API_KEY",),
     PROVIDER_ZAI: ("ZHIPU_API_KEY", "ZAI_API_KEY"),
-    PROVIDER_OPENCODE_GO: ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"),
 }
 
 
@@ -396,9 +368,10 @@ def _memory_route() -> Route | None:
 def _critic_route() -> Route | None:
     requested_model = _trimmed_env("MAGNOLIA_CRITIC_MODEL")
     explicit = _trimmed_env("MAGNOLIA_CRITIC_PROVIDER").lower()
-    provider = explicit if explicit in _VALID_PROVIDERS else None
+    provider = explicit if explicit in _PROVIDER_KEYS else None
     if not provider and requested_model:
-        provider = _provider_for_model(requested_model)
+        inferred = _provider_for_model(requested_model)
+        provider = inferred if inferred in _PROVIDER_KEYS else None
     if not provider:
         provider = next((name for name in _CRITIC_AUTODETECT_ORDER
                          if _first_critic_key(name)), None)
@@ -532,9 +505,24 @@ def call_route(
         return CallResult(None, None, None, _scrub_route_error(str(error), route.key), status)
 
 
+def _resolve_opencode_bin() -> str | None:
+    """Locate an executable OpenCode binary for the `opencode` memory backend."""
+    for env_var in ("MAGNOLIA_OPENCODE_BIN", "MAGNOLIA_OPENCODE_V2_BIN"):
+        cand = (os.environ.get(env_var) or "").strip()
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    pinned = Path.home() / ".local" / "share" / "magnolia-v2" / "bin" / "opencode"
+    if pinned.is_file() and os.access(pinned, os.X_OK):
+        return str(pinned)
+    return shutil.which("opencode")
+
+
 def is_llm_available() -> bool:
-    provider, _model = _resolve_call()
-    return bool(provider and _get_api_key(provider))
+    p, _ = _resolve_call()
+    if p == PROVIDER_OPENCODE:
+        return bool(_resolve_opencode_bin())
+    p = _resolve_provider()
+    return bool(p and _get_api_key(p))
 
 
 def _record_timing(provider: str | None, model: str | None, ms: float,
@@ -593,6 +581,18 @@ def call_llm(
     if not provider:
         _record_timing(None, None, 0, "no_provider")
         return (None, None) if return_finish_reason else None
+    if provider == PROVIDER_OPENCODE:
+        t0 = time.monotonic()
+        try:
+            out, finish, resolved = _call_opencode(model, system_prompt, user_content)
+            _record_timing(provider, model, (time.monotonic() - t0) * 1000,
+                           "ok" if out else "empty", resolved_model=resolved,
+                           chars=len(out) if out else 0)
+            return (out, finish) if return_finish_reason else out
+        except Exception as e:  # noqa: BLE001 - contract: never raise
+            _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
+                           error=type(e).__name__)
+            return (None, None) if return_finish_reason else None
     key = _get_api_key(provider)
     if not key:
         _record_timing(provider, None, 0, "no_key")
@@ -617,6 +617,108 @@ def call_llm(
         _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
                        error=type(e).__name__)
         return (None, None) if return_finish_reason else None
+
+
+def _parse_opencode_json_output(raw: str) -> tuple[str | None, str | None]:
+    """Extract final assistant text from `opencode run --format json` JSONL.
+
+    Falls back to stripped plain stdout when the output is not JSONL.
+    """
+    texts: dict[str, list[str]] = {}
+    order: list[str] = []
+    saw_json = False
+    finish_reason: str | None = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        saw_json = True
+        part = event.get("part")
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype == "text":
+            body = part.get("text")
+            if isinstance(body, str) and body:
+                mid = str(part.get("messageID") or "_")
+                if mid not in texts:
+                    order.append(mid)
+                    texts[mid] = []
+                texts[mid].append(body)
+        elif ptype == "step-finish":
+            reason = part.get("reason")
+            if isinstance(reason, str):
+                finish_reason = reason
+    if order:
+        return "".join(texts[order[-1]]).strip() or None, finish_reason
+    if saw_json:
+        return None, finish_reason
+    plain = raw.strip()
+    return (plain or None), None
+
+
+def _call_opencode(
+    model: str | None, system_prompt: str, user_content: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Delegate a background memory call to the user's authenticated OpenCode
+    CLI inside an isolated temp directory with MCP servers and tools disabled.
+
+    Never reads or copies vendor OAuth tokens; OpenCode itself handles auth.
+    """
+    oc_bin = _resolve_opencode_bin()
+    if not oc_bin:
+        return None, None, None
+    timeout_s = int(os.environ.get("MAGNOLIA_OPENCODE_LLM_TIMEOUT", "120"))
+    prompt = (
+        f"System instructions:\n{system_prompt}\n\n"
+        f"User input:\n{user_content}\n\n"
+        "Respond directly with the answer only. Do not call any tools."
+    )
+    with tempfile.TemporaryDirectory(prefix="magnolia-mem-oc-") as tmp:
+        env = dict(os.environ)
+        env["PWD"] = tmp
+        env["OPENCODE_DB"] = os.path.join(tmp, "opencode-mem.db")
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "mcp": {"servers": {}},
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+        })
+        argv = [oc_bin, "run", "--format", "json", "--standalone"]
+        if model:
+            argv.extend(["--model", model])
+        argv.append(prompt)
+        proc = subprocess.run(
+            argv,
+            cwd=tmp,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode != 0 and "--standalone" in (proc.stderr or ""):
+            # OpenCode v1 fallback (no --standalone flag).
+            argv_v1 = [a for a in argv if a != "--standalone"]
+            proc = subprocess.run(
+                argv_v1,
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        if proc.returncode != 0:
+            return None, None, model
+        text, finish = _parse_opencode_json_output(proc.stdout or "")
+        return text, finish, model
 
 
 def _call_anthropic(
@@ -688,8 +790,8 @@ def _call_openai_compat(
     provider: str, key: str, model: str, system_prompt: str, user_content: str, max_tokens: int,
     temperature: float | None = None, disable_thinking: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
-    """DeepSeek, OpenAI, OpenRouter, Mistral, Z.ai and OpenCode Go all use the
-    OpenAI chat completions schema."""
+    """DeepSeek, OpenAI, OpenRouter, Mistral and Z.ai all use the OpenAI chat
+    completions schema."""
     url = f"{_get_base_url(provider)}/chat/completions"
     body: dict = {
         "model": model,
@@ -709,21 +811,16 @@ def _call_openai_compat(
     if disable_thinking and (provider in (PROVIDER_DEEPSEEK, PROVIDER_ZAI)
                              or "z.ai" in _disable_base or "bigmodel" in _disable_base):
         body["thinking"] = {"type": "disabled"}
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-    }
-    if provider == PROVIDER_OPENCODE_GO:
-        # The Go endpoint requires this header; any UUID is accepted.
-        headers["x-opencode-session"] = _OPENCODE_GO_SESSION
-    if provider == PROVIDER_OPENROUTER:
-        headers["HTTP-Referer"] = os.environ.get(
-            "OPENROUTER_REFERER", "https://magnolia.local"
-        )
-        headers["X-Title"] = os.environ.get("OPENROUTER_TITLE", "Magnolia")
     resp = httpx.post(
         url,
-        headers=headers,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            **({
+                "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "https://magnolia.local"),
+                "X-Title": os.environ.get("OPENROUTER_TITLE", "Magnolia"),
+            } if provider == PROVIDER_OPENROUTER else {}),
+        },
         json=body,
         timeout=60,
     )

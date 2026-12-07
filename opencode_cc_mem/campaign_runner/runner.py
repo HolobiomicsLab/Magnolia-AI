@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
 from .accounting import read_session_usage
+from .child_env import script_env
 from .gates import check_outputs, render_argv, run_gate, write_receipt
 from .jobs import JobController, JobIntegrityError, JobStatus
 from .lease import (
@@ -229,6 +229,7 @@ class CampaignRunner:
                         state.attempt,
                         "job failure",
                         [outcome.detail],
+                        category=outcome.category,
                     )
                     state = self.store.transition_if_current(
                         "validating",
@@ -417,10 +418,14 @@ class CampaignRunner:
         attempt: int,
         label: str,
         errors: list[str],
+        *,
+        category: str | None = None,
     ) -> None:
         attempt_dir = self._attempt_dir(stage, attempt)
         payload = self._receipt_payload(stage, attempt, "failed", [], errors, None, None)
         payload["label"] = label
+        if category is not None:
+            payload["category"] = category
         write_receipt(attempt_dir / "receipt.json", payload)
 
     def _queue_distillation(
@@ -594,7 +599,7 @@ class CampaignRunner:
                 stage, attempt, "script stage has no argv command"
             )
         argv = render_argv(stage.command, context)
-        environment = dict(os.environ)
+        environment = script_env()
         environment.update(
             {
                 "MAGNOLIA_RUN_DIR": str(self.store.run_dir),

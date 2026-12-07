@@ -2,7 +2,6 @@
 backward compat, error containment, and HTTP shapes."""
 import json
 import os
-import re
 import sys
 from unittest.mock import MagicMock
 
@@ -35,9 +34,6 @@ def _clean_env(monkeypatch):
         "OPENROUTER_API_KEY",
         "OPENROUTER_BASE_URL",
         "OPENROUTER_CODING_API_KEY",
-        "OPENCODE_GO_API_KEY",
-        "OPENCODE_API_KEY",
-        "OPENCODE_GO_BASE_URL",
     ]:
         monkeypatch.delenv(k, raising=False)
 
@@ -690,62 +686,67 @@ def test_call_llm_zai_disables_thinking(monkeypatch):
     assert captured["json"]["thinking"] == {"type": "disabled"}
 
 
-# ============ OpenCode Go plan =============
+# ============ OpenCode CLI provider (no separate API key) =============
 
-def test_provider_for_model_opencode_go_prefix():
-    assert llm._provider_for_model("opencode-go/deepseek-v4.1-flash") == "opencode-go"
-    assert llm._provider_for_model("opencode-go/glm-5.3") == "opencode-go"
-    # A plain vendor/model id still goes to OpenRouter.
-    assert llm._provider_for_model("deepseek/deepseek-v4.1-flash") == "openrouter"
-
-
-def test_resolve_call_opencode_go_prefixed_model(monkeypatch):
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
+def test_opencode_go_model_resolves_to_opencode_provider(monkeypatch):
     monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
-    assert llm._resolve_call() == ("opencode-go", "deepseek-v4.1-flash")
+    assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
 
 
-def test_resolve_call_opencode_go_explicit_provider(monkeypatch):
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
-    monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode-go")
-    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "deepseek-v4.1-flash")
-    assert llm._resolve_call() == ("opencode-go", "deepseek-v4.1-flash")
+def test_opencode_zen_model_resolves_to_opencode_provider(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode/deepseek-v4.1-flash-free")
+    assert llm._resolve_call() == ("opencode", "opencode/deepseek-v4.1-flash-free")
 
 
-def test_get_api_key_opencode_go(monkeypatch):
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
-    monkeypatch.setenv("OPENCODE_API_KEY", "zen-key")
-    assert llm._get_api_key("opencode-go") == "go-key"
-    monkeypatch.delenv("OPENCODE_GO_API_KEY")
-    assert llm._get_api_key("opencode-go") == "zen-key"
+def test_explicit_opencode_provider_uses_default_go_flash(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode")
+    assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
 
 
-def test_get_base_url_default_opencode_go():
-    assert (
-        llm._get_base_url("opencode-go")
-        == "https://opencode.ai/inference/go/openai/v1"
+def test_critic_route_ignores_opencode_provider(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_CRITIC_PROVIDER", "opencode")
+    monkeypatch.setenv("MAGNOLIA_CRITIC_MODEL", "opencode-go/deepseek-v4.1-flash")
+    assert llm.resolve_route("critic") is None
+
+
+def test_call_llm_opencode_runs_isolated_and_parses_jsonl(monkeypatch, tmp_path):
+    fake_oc = tmp_path / "opencode"
+    env_dump = tmp_path / "captured.json"
+    fake_oc.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "stdin_data = sys.stdin.read()\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], "
+        "'cfg': json.loads(os.environ['OPENCODE_CONFIG_CONTENT']), "
+        "'cwd': os.getcwd(), 'stdin': stdin_data}))\n"
+        "print(json.dumps({'part': {'type': 'text', 'messageID': 'm1', 'text': 'MEMORY_OK'}}))\n"
+        "print(json.dumps({'part': {'type': 'step-finish', 'reason': 'stop'}}))\n",
+        encoding="utf-8",
     )
-
-
-def test_is_llm_available_with_opencode_go_prefixed_model(monkeypatch):
-    """The model prefix must select the provider, not the DeepSeek key order."""
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
+    fake_oc.chmod(0o755)
+    monkeypatch.setenv("MAGNOLIA_OPENCODE_BIN", str(fake_oc))
+    monkeypatch.setenv("MAGNOLIA_MEMORY_PROVIDER", "opencode")
     monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
+
+    seen_stdin = []
+    real_run = llm.subprocess.run
+    def spy_run(*args, **kwargs):
+        seen_stdin.append(kwargs.get("stdin"))
+        return real_run(*args, **kwargs)
+    monkeypatch.setattr(llm.subprocess, "run", spy_run)
+
     assert llm.is_llm_available() is True
+    out, finish = llm.call_llm("be brief", "ping", return_finish_reason=True)
+    assert out == "MEMORY_OK"
+    assert finish == "stop"
+    # Critical for stdio MCP servers: child opencode must never inherit stdin,
+    # or it will steal MCP JSON-RPC requests and block waiting for EOF.
+    assert seen_stdin == [llm.subprocess.DEVNULL]
 
-
-def test_call_llm_opencode_go_posts_session_header_and_strips_prefix(monkeypatch):
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
-    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
-    captured = _capture_openai_compat(monkeypatch, "from go")
-    assert llm.call_llm("sys", "user", max_tokens=20) == "from go"
-    assert (
-        captured["url"]
-        == "https://opencode.ai/inference/go/openai/v1/chat/completions"
-    )
-    assert captured["headers"]["Authorization"] == "Bearer go-key"
-    assert re.fullmatch(
-        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-        captured["headers"]["x-opencode-session"],
-    )
-    assert captured["json"]["model"] == "deepseek-v4.1-flash"
+    cap = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "--standalone" in cap["argv"]
+    assert "opencode-go/deepseek-v4.1-flash" in cap["argv"]
+    assert cap["cfg"]["mcp"]["servers"] == {}
+    assert cap["cfg"]["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
+    assert cap["cwd"] != str(tmp_path)
+    assert cap["stdin"] == ""

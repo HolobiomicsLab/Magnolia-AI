@@ -198,6 +198,84 @@ def test_service_starts_with_config_content_and_waits_for_agents(tmp_path, monke
     assert "OPENCODE_CONFIG_CONTENT" not in json.dumps(read_service(project))
 
 
+def test_service_env_drops_unrelated_provider_keys(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen["env"] = kwargs["env"]
+        return _FakeProcess()
+
+    monkeypatch.setattr(service_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(service_module, "_healthy", lambda port, password: True)
+    monkeypatch.setattr(service_module, "redact_file", lambda path: None)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-secret")
+    config = json.dumps({
+        "mcp": {"servers": {"compchem-memory": {"environment": {
+            "MAGNOLIA_MEMORY_MODEL": "opencode-go/deepseek-v4.1-flash"}}}},
+    })
+    ensure_service(project, "opencode", str(tmp_path / "db"), config_content=config)
+    assert seen["env"]["OPENCODE_GO_API_KEY"] == "go-secret"
+    assert "OPENAI_API_KEY" not in seen["env"]
+    assert seen["env"]["OPENCODE_SERVER_PASSWORD"]
+
+
+def test_service_env_reads_the_project_config_when_content_has_only_steps(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "opencode.json").write_text(json.dumps({
+        "mcp": {"servers": {"compchem-memory": {"environment": {
+            "MAGNOLIA_MEMORY_MODEL": "opencode-go/deepseek-v4.1-flash"}}}},
+    }))
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen["env"] = kwargs["env"]
+        return _FakeProcess()
+
+    monkeypatch.setattr(service_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(service_module, "_healthy", lambda port, password: True)
+    monkeypatch.setattr(service_module, "redact_file", lambda path: None)
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    ensure_service(
+        project,
+        "opencode",
+        str(tmp_path / "db"),
+        config_content=json.dumps({"agents": {"campaign-worker": {"steps": 5}}}),
+    )
+    assert seen["env"]["OPENCODE_GO_API_KEY"] == "go-secret"
+    assert "OPENAI_API_KEY" not in seen["env"]
+
+
+def test_service_env_keeps_the_keys_of_the_campaign_models(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen["env"] = kwargs["env"]
+        return _FakeProcess()
+
+    monkeypatch.setattr(service_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(service_module, "_healthy", lambda port, password: True)
+    monkeypatch.setattr(service_module, "redact_file", lambda path: None)
+    monkeypatch.setenv("MISTRAL_API_KEY", "mistral-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    ensure_service(
+        project,
+        "opencode",
+        str(tmp_path / "db"),
+        models=["mistral/mistral-large-4-0"],
+    )
+    assert seen["env"]["MISTRAL_API_KEY"] == "mistral-secret"
+    assert "OPENAI_API_KEY" not in seen["env"]
+
+
 def test_service_that_never_lists_agents_is_stopped(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()

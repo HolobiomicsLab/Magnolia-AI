@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
 import sys
 from pathlib import Path
 from typing import Sequence
 
 from .distill import drain_queue
-from .jobs import CompchemJobBackend, FakeJobBackend, JobController
-from .models import CampaignError, Protocol, load_protocol, protocol_sha256
-from .reviewers import Reviewer
-from .runner import CampaignRunner, RunnerConfig
-from .service import ensure_service, merge_agent_steps, service_status, stop_service
+from .factory import (
+    build_runner,
+    default_binary as _default_binary,
+    default_db as _default_db,
+    derive_project_dir as _derive_project_dir,
+    service_settings as _service_settings,
+)
+from .models import CampaignError, load_protocol, protocol_sha256
+from .runner import CampaignRunner
+from .service import service_status, stop_service
 from .state import CampaignState, CampaignStore
-from .workers import OpenCodeExecutor
 
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -119,28 +122,6 @@ def _print_stop_errors(errors: Sequence[dict]) -> None:
         print(f"stop error: {error}", file=sys.stderr)
 
 
-def _default_binary() -> str:
-    return os.environ.get(
-        "MAGNOLIA_OPENCODE_V2_BIN",
-        str(Path.home() / ".local/share/magnolia-v2/bin/opencode"),
-    )
-
-
-def _default_db() -> str:
-    return os.environ.get(
-        "OPENCODE_DB",
-        str(Path.home() / ".local/share/opencode/opencode-v2.db"),
-    )
-
-
-def _derive_project_dir(run_dir: Path) -> Path:
-    if run_dir.parent.name != "runs":
-        raise CampaignError(
-            f"cannot derive project directory from {run_dir}; pass --project-dir"
-        )
-    return run_dir.parent.parent
-
-
 def _validate_new_campaign(protocol_path: str, run_dir: str) -> None:
     resolved_protocol = Path(protocol_path).resolve()
     resolved_run = Path(run_dir).resolve()
@@ -164,123 +145,23 @@ def _validate_new_campaign(protocol_path: str, run_dir: str) -> None:
         )
 
 
-_WORKER_AGENT = "campaign-worker"
-_REVIEWER_AGENT = "campaign-reviewer"
-
-
-def _service_settings(protocol: Protocol) -> tuple[str, list[str]]:
-    """OPENCODE_CONFIG_CONTENT and required agents for the dedicated service.
-
-    Observed on OpenCode 2.3.0: the step limit in OPENCODE_CONFIG_CONTENT
-    reaches a dedicated service only from the service's own environment at
-    start, so the limits of both agents are given to the service."""
-    steps = {_WORKER_AGENT: protocol.worker.max_steps}
-    if protocol.reviewer.enabled:
-        steps[_REVIEWER_AGENT] = protocol.reviewer.max_steps
-    config = merge_agent_steps(os.environ.get("OPENCODE_CONFIG_CONTENT"), steps)
-    return config, list(steps)
-
-
 def _build_runner(args: argparse.Namespace) -> CampaignRunner:
+    """The runner of one campaign. The body lives in ``campaign_runner.factory``."""
+
     store = CampaignStore(args.run_dir)
-    protocol = store.verify_protocol()
-    project_dir = (
-        Path(args.project_dir).resolve()
-        if getattr(args, "project_dir", None)
-        else _derive_project_dir(store.run_dir)
-    )
-    if not project_dir.is_dir():
-        raise CampaignError(f"project directory does not exist: {project_dir}")
-    try:
-        store.run_dir.relative_to((project_dir / "runs").resolve())
-    except ValueError as exc:
-        raise CampaignError(
-            f"run directory must be inside {project_dir / 'runs'}"
-        ) from exc
-    if protocol.project != project_dir.name:
-        raise CampaignError(
-            f"protocol project '{protocol.project}' does not match "
-            f"project directory '{project_dir.name}'"
-        )
-    if (
-        getattr(args, "job_backend", "compchem") == "fake"
-        and os.environ.get("MAGNOLIA_TESTING") != "1"
-    ):
-        raise CampaignError("fake job backend requires MAGNOLIA_TESTING=1")
-    binary = getattr(args, "opencode_bin", None) or _default_binary()
-    server = getattr(args, "server", None) or os.environ.get("MAGNOLIA_OPENCODE_SERVER")
-    database = getattr(args, "db", None) or _default_db()
-    environment = {
-        "MAGNOLIA_PROJECT_DIR": str(project_dir),
-        "MAGNOLIA_ROOT": str(project_dir.parents[1]),
-    }
-    uses_models = any(stage.type == "opencode" for stage in protocol.stages)
-    if (
-        uses_models
-        and not server
-        and getattr(args, "command", None) in {"run", "daemon"}
-    ):
-        config_content, required_agents = _service_settings(protocol)
-        try:
-            record = ensure_service(
-                project_dir,
-                binary,
-                database,
-                config_content=config_content,
-                required_agents=required_agents,
-            )
-        except Exception as exc:
-            raise CampaignError(f"dedicated opencode service unavailable: {exc}") from exc
-        server = f"http://127.0.0.1:{record['port']}"
-        environment["OPENCODE_SERVER_PASSWORD"] = str(record["password"])
-        environment["OPENCODE_SERVER_USERNAME"] = "opencode"
-
-    def worker_factory(model: str, timeout: int) -> OpenCodeExecutor:
-        return OpenCodeExecutor(
-            binary=binary,
-            model=model,
-            agent=_WORKER_AGENT,
-            server_url=server,
-            db_path=database,
-            environment=environment,
-            timeout_seconds=timeout,
-            max_steps=protocol.worker.max_steps,
-        )
-
-    reviewer = None
-    if protocol.reviewer.enabled:
-        reviewer = Reviewer(
-            binary=binary,
-            server_url=server,
-            db_path=database,
-            environment=environment,
-            timeout_seconds=protocol.reviewer.timeout_seconds,
-            max_retries=protocol.reviewer.repair_attempts,
-            max_steps=protocol.reviewer.max_steps,
-        )
-    backend = (
-        FakeJobBackend()
-        if getattr(args, "job_backend", "compchem") == "fake"
-        else CompchemJobBackend()
-    )
-    jobs = JobController(
+    project_dir = getattr(args, "project_dir", None)
+    return build_runner(
         store,
-        project_dir,
-        backend,
-        max_parallel_jobs=protocol.budget.max_parallel_jobs,
-    )
-    return CampaignRunner(
-        store,
-        project_dir,
-        RunnerConfig(
-            worker_factory=worker_factory,
-            jobs=jobs,
-            reviewer=reviewer,
-            usage_db=database,
-            distill_on_complete=getattr(args, "distill_on_complete", False),
-            distill_db=database,
-        ),
-    )
+        Path(project_dir).resolve() if project_dir else None,
+        job_backend=getattr(args, "job_backend", "compchem"),
+        distill_on_complete=getattr(args, "distill_on_complete", False),
+        opencode_bin=getattr(args, "opencode_bin", None),
+        server=getattr(args, "server", None),
+        db=getattr(args, "db", None),
+        start_service=getattr(args, "command", None) in {"run", "daemon"},
+    ).runner
+
+
 
 
 def main(argv: Sequence[str] | None = None) -> int:
