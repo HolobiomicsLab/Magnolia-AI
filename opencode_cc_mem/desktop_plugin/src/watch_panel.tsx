@@ -1,11 +1,13 @@
-import { createEffect, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { HealthProbeResult, WorkspaceMode } from "./health.js";
 import type {
   JobStatusFilter,
   PollWatchResult,
   WatchActionResult,
   WatchGoalDetail,
+  WatchGoalListItem,
   WatchJobItem,
+  WatchLaneInfo,
   WatchPendingGoalApproval,
 } from "./watch.js";
 
@@ -439,6 +441,59 @@ export function WatchPanel(props: WatchPanelProps) {
   const snap = () => snapshot();
   const goal = (): WatchGoalDetail | null => snap()?.activeGoal ?? null;
 
+  const laneNames = createMemo(
+    () => (snap()?.lanes ?? []).map((l) => l.name),
+    undefined,
+    { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
+  );
+  const laneByName = createMemo(() => {
+    const map = new Map<string, WatchLaneInfo>();
+    for (const l of snap()?.lanes ?? []) {
+      map.set(l.name, l);
+    }
+    return map;
+  });
+  const currentLane = () => selectedLane() || snap()?.selectedLane || "";
+
+  const goalIds = createMemo(
+    () => (snap()?.goals ?? []).map((g) => g.goalId),
+    undefined,
+    { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
+  );
+  const goalById = createMemo(() => {
+    const map = new Map<string, WatchGoalListItem>();
+    for (const g of snap()?.goals ?? []) {
+      map.set(g.goalId, g);
+    }
+    return map;
+  });
+  const currentGoalId = () => selectedGoalId() || goal()?.goalId || "";
+
+  let laneSelectEl: HTMLSelectElement | undefined;
+  let goalSelectEl: HTMLSelectElement | undefined;
+
+  createEffect(() => {
+    const lanes = laneNames();
+    const target = currentLane();
+    queueMicrotask(() => {
+      if (props.rootSignal.aborted || !laneSelectEl) return;
+      if (target && lanes.includes(target) && laneSelectEl.value !== target) {
+        laneSelectEl.value = target;
+      }
+    });
+  });
+
+  createEffect(() => {
+    const ids = goalIds();
+    const target = currentGoalId();
+    queueMicrotask(() => {
+      if (props.rootSignal.aborted || !goalSelectEl) return;
+      if (target && ids.includes(target) && goalSelectEl.value !== target) {
+        goalSelectEl.value = target;
+      }
+    });
+  });
+
   const standalonePendingJobs = () =>
     (snap()?.jobs ?? []).filter((j) => Boolean(j.pendingNonce) && !j.goalId);
 
@@ -726,11 +781,14 @@ export function WatchPanel(props: WatchPanelProps) {
       </div>
 
       {/* Lane & Goal selectors (when front is available) */}
-      <Show when={snap()?.frontAvailable && (snap()?.lanes.length ?? 0) > 0}>
+      <Show when={snap()?.frontAvailable && laneNames().length > 0}>
         <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
           <select
+            ref={(el) => {
+              laneSelectEl = el;
+            }}
             aria-label="Magnolia lane"
-            value={selectedLane() || snap()?.selectedLane || ""}
+            value={currentLane()}
             onChange={(e: Event) => {
               const nextLane = (e.target as HTMLSelectElement).value;
               setSelectedLane(nextLane);
@@ -748,21 +806,27 @@ export function WatchPanel(props: WatchPanelProps) {
               color: "inherit",
             }}
           >
-            <For each={snap()?.lanes ?? []}>
-              {(lane) => (
-                <option value={lane.name}>
-                  lane: {lane.name}
-                  {lane.goalCount > 0 ? ` (${lane.goalCount} goals)` : ""}
-                  {lane.pendingCount > 0 ? ` (${lane.pendingCount} pending)` : ""}
-                  {lane.loopRunning ? " [live]" : ""}
-                </option>
-              )}
+            <For each={laneNames()}>
+              {(laneName) => {
+                const info = () => laneByName().get(laneName);
+                return (
+                  <option value={laneName} selected={laneName === currentLane()}>
+                    lane: {laneName}
+                    {(info()?.goalCount ?? 0) > 0 ? ` (${info()!.goalCount} goals)` : ""}
+                    {(info()?.pendingCount ?? 0) > 0 ? ` (${info()!.pendingCount} pending)` : ""}
+                    {info()?.loopRunning ? " [live]" : ""}
+                  </option>
+                );
+              }}
             </For>
           </select>
-          <Show when={(snap()?.goals.length ?? 0) > 0}>
+          <Show when={goalIds().length > 0}>
             <select
+              ref={(el) => {
+                goalSelectEl = el;
+              }}
               aria-label="Magnolia goal"
-              value={selectedGoalId() || goal()?.goalId || ""}
+              value={currentGoalId()}
               onChange={(e: Event) => {
                 setSelectedGoalId((e.target as HTMLSelectElement).value);
                 void refreshWatch({ force: true });
@@ -777,12 +841,15 @@ export function WatchPanel(props: WatchPanelProps) {
                 color: "inherit",
               }}
             >
-              <For each={snap()?.goals ?? []}>
-                {(g) => (
-                  <option value={g.goalId}>
-                    {g.goalId} [{g.phase}]
-                  </option>
-                )}
+              <For each={goalIds()}>
+                {(gid) => {
+                  const info = () => goalById().get(gid);
+                  return (
+                    <option value={gid} selected={gid === currentGoalId()}>
+                      {gid} [{info()?.phase ?? ""}]
+                    </option>
+                  );
+                }}
               </For>
             </select>
           </Show>

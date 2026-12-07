@@ -102,6 +102,17 @@ function createRendererHostStubs() {
       effects.push(run);
       run();
     },
+    createMemo: (fn, _initial, opts) => {
+      let cached = fn();
+      return () => {
+        const next = fn();
+        if (opts && typeof opts.equals === "function" && opts.equals(cached, next)) {
+          return cached;
+        }
+        cached = next;
+        return cached;
+      };
+    },
     untrack: (fn) => {
       const prev = trackingSet;
       trackingSet = null;

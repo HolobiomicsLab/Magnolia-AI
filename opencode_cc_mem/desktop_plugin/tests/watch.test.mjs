@@ -76,6 +76,7 @@ function loadMainExport() {
     solidStub: {
       createSignal: (v) => [() => v, () => v],
       createEffect: () => {},
+      createMemo: (fn) => () => fn(),
       untrack: (fn) => fn(),
       onCleanup: () => {},
       Show: () => null,
