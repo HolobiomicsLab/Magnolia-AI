@@ -405,6 +405,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const [probing, setProbing] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
 
+  const [artifactLane, setArtifactLane] = createSignal("front");
   const [artifactsList, setArtifactsList] = createSignal<ListArtifactsResult | null>(null);
   const [artifactsLoading, setArtifactsLoading] = createSignal(false);
   const [artifactsError, setArtifactsError] = createSignal("");
@@ -533,8 +534,8 @@ export function WatchPanel(props: WatchPanelProps) {
     }
   };
 
-  const openArtifact = async (entry: ArtifactEntry) => {
-    const lane = snap()?.selectedLane || selectedLane();
+  const openArtifact = async (entry: ArtifactEntry, laneOverride?: string) => {
+    const lane = laneOverride ?? artifactsList()?.lane ?? (artifactLane() || "front");
     if (!lane || typeof props.bridge.readArtifact !== "function") return;
     abortControllers(artifactReadInFlight);
     const mySeq = ++artifactReadSeq;
@@ -596,7 +597,7 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   const refreshArtifacts = async (opts: { readonly lane?: string; readonly workItemId?: string; readonly force?: boolean } = {}) => {
-    const lane = opts.lane ?? (snap()?.selectedLane || selectedLane());
+    const lane = opts.lane ?? (artifactLane() || "front");
     if (!lane || typeof props.bridge.listArtifacts !== "function") return;
     if (!opts.force && artifactListInFlight.size > 0) return;
     if (opts.force) {
@@ -627,15 +628,15 @@ export function WatchPanel(props: WatchPanelProps) {
       const curPath = selectedArtifactPath();
       const stillExists = res.artifacts.find((a) => a.relPath === curPath);
       if (stillExists) {
-        if (!artifactContent() || artifactContent()!.relPath !== stillExists.relPath) {
-          void openArtifact(stillExists);
+        if (!artifactContent() || artifactContent()!.relPath !== stillExists.relPath || artifactContent()!.lane !== lane) {
+          void openArtifact(stillExists, lane);
         }
       } else if (res.artifacts.length > 0) {
         const preferred =
           res.artifacts.find((a) => a.category === "structure") ||
           res.artifacts.find((a) => a.category === "report" || a.category === "image") ||
           res.artifacts[0];
-        void openArtifact(preferred);
+        void openArtifact(preferred, lane);
       } else {
         abortControllers(artifactReadInFlight);
         artifactReadSeq += 1;
@@ -977,6 +978,7 @@ export function WatchPanel(props: WatchPanelProps) {
       setGate("Not tested yet");
       setProbing(false);
       setTesting(false);
+      setArtifactLane("front");
       setArtifactsList(null);
       setArtifactsError("");
       setArtifactsLoading(false);
@@ -1565,6 +1567,7 @@ export function WatchPanel(props: WatchPanelProps) {
               setArtifactReading(false);
               void refreshWatch({ force: true });
               if (viewTab() === "artifacts") {
+                setArtifactLane(nextLane);
                 void refreshArtifacts({ lane: nextLane, workItemId: "", force: true });
               }
             }}
@@ -2117,6 +2120,7 @@ export function WatchPanel(props: WatchPanelProps) {
                           variant="ghost"
                           onClick={() => {
                             setArtifactWorkItem(j.workItemId);
+                            setArtifactLane(lane);
                             setSelectedArtifactPath("");
                             setArtifactContent(null);
                             setViewTab("artifacts");
@@ -2273,14 +2277,53 @@ export function WatchPanel(props: WatchPanelProps) {
             { id: "log", label: "Logs" },
           ];
 
+          const artifactScopeChoices = createMemo(() => {
+            const list = ["front", ...laneNames()];
+            return [...new Set(list)];
+          });
+
           return (
             <>
               <div style={cardStyle}>
-                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
-                  <strong>
-                    Lane Artifacts ({filteredArtifacts().length}
-                    {artifactsList() ? ` / ${artifactsList()!.artifacts.length}` : ""})
-                  </strong>
+                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                  <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                    <strong>
+                      Artifacts ({filteredArtifacts().length}
+                      {artifactsList() ? ` / ${artifactsList()!.artifacts.length}` : ""})
+                    </strong>
+                    <select
+                      aria-label="Artifacts scope"
+                      value={artifactLane()}
+                      onChange={(e: Event) => {
+                        const next = (e.target as HTMLSelectElement).value;
+                        abortArtifactsInFlight();
+                        artifactListSeq += 1;
+                        artifactReadSeq += 1;
+                        setArtifactLane(next);
+                        setArtifactWorkItem("");
+                        setSelectedArtifactPath("");
+                        setArtifactContent(null);
+                        setArtifactReading(false);
+                        void refreshArtifacts({ lane: next, workItemId: "", force: true });
+                      }}
+                      style={{
+                        padding: "2px 6px",
+                        "font-size": "11px",
+                        "border-radius": "4px",
+                        border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                        background: "transparent",
+                        color: "inherit",
+                      }}
+                    >
+                      <For each={artifactScopeChoices()}>
+                        {(sc) => (
+                          <option value={sc} selected={sc === artifactLane()}>
+                            {sc === "front" ? "Front Desk (front)" : `lane: ${sc}`}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </div>
                   <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
                     <Show when={artifactWorkItem()}>
                       <button
