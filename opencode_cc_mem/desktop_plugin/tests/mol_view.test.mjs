@@ -528,6 +528,29 @@ test("D6 buildSandboxedMolHtml embeds and filters initial commands", () => {
   assert.ok(!html.includes('"bogus"'), "invalid command reached the iframe");
 });
 
+test("D6 click handling accepts atoms without a residue (SDF)", () => {
+  const html = artifacts.buildSandboxedMolHtml({
+    script3dmol: "window.$3Dmol = { createViewer: function(){ return {}; } };",
+    structureText: "fake\n  test\n\n  1  0  0  0  0  0  0  0  0  0  0  0\nM  END\n",
+    format: "sdf",
+    label: "ligand.sdf",
+    styleMode: "ball_stick",
+    colorScheme: "element",
+  });
+  assert.ok(
+    html.includes("typeof a.index !== 'number'"),
+    "index-based click guard missing; SDF atoms have no resi",
+  );
+  assert.ok(
+    !html.includes("typeof a.resi !== 'number'"),
+    "residue-only click guard still present",
+  );
+  assert.ok(
+    html.includes("Number.isSafeInteger(a.resi) ? { resi: a.resi } : { index: a.index }"),
+    "SDF select fallback missing",
+  );
+});
+
 test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
   const candidates = [
     process.env.CHROMIUM_BIN,

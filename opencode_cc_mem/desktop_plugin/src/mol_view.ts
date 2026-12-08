@@ -302,8 +302,8 @@ export function applyMolViewerCommand(
 }
 
 export function atomRefName(ref: MolAtomRef): string {
-  const chain = ref.chain || "-";
-  return `${chain}:${ref.resi} ${ref.atom}`;
+  const where = ref.resi ? `${ref.chain || "-"}:${ref.resi}` : `#${ref.index}`;
+  return `${where} ${ref.atom}`;
 }export function measurementLabel(ev: {
   readonly mode: MolMeasureMode;
   readonly atoms: readonly MolAtomRef[];
