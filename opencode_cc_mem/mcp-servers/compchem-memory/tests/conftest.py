@@ -40,6 +40,10 @@ _LLM_ENV_VARS = (
     "ZHIPU_API_KEY",
     "ZAI_API_KEY",
     "ZAI_BASE_URL",
+    "OPENCODE_GO_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENCODE_GO_BASE_URL",
+    "MAGNOLIA_MEMORY_HTTP_TIMEOUT",
 )
 
 # The magnolia wrapper exports a cwd-relative project pin ("projects/<name>").
@@ -54,6 +58,12 @@ def _isolate_llm_env(monkeypatch):
     """Clear LLM-related env vars before every test."""
     for var in _LLM_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fast_handover_retries(monkeypatch):
+    """Do not sleep 15 s between merge attempts inside tests."""
+    monkeypatch.setenv("MAGNOLIA_HANDOVER_RETRY_BACKOFF_S", "0")
 
 
 @pytest.fixture(autouse=True)

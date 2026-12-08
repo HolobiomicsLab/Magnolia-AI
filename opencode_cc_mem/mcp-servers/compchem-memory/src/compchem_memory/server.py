@@ -128,13 +128,28 @@ def _build_boot_steps(project_dir):
     ended session is captured) and before boot-context (so assemble_context sees
     the fresh handover). Extracted as a function so the ordering is testable."""
     from compchem_memory.startup_scan import scan_and_distill
-    from compchem_memory.handover import generate_handover
+    from compchem_memory.handover import generate_handover, handover_health
     from compchem_memory.boot_context import regenerate_boot_context
     from compchem_memory.audit import run_audit
 
+    def _handover_step():
+        """Merge the handover and FAIL THE STEP when sessions stay unmerged.
+
+        `generate_handover` is deliberately non-raising, so the boot-timing
+        row used to say ok=true even when every merge failed (2026-11-30 to
+        2026-12-08 freeze). The health check turns that into a visible
+        ok=false row; the runner continues to boot_context, which renders the
+        staleness banner."""
+        generate_handover(project_dir)
+        health = handover_health(project_dir)
+        if health.get("unmerged"):
+            raise RuntimeError(
+                f"{health['unmerged']} session(s) unmerged; last error: "
+                f"{health.get('last_error') or 'unknown'}")
+
     return [
         ("startup_scan", lambda: scan_and_distill(project_dir)),
-        ("handover", lambda: generate_handover(project_dir)),
+        ("handover", _handover_step),
         ("boot_context", lambda: regenerate_boot_context(project_dir)),
         ("audit", lambda: run_audit(project_dir)),
     ]
