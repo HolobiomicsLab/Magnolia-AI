@@ -264,7 +264,7 @@ export interface WatchPanelProps {
 
 export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
-const GUI_BUILD = "2026-12-08-d6-r6";
+const GUI_BUILD = "2026-12-08-d6-r7";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -2523,9 +2523,20 @@ export function WatchPanel(props: WatchPanelProps) {
             setMolEvents(nextEvents);
             setMolOverlays(nextOverlays);
             saveViewerState({ events: nextEvents, overlays: nextOverlays });
-            // Rebuild from the remaining overlays; this drops the removed
-            // drawing (picks have no overlay, so their highlight also goes).
-            setMolViewerEpoch((n) => n + 1);
+            if (ev.type === "pick") {
+              // Remove the atom's label/highlight in place (no black flash).
+              molFrame?.contentWindow?.postMessage(
+                {
+                  source: "magnolia.mol.host",
+                  command: { kind: "deselect", atom: ev.atom },
+                },
+                "*",
+              );
+            } else {
+              // Measurements/vicinities have no per-shape remove command;
+              // rebuild from the remaining overlays.
+              setMolViewerEpoch((n) => n + 1);
+            }
           };
 
           const molEventLabel = (ev: MolViewEvent): string => {
@@ -2548,9 +2559,15 @@ export function WatchPanel(props: WatchPanelProps) {
             setMolOverlays(next.overlays);
             saveViewerState({ events: next.events, overlays: next.overlays });
             if (parsed.type === "pick" && next.events.length < before) {
-              // Second click on the same atom: rebuild so its highlight/label
-              // disappears; the remaining select overlays are replayed.
-              setMolViewerEpoch((n) => n + 1);
+              // Second click on the same atom: remove its label/highlight in
+              // place; no viewer reload, so the frame does not flash black.
+              molFrame?.contentWindow?.postMessage(
+                {
+                  source: "magnolia.mol.host",
+                  command: { kind: "deselect", atom: parsed.atom },
+                },
+                "*",
+              );
             }
           };
           window.addEventListener("message", onMolMessage);

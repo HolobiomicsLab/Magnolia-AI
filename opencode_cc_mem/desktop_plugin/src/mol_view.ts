@@ -84,6 +84,7 @@ export type MolViewCommand =
   | { readonly kind: "focus"; readonly resi: number; readonly chain: string }
   | { readonly kind: "pick_mode"; readonly mode: MolPickMode }
   | { readonly kind: "select"; readonly atom: MolAtomRef }
+  | { readonly kind: "deselect"; readonly atom: MolAtomRef }
   | {
       readonly kind: "measure";
       readonly mode: MolMeasureMode;
@@ -213,6 +214,10 @@ export function validateMolViewCommand(raw: unknown): MolViewCommand | null {
   if (raw.kind === "select") {
     const atom = parseAtomRef(raw.atom);
     return atom ? { kind: "select", atom } : null;
+  }
+  if (raw.kind === "deselect") {
+    const atom = parseAtomRef(raw.atom);
+    return atom ? { kind: "deselect", atom } : null;
   }
   if (raw.kind === "measure") {
     if (!isMeasureMode(raw.mode)) return null;

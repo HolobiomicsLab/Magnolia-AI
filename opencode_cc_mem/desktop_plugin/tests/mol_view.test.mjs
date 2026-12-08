@@ -488,6 +488,8 @@ test("D6 viewer state folds events and commands into replayable overlays", () =>
 
   const selectCmd = mv.validateMolViewCommand({ kind: "select", atom: ATOM_A });
   assert.equal(selectCmd.kind, "select");
+  const deselectCmd = mv.validateMolViewCommand({ kind: "deselect", atom: ATOM_A });
+  assert.equal(deselectCmd.kind, "deselect");
 
   const cleared = mv.applyMolViewerEvent(picked, { type: "cleared" });
   assert.equal(cleared.events.length, 0);
@@ -609,6 +611,7 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
           unit: "angstrom",
         },
         { kind: "select", atom: ATOM_A },
+        { kind: "deselect", atom: ATOM_A },
         // No such residue: the replay must not zoom to an empty selection.
         { kind: "focus", resi: 9999, chain: "Z" },
       ],
@@ -640,8 +643,8 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
     assert.ok(dom.includes('id="mode-dihedral"'), "toolbar missing");
     assert.ok(dom.includes("vicinity: pick") || dom.includes("click an atom"), "status line missing");
     assert.ok(
-      dom.includes('data-initial-commands="4"'),
-      "persisted measure + vicinity + select + unknown-residue focus were not replayed",
+      dom.includes('data-initial-commands="5"'),
+      "persisted measure + vicinity + select + deselect + unknown-residue focus were not replayed",
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
