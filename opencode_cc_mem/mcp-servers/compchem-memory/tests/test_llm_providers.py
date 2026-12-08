@@ -34,6 +34,10 @@ def _clean_env(monkeypatch):
         "OPENROUTER_API_KEY",
         "OPENROUTER_BASE_URL",
         "OPENROUTER_CODING_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "OPENCODE_API_KEY",
+        "OPENCODE_GO_BASE_URL",
+        "MAGNOLIA_MEMORY_HTTP_TIMEOUT",
     ]:
         monkeypatch.delenv(k, raising=False)
 
@@ -686,11 +690,11 @@ def test_call_llm_zai_disables_thinking(monkeypatch):
     assert captured["json"]["thinking"] == {"type": "disabled"}
 
 
-# ============ OpenCode CLI provider (no separate API key) =============
+# ============ OpenCode Go HTTP provider =============
 
-def test_opencode_go_model_resolves_to_opencode_provider(monkeypatch):
+def test_opencode_go_model_resolves_to_go_provider(monkeypatch):
     monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
-    assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
+    assert llm._resolve_call() == ("opencode-go", "deepseek-v4.1-flash")
 
 
 def test_opencode_zen_model_resolves_to_opencode_provider(monkeypatch):
@@ -703,10 +707,79 @@ def test_explicit_opencode_provider_uses_default_go_flash(monkeypatch):
     assert llm._resolve_call() == ("opencode", "opencode-go/deepseek-v4.1-flash")
 
 
-def test_critic_route_ignores_opencode_provider(monkeypatch):
-    monkeypatch.setenv("MAGNOLIA_CRITIC_PROVIDER", "opencode")
-    monkeypatch.setenv("MAGNOLIA_CRITIC_MODEL", "opencode-go/deepseek-v4.1-flash")
+def test_call_llm_opencode_go_posts_to_go_endpoint(monkeypatch):
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-123")
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
+    captured = _capture_openai_compat(monkeypatch, "from go")
+
+    assert llm.call_llm("sys", "user", disable_thinking=True) == "from go"
+    assert captured["url"] == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer go-123"
+    assert captured["headers"]["x-opencode-session"]
+    assert captured["json"]["model"] == "deepseek-v4.1-flash"
+    assert captured["json"]["thinking"] == {"type": "disabled"}
+
+
+def test_call_llm_opencode_go_falls_back_to_cli_without_key(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
+    called = {}
+
+    def fake_cli(model, system, user):
+        called["model"] = model
+        return "CLI_OK", "stop", "opencode-go/deepseek-v4.1-flash"
+
+    monkeypatch.setattr(llm, "_call_opencode", fake_cli)
+    assert llm.call_llm("sys", "user") == "CLI_OK"
+    assert called["model"] == "opencode-go/deepseek-v4.1-flash"
+
+
+def test_http_timeout_scales_with_max_tokens(monkeypatch):
+    monkeypatch.delenv("MAGNOLIA_MEMORY_HTTP_TIMEOUT", raising=False)
+    assert llm._http_timeout(300) == 60.0
+    assert llm._http_timeout(8000) > 120.0
+    monkeypatch.setenv("MAGNOLIA_MEMORY_HTTP_TIMEOUT", "45")
+    assert llm._http_timeout(8000) == 45.0
+
+
+def test_call_llm_opencode_go_records_empty_reasoning_reply(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-123")
+    monkeypatch.setenv("MAGNOLIA_PROJECT_DIR", str(tmp_path))
+    monkeypatch.setenv("MAGNOLIA_MEMORY_MODEL", "opencode-go/deepseek-v4.1-flash")
+
+    def fake_post(url, *, headers, json, timeout):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        resp.json = lambda: {
+            "model": "deepseek-v4.1-flash",
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 8000, "completion_tokens_details": {
+                "reasoning_tokens": 8000}},
+        }
+        return resp
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    assert llm.call_llm("s", "u", max_tokens=8000) is None
+    row = _timing_rows(tmp_path)[-1]
+    assert row["outcome"] == "empty"
+    assert row["finish_reason"] == "length"
+    assert row["status"] == 200
+    assert row["usage"]["completion_tokens"] == 8000
+
+
+def test_critic_route_ignores_opencode_cli(monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_CRITIC_MODEL", "opencode/deepseek-v4.1-flash-free")
     assert llm.resolve_route("critic") is None
+
+
+def test_critic_route_accepts_opencode_go_with_key(monkeypatch):
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-123")
+    monkeypatch.setenv("MAGNOLIA_CRITIC_MODEL", "opencode-go/deepseek-v4.1-flash")
+    route = llm.resolve_route("critic")
+    assert route is not None
+    assert route.provider == "opencode-go"
+    assert route.model == "deepseek-v4.1-flash"
+    assert route.url == "https://opencode.ai/inference/go/openai/v1/chat/completions"
 
 
 def test_call_llm_opencode_runs_isolated_and_parses_jsonl(monkeypatch, tmp_path):

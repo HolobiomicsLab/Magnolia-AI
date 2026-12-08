@@ -325,17 +325,21 @@ def test_sid_missing_from_listing_is_exported(store):
     assert "ses_a" in calls                          # unknown freshness -> export
 
 
-def test_export_failure_does_not_seal_or_touch_record(store):
+def test_export_failure_does_not_seal_or_advance_record(store):
     _write_mapping(store, ["ses_a", "ses_b"])
     d = store / hv.HANDOVER_CURSORS_DIR
     d.mkdir(parents=True, exist_ok=True)
     rec_path = d / "ses_a.json"
     rec_path.write_text(json.dumps({"cursor": "m1", "updated": "old"}))
-    before = rec_path.read_text()
     hv.generate_handover(str(store.parent), exporter=lambda s: None, llm=_merge_echo,
                          session_updates=lambda: {"ses_a": 1, "ses_b": 1})
-    assert rec_path.read_text() == before
-    assert _record(store, "ses_b") is None
+    rec = _record(store, "ses_a")
+    assert rec.get("cursor") == "m1"                 # cursor not advanced
+    assert "sealed_at_ms" not in rec                 # not sealed
+    assert rec.get("export_failures") == 1           # counted for the unavailable seal
+    live = _record(store, "ses_b")
+    assert live is not None and live.get("cursor") is None
+    assert live.get("export_failures") == 1
 
 
 def test_llm_failure_does_not_seal_or_write_state(store):
@@ -346,7 +350,11 @@ def test_llm_failure_does_not_seal_or_write_state(store):
                                   llm=lambda *a, **k: None,
                                   session_updates=lambda: {"ses_a": 1, "ses_b": 1})
     assert result is None
-    assert _record(store, "ses_a") is None
+    rec = _record(store, "ses_a")
+    assert rec is not None
+    assert rec.get("cursor") is None
+    assert rec.get("failures") == 1
+    assert "sealed_at_ms" not in rec
     assert not (store / hv.HANDOVER_STATE_FILE).exists()
 
 

@@ -367,7 +367,8 @@ def test_generate_llm_failure_midloop_keeps_prior_session(store):
     state = (store / hv.HANDOVER_STATE_FILE).read_text()
     assert "dock KILDQ" in state and "run MD on WNPFF" not in state
     assert _session_cursor(store, "ses_a") == "a1"                     # ses_a advanced
-    assert not (store / _CURSORS_DIR / "ses_b.json").exists()          # ses_b NOT advanced
+    rec = json.loads((store / _CURSORS_DIR / "ses_b.json").read_text())
+    assert rec.get("cursor") is None and rec.get("failures") == 1       # ses_b NOT advanced
 
 
 def test_generate_rejects_roleplay_output_then_succeeds_on_retry(store):
@@ -402,7 +403,9 @@ def test_generate_persistent_corruption_writes_nothing(store):
     )
     assert path is None
     assert not (store / hv.HANDOVER_STATE_FILE).exists()
-    assert not (store / _CURSORS_DIR / "ses_a.json").exists()
+    rec = json.loads((store / _CURSORS_DIR / "ses_a.json").read_text())
+    assert rec.get("cursor") is None
+    assert rec.get("failures") == 1
 
 
 def test_generate_truncated_merge_keeps_state_and_cursor(store):
@@ -419,7 +422,9 @@ def test_generate_truncated_merge_keeps_state_and_cursor(store):
     assert hv.generate_handover(
         str(store.parent), exporter=lambda s: export, llm=truncated_llm) is None
     assert (store / hv.HANDOVER_STATE_FILE).read_text() == "## Done\n- prior\n"
-    assert not (store / _CURSORS_DIR / "ses_a.json").exists()
+    rec = json.loads((store / _CURSORS_DIR / "ses_a.json").read_text())
+    assert rec.get("cursor") is None
+    assert rec.get("failures") == 1
 
 
 def test_generate_finish_reason_stop_merges_normally(store):
@@ -433,3 +438,107 @@ def test_generate_finish_reason_stop_merges_normally(store):
     assert path is not None
     assert "docked KILDQ" in (store / hv.HANDOVER_STATE_FILE).read_text()
     assert _session_cursor(store, "ses_a") == "m1"
+
+
+# ---- failure quarantine + staleness surfacing (2026-12-08) -------------------
+
+def test_quarantine_repeated_failure_and_continue(store, monkeypatch):
+    """A session that fails on every boot must stop blocking later sessions.
+
+    Boot 1: failure 1/2 -> stop (old behavior).
+    Boot 2: failure 2/2 -> quarantine, continue, merge the later session.
+    The failed session's cursor stays unset, so no transcript is lost."""
+    monkeypatch.setenv("MAGNOLIA_HANDOVER_MAX_FAILURES", "2")
+    _write_mapping(store, ["ses_a", "ses_b"])
+    exports = {
+        "ses_a": {"info": {"id": "ses_a"}, "messages": [_msg("a1", "user", "dock KILDQ")]},
+        "ses_b": {"info": {"id": "ses_b"}, "messages": [_msg("b1", "user", "merge b")]},
+    }
+
+    def flaky_llm(system, user, **kw):
+        if "dock KILDQ" in user:
+            return None
+        return "## Done\n- merged b\n", "stop"
+
+    first = hv.generate_handover(
+        str(store.parent), exporter=_exporter(exports), llm=flaky_llm)
+    assert first is None
+    assert not (store / hv.HANDOVER_STATE_FILE).exists()
+
+    second = hv.generate_handover(
+        str(store.parent), exporter=_exporter(exports), llm=flaky_llm)
+    assert second is not None
+    assert "merged b" in (store / hv.HANDOVER_STATE_FILE).read_text()
+    assert _session_cursor(store, "ses_b") == "b1"
+    failed = json.loads((store / _CURSORS_DIR / "ses_a.json").read_text())
+    assert failed["failures"] == 2
+    assert failed.get("cursor") is None
+
+
+def test_status_file_and_staleness_banner(store):
+    _write_mapping(store, ["ses_a", "ses_live"])
+    (store / hv.HANDOVER_STATE_FILE).write_text("## Done\n- old work\n")
+
+    block = hv.read_handover_block(store)
+    assert "HANDOVER STALE" in block
+    assert "1 session(s) not merged" in block
+
+    health = hv.handover_health(str(store.parent))
+    assert health["stale"] is True
+    assert health["unmerged"] == 1
+
+
+def test_generate_caps_oversized_transcript(store, monkeypatch):
+    """A huge session must not build a 1 MB+ prompt (2026-12-08: HTTP 429)."""
+    monkeypatch.setenv("MAGNOLIA_HANDOVER_MAX_TRANSCRIPT_CHARS", "2000")
+    _write_mapping(store, ["ses_a"])
+    export = {"info": {"id": "ses_a"},
+              "messages": [_msg("m1", "user", "x" * 5000)]}
+    seen = {}
+
+    def cap_llm(system, user, **kw):
+        seen["user"] = user
+        return "## Done\n- merged\n", "stop"
+
+    path = hv.generate_handover(
+        str(store.parent), exporter=lambda s: export, llm=cap_llm)
+    assert path is not None
+    assert "characters omitted" in seen["user"]
+    assert len(seen["user"]) < 10000
+
+
+def test_unavailable_export_is_sealed_and_not_counted(store, monkeypatch):
+    """A permanently unexportable session must not keep the banner on forever."""
+    monkeypatch.setenv("MAGNOLIA_HANDOVER_MAX_FAILURES", "2")
+    _write_mapping(store, ["ses_gone", "ses_a"])
+    live = {"info": {"id": "ses_a"}, "messages": [_msg("a1", "user", "dock KILDQ")]}
+
+    def exporter(sid):
+        return live if sid == "ses_a" else None
+
+    def ok_llm(system, user, **kw):
+        return "## Done\n- merged\n", "stop"
+
+    hv.generate_handover(str(store.parent), exporter=exporter, llm=ok_llm)
+    rec = json.loads((store / _CURSORS_DIR / "ses_gone.json").read_text())
+    assert rec["export_failures"] == 1
+    assert not rec.get("unavailable")
+
+    hv.generate_handover(str(store.parent), exporter=exporter, llm=ok_llm)
+    rec = json.loads((store / _CURSORS_DIR / "ses_gone.json").read_text())
+    assert rec["unavailable"] is True
+    assert hv.handover_health(str(store.parent))["unmerged"] == 0
+
+
+def test_generate_writes_status_file(store):
+    _write_mapping(store, ["ses_a"])
+    export = {"info": {"id": "ses_a"}, "messages": [_msg("m1", "user", "dock KILDQ")]}
+
+    hv.generate_handover(
+        str(store.parent), exporter=lambda s: export,
+        llm=lambda s, u, **k: ("## Done\n- docked\n", "stop"))
+
+    status = json.loads((store / hv.HANDOVER_STATUS_FILE).read_text())
+    assert status["merged_this_run"] is True
+    assert status["unmerged"] == 0
+    assert status["last_error"] is None

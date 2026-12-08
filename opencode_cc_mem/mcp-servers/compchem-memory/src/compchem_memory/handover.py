@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -38,7 +39,7 @@ from compchem_memory.atomic_io import atomic_write_text
 HANDOVER_STATE_FILE = ".handover-state.md"
 HANDOVER_CURSOR_FILE = ".handover-cursor.json"       # legacy single-cursor file (migrated away)
 HANDOVER_CURSORS_DIR = ".handover-cursors"           # per-session cursors: <sid>.json (+ sealed_at_ms when drained)
-HANDOVER_MERGE_MAX_TOKENS = 8000                     # full-state rewrite budget; was 3000, which clipped the state mid-item (2026-09-11)
+HANDOVER_MERGE_MAX_TOKENS = 12000                    # full-state rewrite budget: 3000 clipped (2026-09-11), then 8000 clipped a 24 KB state (2026-12-08)
 HANDOVER_SESSION_LIST_LIMIT = 5000                   # `session list -n`; a listing hitting this cap is treated as untrusted
 HANDOVER_SESSION_LIST_TIMEOUT = 30                   # seconds for the one listing call per boot
 TOMBSTONE_HEADING = "## Won't-do / Archived"
@@ -52,6 +53,10 @@ RESERVE_DONE_CHARS = 1500                            # boot-context slice guaran
 HOLD_BACK_MIN_UNCHANGED_MERGES = 3                   # N: consecutive merges carrying an item unchanged
 HOLD_BACK_MIN_SESSIONS_SINCE = 5                     # M: mapping sessions since the item's touched date (merge-time aging: a dormant project has 0 merges and never holds back)
 HANDOVER_STALENESS_FILE = ".handover-staleness.json" # per-item {hash: {touched, unchanged_merges}}
+HANDOVER_STATUS_FILE = ".handover-status.json"       # last run: unmerged count, last error
+HANDOVER_MAX_FAILURES_DEFAULT = 3                    # boots before a session is quarantined for the run
+HANDOVER_STALE_AFTER_DAYS = 2                        # boot-context warning threshold
+HANDOVER_MAX_TRANSCRIPT_CHARS = 80_000               # per merge call; keeps the prompt inside the model context
 _HANDOVER_HEADER_MAX_CHARS = 400                     # the machine-built "Generated ..." line is capped at this
 _TOUCHED_RE = re.compile(r"\(touched (\d{4}-\d{2}-\d{2})\)")
 _DUE_DATE_RE = re.compile(r"~(\d{4}-\d{2}-\d{2}|\d{2}-\d{2})\b")  # narrow: only ~-prefixed dates are deadlines
@@ -398,7 +403,10 @@ def read_handover_block(store: Path) -> str | None:
     if not text:
         return None
     rendered = render_for_boot_context(text)
-    return rendered or None
+    if not rendered:
+        return None
+    banner = _staleness_banner(Path(store))
+    return f"{banner}\n\n{rendered}" if banner else rendered
 
 
 def _now_iso() -> str:
@@ -407,6 +415,199 @@ def _now_iso() -> str:
 
 def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def _max_merge_failures() -> int:
+    raw = (os.environ.get("MAGNOLIA_HANDOVER_MAX_FAILURES") or "").strip()
+    if not raw:
+        return HANDOVER_MAX_FAILURES_DEFAULT
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return HANDOVER_MAX_FAILURES_DEFAULT
+
+
+def _max_transcript_chars() -> int:
+    raw = (os.environ.get("MAGNOLIA_HANDOVER_MAX_TRANSCRIPT_CHARS") or "").strip()
+    if not raw:
+        return HANDOVER_MAX_TRANSCRIPT_CHARS
+    try:
+        return max(2000, int(raw))
+    except ValueError:
+        return HANDOVER_MAX_TRANSCRIPT_CHARS
+
+
+def _merge_max_tokens() -> int:
+    raw = (os.environ.get("MAGNOLIA_HANDOVER_MERGE_MAX_TOKENS") or "").strip()
+    if not raw:
+        return HANDOVER_MERGE_MAX_TOKENS
+    try:
+        return max(1000, int(raw))
+    except ValueError:
+        return HANDOVER_MERGE_MAX_TOKENS
+
+
+def _retry_backoff_s() -> float:
+    """Pause between the two merge attempts.
+
+    The OpenCode Go plan enforces a per-minute token/request budget: a big
+    merge is often followed by HTTP 429 on the next call (2026-12-08). 15 s is
+    the default; a backlog catch-up can set 60 s to clear the minute."""
+    raw = (os.environ.get("MAGNOLIA_HANDOVER_RETRY_BACKOFF_S") or "").strip()
+    if not raw:
+        return 15.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 15.0
+
+
+def _strict_failures() -> bool:
+    """MAGNOLIA_HANDOVER_STRICT=1 restores stop-on-first-failure (the old rule)."""
+    return (os.environ.get("MAGNOLIA_HANDOVER_STRICT") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _write_cursor_record(store: Path, sid: str, record: dict) -> None:
+    d = Path(store) / HANDOVER_CURSORS_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(d / f"{sid}.json", json.dumps(record) + "\n")
+
+
+def _record_merge_failure(store: Path, sid: str, error: str) -> int:
+    """Bump a session's merge-failure counter WITHOUT advancing its cursor.
+
+    The cursor stays put, so no transcript content is lost. Once the counter
+    reaches MAGNOLIA_HANDOVER_MAX_FAILURES the session is quarantined for the
+    run and later sessions are merged (the old code stopped at the first
+    failure forever; 2026-12-02 handover freeze)."""
+    record = _read_cursor_record(store, sid) or {}
+    failures = int(record.get("failures") or 0) + 1
+    record.update({
+        "failures": failures,
+        "last_error": error[:300],
+        "last_attempt": _now_iso(),
+    })
+    _write_cursor_record(store, sid, record)
+    return failures
+
+
+def _record_export_failure(store: Path, sid: str,
+                           error: str = "export returned no transcript") -> int:
+    """Count boots where a session could not be exported at all.
+
+    Some sessions are permanently lost from opencode's storage (no transcript
+    dump, no DB rows). After MAGNOLIA_HANDOVER_MAX_FAILURES they are marked
+    unavailable, skipped, and excluded from the unmerged count — otherwise
+    they keep the staleness banner on forever (observed on 8 July sessions
+    and one December session, 2026-12-08)."""
+    record = _read_cursor_record(store, sid) or {}
+    failures = int(record.get("export_failures") or 0) + 1
+    record.update({
+        "export_failures": failures,
+        "last_export_error": error[:200],
+        "last_attempt": _now_iso(),
+    })
+    if failures >= _max_merge_failures():
+        record["unavailable"] = True
+    _write_cursor_record(store, sid, record)
+    return failures
+
+
+def _count_unmerged(store: Path, sids: list[str] | None = None) -> int:
+    """Mapped sessions (excluding the newest, which may be live) with no
+    successful merge. A cursor record carrying `failures` counts as unmerged."""
+    if sids is None:
+        from compchem_memory.opencode_ingest import _read_mapping_ids
+        try:
+            sids = _read_mapping_ids(Path(store) / "opencode-sessions.jsonl")
+        except Exception:  # noqa: BLE001 - health must never raise
+            return 0
+    if not sids:
+        return 0
+    n = 0
+    for sid in sids[:-1]:
+        record = _read_cursor_record(store, sid)
+        if record is None:
+            n += 1
+        elif record.get("unavailable"):
+            continue
+        elif record.get("failures"):
+            n += 1
+    return n
+
+
+def _write_status(store: Path, *, sids: list[str] | None,
+                  last_error: str | None, merged_this_run: bool) -> None:
+    """Write `.handover-status.json` for the boot step and the staleness banner."""
+    try:
+        store = Path(store)
+        status: dict = {
+            "ts": _now_iso(),
+            "merged_this_run": bool(merged_this_run),
+            "last_error": last_error,
+            "unmerged": _count_unmerged(store, sids),
+            "sessions": len(sids) if sids else None,
+        }
+        state = store / HANDOVER_STATE_FILE
+        try:
+            status["state_mtime"] = datetime.fromtimestamp(
+                state.stat().st_mtime, timezone.utc).isoformat()
+        except OSError:
+            status["state_mtime"] = None
+        atomic_write_text(store / HANDOVER_STATUS_FILE, json.dumps(status) + "\n")
+    except Exception:  # noqa: BLE001 - status is telemetry, never fatal
+        pass
+
+
+def handover_health(project_dir: str) -> dict:
+    """Machine-readable handover freshness: last merge, unmerged count, error."""
+    store = Path(project_dir) / ".magnolia"
+    status: dict = {}
+    try:
+        status = json.loads((store / HANDOVER_STATUS_FILE).read_text())
+    except Exception:  # noqa: BLE001 - absent/corrupt status is not an error
+        status = {}
+    last_merged = None
+    age_days = None
+    state = store / HANDOVER_STATE_FILE
+    try:
+        mtime = datetime.fromtimestamp(state.stat().st_mtime, timezone.utc)
+        last_merged = mtime.isoformat()
+        age_days = (datetime.now(timezone.utc) - mtime).total_seconds() / 86400
+    except OSError:
+        pass
+    unmerged = status.get("unmerged")
+    if not isinstance(unmerged, int) or isinstance(unmerged, bool):
+        unmerged = _count_unmerged(store)
+    stale = unmerged > 0 or (
+        age_days is not None and age_days >= HANDOVER_STALE_AFTER_DAYS)
+    return {
+        "last_merged": last_merged,
+        "age_days": round(age_days, 1) if age_days is not None else None,
+        "unmerged": unmerged,
+        "last_error": status.get("last_error"),
+        "stale": stale,
+    }
+
+
+def _staleness_banner(store: Path) -> str:
+    health = handover_health(str(Path(store).parent))
+    if not health.get("stale"):
+        return ""
+    bits: list[str] = []
+    if health.get("last_merged"):
+        day = str(health["last_merged"])[:10]
+        bits.append(f"last successful merge {day}")
+    if health.get("age_days") is not None:
+        bits.append(f"{health['age_days']:.1f} days ago")
+    if health.get("unmerged"):
+        bits.append(f"{health['unmerged']} session(s) not merged")
+    if health.get("last_error"):
+        bits.append(f"last error: {health['last_error']}")
+    return ("**WARNING — HANDOVER STALE.** " + "; ".join(bits)
+            + ". Treat this recap as history, not current state.")
 
 
 def _skip_export_enabled() -> bool:
@@ -550,6 +751,8 @@ def _should_skip_export(sid: str, record: dict | None,
     any message after the seal — has a newer `updated` and is exported again."""
     if not updates or not latest_sid or sid == latest_sid or not record:
         return False
+    if record.get("unavailable"):
+        return True
     if not record.get("cursor"):
         return False
     sealed = record.get("sealed_at_ms")
@@ -998,6 +1201,7 @@ def generate_handover(
 
     wrote = False
     skipped = 0
+    last_error: str | None = None
     merged_infos: list[tuple[str, str, str]] = []
     for sid in sids:
         record = _read_cursor_record(store, sid)
@@ -1013,7 +1217,12 @@ def generate_handover(
                   file=sys.stderr)
             continue
         if not export:
-            continue                     # export failed — retry this session next boot
+            fails = _record_export_failure(store, sid)
+            if fails >= _max_merge_failures():
+                print(f"[handover] {sid}: no transcript after {fails} boots — "
+                      f"marked unavailable (skipped, not counted as unmerged)",
+                      file=sys.stderr)
+            continue                     # retry this session next boot
         try:
             new_msgs = _messages_after_cursor(export.get("messages") or [], cursor)
             if not new_msgs:
@@ -1029,6 +1238,23 @@ def generate_handover(
             if sid != latest_sid:
                 _write_session_cursor(store, sid, cursor, sealed_at_ms=t0_ms)
             continue
+
+        # Bound the prompt. A session that was the live newest at a previous
+        # merge never gets a seal, so it is re-exported later with everything
+        # that happened since — 3.6 MB dumps / 1.47 MB prompts were observed
+        # (2026-12-08), which the Go endpoint rejected with HTTP 429. Keep the
+        # most recent part: the handover needs outcomes, not the full history.
+        topic = _topic_from_transcript(transcript)   # before truncation
+        max_chars = _max_transcript_chars()
+        if len(transcript) > max_chars:
+            omitted = len(transcript) - max_chars
+            transcript = (
+                f"[... {omitted} characters omitted from the start of this "
+                f"session; the most recent part follows ...]\n"
+                + transcript[-max_chars:])
+            print(f"[handover] {sid}: transcript {omitted} chars over the "
+                  f"{max_chars}-char cap; merging the most recent part",
+                  file=sys.stderr)
 
         user_content = (
             "=== CURRENT HANDOVER (base to update) ===\n"
@@ -1049,40 +1275,66 @@ def generate_handover(
         # as a failed attempt — the cursor stays put so the session is retried
         # instead of half-lost.
         merged = None
+        last_finish: str | None = None
+        merge_max = _merge_max_tokens()
         for _attempt in (1, 2):
             result = llm(
                 HANDOVER_MERGE_PROMPT,
                 user_content,
-                max_tokens=HANDOVER_MERGE_MAX_TOKENS,
+                max_tokens=merge_max,
                 temperature=0.2,
                 disable_thinking=True,
                 return_finish_reason=True,
+                purpose="handover",
             )
             if isinstance(result, tuple):
                 candidate, finish_reason = result
             else:  # injected callable predating the finish-reason kwarg
                 candidate, finish_reason = result, None
+            last_finish = finish_reason
             if (candidate and candidate.strip().startswith("## ")
                     and finish_reason != "length"):
                 merged = candidate
                 break
             if finish_reason == "length":
                 print(f"[handover] merge for {sid} hit max_tokens "
-                      f"({HANDOVER_MERGE_MAX_TOKENS}); output truncated — "
+                      f"({merge_max}); output truncated — "
                       f"not advancing cursor", file=sys.stderr)
+            if _attempt == 1:
+                time.sleep(_retry_backoff_s())
         if merged is None:
-            break        # LLM failed or returned non-handover output — stop; state + cursors for prior sessions stay consistent
+            last_error = (
+                f"merge produced no usable handover "
+                f"(finish_reason={last_finish!r})")
+            failures = _record_merge_failure(store, sid, last_error)
+            print(f"[handover] merge for {sid} failed "
+                  f"({failures}/{_max_merge_failures()} boots): {last_error}",
+                  file=sys.stderr)
+            if failures < _max_merge_failures() or _strict_failures():
+                # Retry this session on the next boot. Stop here so the base
+                # stays consistent and no later session is merged out of order.
+                break
+            print(f"[handover] quarantining {sid} for this run; continuing "
+                  f"with later sessions (cursor not advanced, no content lost)",
+                  file=sys.stderr)
+            continue
 
         merged = _post_merge_validate(merged, base, store, project_dir)
         base = merged.strip()
-        merged_infos.append((sid, _today(), _topic_from_transcript(transcript)))
+        merged_infos.append((sid, _today(), topic))
         header = _handover_header(merged_infos, len(merged_infos))
         atomic_write_text(state_path, header + "\n\n" + base + "\n")
         _write_session_cursor(store, sid, _last_message_id(new_msgs) or cursor,
                               sealed_at_ms=(t0_ms if sid != latest_sid else None))
         wrote = True
+        # Refresh the status after every merge: a long catch-up that is
+        # interrupted still leaves an accurate unmerged count behind.
+        _write_status(store, sids=sids, last_error=last_error,
+                      merged_this_run=True)
 
     if skipped:
         print(f"[handover] skip-export: {skipped}/{len(sids)} drained sessions "
               f"not re-exported", file=sys.stderr)
+    _write_status(store, sids=sids, last_error=last_error,
+                  merged_this_run=wrote)
     return str(state_path) if wrote else None

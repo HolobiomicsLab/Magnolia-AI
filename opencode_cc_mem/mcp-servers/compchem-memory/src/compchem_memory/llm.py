@@ -1,5 +1,5 @@
 """LLM integration: provider-aware (DeepSeek / Anthropic / OpenAI / Kimi /
-OpenRouter / Mistral / Z.ai).
+OpenRouter / Mistral / Z.ai / OpenCode Go / OpenCode CLI).
 
 Magnolia uses the LLM for memory extraction, retrieval re-ranking,
 compaction, and (via the magnolia wrapper) GOAL.md scaffolding. Until
@@ -14,17 +14,19 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
 *derived from the model name* (step 2) and normally never configured.
 
 1. `MAGNOLIA_MEMORY_PROVIDER` (`deepseek`/`anthropic`/`openai`/`kimi`/
-   `openrouter`/`mistral`/`zai`) —
+   `openrouter`/`mistral`/`zai`/`opencode`/`opencode-go`) —
    explicit override, for proxy/OpenAI-compatible endpoints where the model
    name does not identify the vendor. Not part of normal setup.
 2. Model-name prefix: `deepseek-*` → deepseek, `claude*` → anthropic,
    `gpt-*`/`o1-*`/`o3-*`/`o4-*`/`chatgpt*` → openai, `kimi*`/`k3*`/
    `moonshot*` → kimi, `mistral*`/`ministral*`/`magistral*`/`devstral*`/
-   `codestral*`/`pixtral*`/`open-mistral*` → mistral, `glm*` → zai, and any
-   `vendor/model` id → openrouter.
+   `codestral*`/`pixtral*`/`open-mistral*` → mistral, `glm*` → zai,
+   `opencode-go/*` → the OpenCode Go HTTP endpoint, `opencode/*` → the
+   authenticated OpenCode CLI, and any other `vendor/model` id → openrouter.
 3. Autodetect by first key present, in order: `MAGNOLIA_LLM_API_KEY`
    (backward-compat: this was the old hardcoded Anthropic path) →
-   `DEEPSEEK_API_KEY` → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → Kimi
+   `DEEPSEEK_API_KEY` → `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` →
+   `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → Kimi
    (`KIMI_PLAN_MAGNOLIA_API_KEY` / `KIMI_API_KEY`) → `OPENROUTER_API_KEY`
    → `MISTRAL_API_KEY` → Z.ai (`ZHIPU_API_KEY` / `ZAI_API_KEY`). DeepSeek-first is
    intentional: it's the cheapest and the most commonly-configured key in
@@ -43,9 +45,17 @@ The single user-facing knob is `MAGNOLIA_LLM_MODEL` — the provider is
   OpenAI-compatible endpoints where the model name doesn't identify the
   vendor. (Legacy `MAGNOLIA_LLM_PROVIDER` still honored, warns once.)
 - `DEEPSEEK_BASE_URL` / `OPENAI_BASE_URL` / `KIMI_BASE_URL` /
-  `OPENROUTER_BASE_URL` / `MISTRAL_BASE_URL` / `ZAI_BASE_URL` override the API
-  base URL; `/v1` is appended automatically if no `/vN` suffix is present
-  (DeepSeek's docs show both forms).
+  `OPENROUTER_BASE_URL` / `MISTRAL_BASE_URL` / `ZAI_BASE_URL` /
+  `OPENCODE_GO_BASE_URL` override the API base URL; `/v1` is appended
+  automatically if no `/vN` suffix is present (DeepSeek's docs show both forms).
+- `MAGNOLIA_MEMORY_HTTP_TIMEOUT` overrides the HTTP read timeout in seconds.
+  The default scales with `max_tokens` (30 s + 1 s per 40 output tokens,
+  capped at 300 s) — a fixed 60 s cut off the handover's 8000-token rewrite.
+- OpenCode Go uses the OpenAI-compatible endpoint
+  `https://opencode.ai/inference/go/openai/v1` with `OPENCODE_GO_API_KEY`
+  and the required `x-opencode-session` header, which this client adds.
+  If the key is missing, the call falls back to the authenticated OpenCode
+  CLI. `opencode/*` models always use the CLI.
 - Mistral (`https://api.mistral.ai/v1`): a key created in Mistral Studio draws
   on the account's plan, whose monthly usage is shared across Vibe, Studio and
   the API.
@@ -68,6 +78,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,10 +96,12 @@ PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_MISTRAL = "mistral"
 PROVIDER_ZAI = "zai"
 PROVIDER_OPENCODE = "opencode"
+PROVIDER_OPENCODE_GO = "opencode-go"
 
 _VALID_PROVIDERS = {
     PROVIDER_DEEPSEEK, PROVIDER_ANTHROPIC, PROVIDER_OPENAI, PROVIDER_KIMI,
     PROVIDER_OPENROUTER, PROVIDER_MISTRAL, PROVIDER_ZAI, PROVIDER_OPENCODE,
+    PROVIDER_OPENCODE_GO,
 }
 
 _DEFAULT_MODEL = {
@@ -108,6 +121,8 @@ _DEFAULT_MODEL = {
     PROVIDER_ZAI: "glm-5.3-flash",
     # OpenCode CLI login (no separate Python API key; Go plan default).
     PROVIDER_OPENCODE: "opencode-go/deepseek-v4.1-flash",
+    # OpenCode Go plan over its OpenAI-compatible HTTP endpoint (bare id).
+    PROVIDER_OPENCODE_GO: "deepseek-v4.1-flash",
 }
 
 _DEFAULT_BASE = {
@@ -117,6 +132,7 @@ _DEFAULT_BASE = {
     PROVIDER_OPENROUTER: "https://openrouter.ai/api/v1",
     PROVIDER_MISTRAL: "https://api.mistral.ai/v1",
     PROVIDER_ZAI: "https://api.z.ai/api/paas/v4",
+    PROVIDER_OPENCODE_GO: "https://opencode.ai/inference/go/openai/v1",
 }
 
 _BASE_URL_ENV = {
@@ -126,7 +142,12 @@ _BASE_URL_ENV = {
     PROVIDER_OPENROUTER: "OPENROUTER_BASE_URL",
     PROVIDER_MISTRAL: "MISTRAL_BASE_URL",
     PROVIDER_ZAI: "ZAI_BASE_URL",
+    PROVIDER_OPENCODE_GO: "OPENCODE_GO_BASE_URL",
 }
+
+# The Go endpoint requires this header. Any UUID is accepted (verified
+# 2026-11-30: a random UUID returned 200; a non-UUID returned empty content).
+_OPENCODE_GO_SESSION = str(uuid.uuid4())
 
 
 def _explicit_provider() -> str | None:
@@ -150,6 +171,8 @@ def _autodetect_provider() -> str | None:
         return PROVIDER_ANTHROPIC
     if os.environ.get("DEEPSEEK_API_KEY"):
         return PROVIDER_DEEPSEEK
+    if os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY"):
+        return PROVIDER_OPENCODE_GO
     if os.environ.get("ANTHROPIC_API_KEY"):
         return PROVIDER_ANTHROPIC
     if os.environ.get("OPENAI_API_KEY"):
@@ -187,6 +210,10 @@ def _get_api_key(provider: str) -> str | None:
     if provider == PROVIDER_ZAI:
         # ZHIPU_API_KEY is the name OpenCode/models.dev use for Z.ai.
         return os.environ.get("ZHIPU_API_KEY") or os.environ.get("ZAI_API_KEY")
+    if provider == PROVIDER_OPENCODE_GO:
+        # The user's bashrc name first; OPENCODE_API_KEY is the models.dev
+        # env name for the same endpoint.
+        return os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY")
     return None
 
 
@@ -223,10 +250,13 @@ _MODEL_PREFIX_PROVIDERS: tuple[tuple[str, str], ...] = (
 
 def _provider_for_model(model: str) -> str | None:
     m = model.strip().lower()
-    # OpenCode / OpenCode Go models (e.g. opencode-go/deepseek-v4.1-flash or
-    # opencode/deepseek-v4.1-flash-free) run through the user's authenticated
-    # OpenCode CLI rather than OpenRouter.
-    if m.startswith(("opencode-go/", "opencode/")):
+    # OpenCode Go plan over its HTTP endpoint (opencode-go/deepseek-v4.1-flash).
+    # Check it before the CLI prefix and before the generic vendor/model rule.
+    if m.startswith("opencode-go/"):
+        return PROVIDER_OPENCODE_GO
+    # OpenCode Zen / free models run through the user's authenticated
+    # OpenCode CLI (opencode/deepseek-v4.1-flash-free).
+    if m.startswith("opencode/"):
         return PROVIDER_OPENCODE
     # OpenRouter uses vendor/model ids (e.g. deepseek/deepseek-v4.1-flash).
     # Check the slash form BEFORE the plain-vendor prefixes so an OpenRouter
@@ -237,6 +267,17 @@ def _provider_for_model(model: str) -> str | None:
         if m.startswith(prefix):
             return provider
     return None
+
+
+def _strip_provider_prefix(provider: str, model: str) -> str:
+    """The wire model id: ``opencode-go/deepseek-v4.1-flash`` -> ``deepseek-v4.1-flash``.
+
+    Only the HTTP providers need the bare id. The CLI provider (``opencode``)
+    passes the prefixed id to ``opencode run --model`` unchanged."""
+    if provider != PROVIDER_OPENCODE_GO:
+        return model
+    prefix = f"{provider}/"
+    return model[len(prefix):] if model.startswith(prefix) else model
 
 
 def _requested_model() -> str | None:
@@ -273,11 +314,13 @@ def _resolve_call() -> tuple[str | None, str | None]:
     )
     if not provider:
         return None, None
-    return provider, (model or _DEFAULT_MODEL[provider])
+    return provider, _strip_provider_prefix(
+        provider, model or _DEFAULT_MODEL[provider])
 
 
 def _get_model(provider: str) -> str:
-    return _requested_model() or _DEFAULT_MODEL[provider]
+    return _strip_provider_prefix(
+        provider, _requested_model() or _DEFAULT_MODEL[provider])
 
 
 def _get_base_url(provider: str) -> str:
@@ -288,6 +331,23 @@ def _get_base_url(provider: str) -> str:
             base += "/v1"
         return base
     return _DEFAULT_BASE[provider]
+
+
+def _http_timeout(max_tokens: int) -> float:
+    """HTTP read timeout scaled to the requested output size.
+
+    A fixed 60 s cut off the handover's 8000-token whole-state rewrite
+    (2026-12-02: ReadTimeout on every merge attempt). The default is
+    30 s + 1 s per 40 output tokens, capped at 300 s.
+    MAGNOLIA_MEMORY_HTTP_TIMEOUT overrides it, in seconds.
+    """
+    raw = (os.environ.get("MAGNOLIA_MEMORY_HTTP_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            return max(5.0, float(raw))
+        except ValueError:
+            pass
+    return min(300.0, max(60.0, 30.0 + max_tokens / 40.0))
 
 
 @dataclass(frozen=True)
@@ -325,6 +385,7 @@ _PROVIDER_KEYS = {
     PROVIDER_OPENROUTER: ("OPENROUTER_API_KEY",),
     PROVIDER_MISTRAL: ("MISTRAL_API_KEY",),
     PROVIDER_ZAI: ("ZHIPU_API_KEY", "ZAI_API_KEY"),
+    PROVIDER_OPENCODE_GO: ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"),
 }
 
 
@@ -388,7 +449,12 @@ def _critic_route() -> Route | None:
         base = _ANTHROPIC_BASE
     else:
         base = _DEFAULT_BASE[provider]
-    return _route(provider, requested_model or _DEFAULT_MODEL[provider], key, base)
+    return _route(
+        provider,
+        _strip_provider_prefix(provider, requested_model or _DEFAULT_MODEL[provider]),
+        key,
+        base,
+    )
 
 
 def resolve_route(role: Literal["memory", "critic"]) -> Route | None:
@@ -433,6 +499,9 @@ def _route_request(
             "HTTP-Referer": "https://magnolia.local",
             "X-Title": "Magnolia",
         } if route.provider == PROVIDER_OPENROUTER else {}),
+        **({
+            "x-opencode-session": _OPENCODE_GO_SESSION,
+        } if route.provider == PROVIDER_OPENCODE_GO else {}),
     }
     body = {
         "model": route.model, "max_tokens": max_tokens,
@@ -445,7 +514,8 @@ def _route_request(
         body["temperature"] = temperature
     if json_mode:
         body["response_format"] = {"type": "json_object"}
-    if disable_thinking and route.provider in (PROVIDER_DEEPSEEK, PROVIDER_ZAI):
+    if disable_thinking and route.provider in (
+            PROVIDER_DEEPSEEK, PROVIDER_ZAI, PROVIDER_OPENCODE_GO):
         body["thinking"] = {"type": "disabled"}
     return headers, body
 
@@ -492,7 +562,8 @@ def call_route(
         headers, body = _route_request(
             route, system, user, max_tokens, temperature, json_mode, disable_thinking,
         )
-        response = httpx.post(route.url, headers=headers, json=body, timeout=60)
+        response = httpx.post(
+            route.url, headers=headers, json=body, timeout=_http_timeout(max_tokens))
         status = response.status_code
         if status < 200 or status >= 300:
             detail = str(getattr(response, "text", "")).strip()
@@ -521,8 +592,18 @@ def is_llm_available() -> bool:
     p, _ = _resolve_call()
     if p == PROVIDER_OPENCODE:
         return bool(_resolve_opencode_bin())
+    if p == PROVIDER_OPENCODE_GO:
+        # HTTP key first; the authenticated CLI is the documented fallback.
+        return bool(_get_api_key(p) or _resolve_opencode_bin())
     p = _resolve_provider()
     return bool(p and _get_api_key(p))
+
+
+def _scrub_secret(text: str, key: str | None) -> str:
+    """Remove a provider key from an error string before it reaches a log."""
+    if key:
+        text = text.replace(key, "***")
+    return text[:300]
 
 
 def _record_timing(provider: str | None, model: str | None, ms: float,
@@ -559,6 +640,7 @@ def call_llm(
     temperature: float | None = None,
     disable_thinking: bool = False,
     return_finish_reason: bool = False,
+    purpose: str | None = None,
 ) -> str | None | tuple[str | None, str | None]:
     """Call the resolved LLM provider. Returns text on success or None on
     any failure (no provider configured, missing key, network error,
@@ -579,7 +661,7 @@ def call_llm(
     re-routed calls are decomposable after the fact instead of invisible."""
     provider, model = _resolve_call()
     if not provider:
-        _record_timing(None, None, 0, "no_provider")
+        _record_timing(None, None, 0, "no_provider", purpose=purpose)
         return (None, None) if return_finish_reason else None
     if provider == PROVIDER_OPENCODE:
         t0 = time.monotonic()
@@ -587,15 +669,60 @@ def call_llm(
             out, finish, resolved = _call_opencode(model, system_prompt, user_content)
             _record_timing(provider, model, (time.monotonic() - t0) * 1000,
                            "ok" if out else "empty", resolved_model=resolved,
-                           chars=len(out) if out else 0)
+                           chars=len(out) if out else 0, finish_reason=finish,
+                           purpose=purpose, max_tokens=max_tokens,
+                           prompt_chars=len(user_content))
             return (out, finish) if return_finish_reason else out
         except Exception as e:  # noqa: BLE001 - contract: never raise
             _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
-                           error=type(e).__name__)
+                           error=type(e).__name__,
+                           error_detail=_scrub_secret(f"{type(e).__name__}: {e}", None),
+                           purpose=purpose, max_tokens=max_tokens,
+                           prompt_chars=len(user_content))
+            return (None, None) if return_finish_reason else None
+    if provider == PROVIDER_OPENCODE_GO:
+        key = _get_api_key(provider)
+        if key:
+            t0 = time.monotonic()
+            meta: dict = {}
+            try:
+                out, finish, resolved = _call_openai_compat(
+                    provider, key, model, system_prompt, user_content, max_tokens,
+                    temperature, disable_thinking, meta=meta)
+                _record_timing(provider, model, (time.monotonic() - t0) * 1000,
+                               "ok" if out else "empty", resolved_model=resolved,
+                               chars=len(out) if out else 0, finish_reason=finish,
+                               purpose=purpose, max_tokens=max_tokens,
+                               prompt_chars=len(user_content), **meta)
+                return (out, finish) if return_finish_reason else out
+            except Exception as e:  # noqa: BLE001 - contract: never raise
+                _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
+                               error=type(e).__name__,
+                               error_detail=_scrub_secret(f"{type(e).__name__}: {e}", key),
+                               purpose=purpose, max_tokens=max_tokens,
+                               prompt_chars=len(user_content), **meta)
+                return (None, None) if return_finish_reason else None
+        # No Go key: fall back to the authenticated CLI with the prefixed id.
+        cli_model = model if model.startswith("opencode-go/") else f"opencode-go/{model}"
+        t0 = time.monotonic()
+        try:
+            out, finish, resolved = _call_opencode(cli_model, system_prompt, user_content)
+            _record_timing(provider, model, (time.monotonic() - t0) * 1000,
+                           "ok" if out else "empty", resolved_model=resolved,
+                           chars=len(out) if out else 0, finish_reason=finish,
+                           purpose=purpose, fallback="cli", max_tokens=max_tokens,
+                           prompt_chars=len(user_content))
+            return (out, finish) if return_finish_reason else out
+        except Exception as e:  # noqa: BLE001 - contract: never raise
+            _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
+                           error=type(e).__name__,
+                           error_detail=_scrub_secret(f"{type(e).__name__}: {e}", None),
+                           purpose=purpose, fallback="cli", max_tokens=max_tokens,
+                           prompt_chars=len(user_content))
             return (None, None) if return_finish_reason else None
     key = _get_api_key(provider)
     if not key:
-        _record_timing(provider, None, 0, "no_key")
+        _record_timing(provider, None, 0, "no_key", purpose=purpose)
         return (None, None) if return_finish_reason else None
     t0 = time.monotonic()
     try:
@@ -611,11 +738,16 @@ def call_llm(
                 temperature, disable_thinking)
         _record_timing(provider, model, (time.monotonic() - t0) * 1000,
                        "ok" if out else "empty", resolved_model=resolved,
-                       chars=len(out) if out else 0)
+                       chars=len(out) if out else 0, finish_reason=finish,
+                       purpose=purpose, max_tokens=max_tokens,
+                       prompt_chars=len(user_content))
         return (out, finish) if return_finish_reason else out
     except Exception as e:  # noqa: BLE001 - contract: never raise
         _record_timing(provider, model, (time.monotonic() - t0) * 1000, "error",
-                       error=type(e).__name__)
+                       error=type(e).__name__,
+                       error_detail=_scrub_secret(f"{type(e).__name__}: {e}", key),
+                       purpose=purpose, max_tokens=max_tokens,
+                       prompt_chars=len(user_content))
         return (None, None) if return_finish_reason else None
 
 
@@ -789,9 +921,10 @@ def _call_kimi(
 def _call_openai_compat(
     provider: str, key: str, model: str, system_prompt: str, user_content: str, max_tokens: int,
     temperature: float | None = None, disable_thinking: bool = False,
+    meta: dict | None = None,
 ) -> tuple[str | None, str | None, str | None]:
-    """DeepSeek, OpenAI, OpenRouter, Mistral and Z.ai all use the OpenAI chat
-    completions schema."""
+    """DeepSeek, OpenAI, OpenRouter, Mistral, Z.ai and OpenCode Go all use the
+    OpenAI chat completions schema."""
     url = f"{_get_base_url(provider)}/chat/completions"
     body: dict = {
         "model": model,
@@ -803,36 +936,57 @@ def _call_openai_compat(
     }
     if temperature is not None:
         body["temperature"] = temperature
-    # Reasoning models (DeepSeek v4 flash/pro, GLM) can spend their whole budget
-    # on reasoning_content and then return empty content. DeepSeek and Z.ai (GLM) accept the same
-    # thinking-disabled switch; OpenAI proper defines no such field, so the
-    # allowlist avoids 400s on unknown parameters.
+    # Reasoning models (DeepSeek v4 flash/pro, GLM, OpenCode Go) can spend their
+    # whole budget on reasoning_content and then return empty content. DeepSeek,
+    # Z.ai (GLM) and the Go endpoint accept the thinking-disabled switch; OpenAI
+    # proper defines no such field, so the allowlist avoids 400s there.
     _disable_base = _get_base_url(provider)
-    if disable_thinking and (provider in (PROVIDER_DEEPSEEK, PROVIDER_ZAI)
+    if disable_thinking and (provider in (PROVIDER_DEEPSEEK, PROVIDER_ZAI, PROVIDER_OPENCODE_GO)
                              or "z.ai" in _disable_base or "bigmodel" in _disable_base):
         body["thinking"] = {"type": "disabled"}
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    if provider == PROVIDER_OPENCODE_GO:
+        # The Go endpoint requires this header; any UUID is accepted.
+        headers["x-opencode-session"] = _OPENCODE_GO_SESSION
+    if provider == PROVIDER_OPENROUTER:
+        headers["HTTP-Referer"] = os.environ.get(
+            "OPENROUTER_REFERER", "https://magnolia.local"
+        )
+        headers["X-Title"] = os.environ.get("OPENROUTER_TITLE", "Magnolia")
     resp = httpx.post(
         url,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            **({
-                "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "https://magnolia.local"),
-                "X-Title": os.environ.get("OPENROUTER_TITLE", "Magnolia"),
-            } if provider == PROVIDER_OPENROUTER else {}),
-        },
+        headers=headers,
         json=body,
-        timeout=60,
+        timeout=_http_timeout(max_tokens),
     )
+    if meta is not None:
+        status_code = getattr(resp, "status_code", None)
+        if isinstance(status_code, int):
+            meta["status"] = status_code
+    if isinstance(getattr(resp, "status_code", None), int) and resp.status_code >= 400:
+        # Include the provider's error body: a bare "429" hides whether the
+        # cause is rate, quota or request size (2026-12-08 handover 429s).
+        detail = str(getattr(resp, "text", "") or "")[:400]
+        raise RuntimeError(_scrub_secret(
+            f"HTTP {resp.status_code}: {detail}", key))
     resp.raise_for_status()
     data = resp.json()
     resolved = data.get("model")
     choices = data.get("choices") or []
+    if meta is not None:
+        meta["usage"] = data.get("usage")
     if not choices:
         return None, None, resolved
     choice = choices[0]
     msg = choice.get("message") or {}
-    return msg.get("content"), choice.get("finish_reason"), resolved
+    if meta is not None:
+        # Surface reasoning-only replies: completion tokens were spent, but
+        # the visible content is empty.
+        meta["content_chars"] = len(msg.get("content") or "")
+    return (msg.get("content") or None), choice.get("finish_reason"), resolved
 
 
 def call_llm_json(
@@ -843,6 +997,7 @@ def call_llm_json(
     temperature: float | None = None,
     disable_thinking: bool = False,
     return_finish_reason: bool = False,
+    purpose: str | None = None,
 ) -> dict | list | None | tuple[dict | list | None, str | None]:
     """Call LLM and parse JSON from the response. Strips a single
     ```json fenced block if present. Returns None on parse failure.
@@ -853,7 +1008,7 @@ def call_llm_json(
     still parse by luck, so the caller decides whether to trust it."""
     text, finish = call_llm(system_prompt, user_content, max_tokens,
                             temperature=temperature, disable_thinking=disable_thinking,
-                            return_finish_reason=True)
+                            return_finish_reason=True, purpose=purpose)
     if not text:
         return (None, finish) if return_finish_reason else None
     m = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
