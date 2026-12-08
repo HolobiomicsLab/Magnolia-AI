@@ -13,12 +13,24 @@ import {
 } from "./artifacts.js";
 import type { HealthProbeResult, WorkspaceMode } from "./health.js";
 import {
+  artifactInsertText,
+  buildArtifactChatNote,
+  type ArtifactChatInfo,
+  type ArtifactChatNote,
+} from "./chat_context.js";
+import {
+  applyMolViewerCommand,
+  applyMolViewerEvent,
+  atomRefName,
+  emptyMolViewerState,
   measurementLabel,
   molEventChatText,
   validateMolViewCommand,
   validateMolViewEvent,
   vicinityLabel,
+  type MolViewCommand,
   type MolViewEvent,
+  type MolViewerState,
 } from "./mol_view.js";
 import type {
   ActStagingEntryResult,
@@ -225,13 +237,34 @@ export interface WatchPanelProps {
   readonly openExternalUrl?: (url: string) => void;
   readonly copyText?: (text: string) => void;
   readonly insertChatText?: (text: string) => void;
+  /** Attaches a context chip to the chat composer (host shows feedback). */
+  readonly attachChatNote?: (note: ArtifactChatNote) => void;
+  /** Toggles OpenCode Desktop's own terminal pane (host shows feedback). */
+  readonly openTerminal?: () => void;
+  /** Display text of the terminal keybind, e.g. "Ctrl+T"; "" when unbound. */
+  readonly terminalKeybind?: () => string;
+  /** Plugin id used as the origin of attached chat notes. */
+  readonly chatOrigin?: string;
   readonly combineSignals: (
     a?: AbortSignal,
     b?: AbortSignal,
   ) => { readonly signal: AbortSignal; cleanup(): void };
+  /** Window-lifetime per-artifact viewer state (D6 follow-up). */
+  readonly molViewerStates?: Map<string, MolViewerState>;
+  /** Window-lifetime active tab/lane/artifact per server (survives unmounts). */
+  readonly molViewerActive?: Map<
+    string,
+    {
+      readonly viewTab: WatchViewTab;
+      readonly artifactLane: string;
+      readonly selectedArtifactPath: string;
+    }
+  >;
 }
 
-type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
+export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
+
+const GUI_BUILD = "2026-12-08-d6-r7";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -401,7 +434,8 @@ function RefreshIconButton(props: {
 }
 
 export function WatchPanel(props: WatchPanelProps) {
-  const [viewTab, setViewTab] = createSignal<WatchViewTab>("watch");
+  const savedActive = props.molViewerActive?.get(props.serverId);
+  const [viewTab, setViewTab] = createSignal<WatchViewTab>(savedActive?.viewTab ?? "watch");
   const [selectedLane, setSelectedLane] = createSignal<string>("");
   const [selectedGoalId, setSelectedGoalId] = createSignal<string>("");
   const [statusFilter, setStatusFilter] = createSignal<JobStatusFilter>("all");
@@ -422,20 +456,31 @@ export function WatchPanel(props: WatchPanelProps) {
   const [probing, setProbing] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
 
-  const [artifactLane, setArtifactLane] = createSignal("front");
+  const [artifactLane, setArtifactLane] = createSignal(savedActive?.artifactLane ?? "front");
   const [artifactsList, setArtifactsList] = createSignal<ListArtifactsResult | null>(null);
   const [artifactsLoading, setArtifactsLoading] = createSignal(false);
   const [artifactsError, setArtifactsError] = createSignal("");
   const [artifactCategory, setArtifactCategory] = createSignal<"all" | ArtifactCategory>("all");
   const [artifactQuery, setArtifactQuery] = createSignal("");
   const [artifactWorkItem, setArtifactWorkItem] = createSignal("");
-  const [selectedArtifactPath, setSelectedArtifactPath] = createSignal("");
+  const [selectedArtifactPath, setSelectedArtifactPath] = createSignal(
+    savedActive?.selectedArtifactPath ?? "",
+  );
   const [artifactContent, setArtifactContent] = createSignal<ReadArtifactResult | null>(null);
   const [artifactReading, setArtifactReading] = createSignal(false);
   const [molScript, setMolScript] = createSignal("");
   const [molScriptError, setMolScriptError] = createSignal("");
-  const [molStyle, setMolStyle] = createSignal<MolStyleMode>("cartoon");
-  const [molColor, setMolColor] = createSignal<MolColorScheme>("chain");
+  const selectedArtifactKey = (): string =>
+    `${props.serverId}\n${artifactLane()}\n${selectedArtifactPath()}`;
+  const savedViewerState = (): MolViewerState | undefined =>
+    selectedArtifactPath() ? props.molViewerStates?.get(selectedArtifactKey()) : undefined;
+  const initialViewerState = savedViewerState();
+  const [molStyle, setMolStyle] = createSignal<MolStyleMode>(
+    initialViewerState?.styleMode ?? "cartoon",
+  );
+  const [molColor, setMolColor] = createSignal<MolColorScheme>(
+    initialViewerState?.colorScheme ?? "chain",
+  );
   const [showRawArtifact, setShowRawArtifact] = createSignal(false);
   const [artifactListHeight, setArtifactListHeight] = createSignal(170);
   const [artifactListCollapsed, setArtifactListCollapsed] = createSignal(false);
@@ -465,6 +510,14 @@ export function WatchPanel(props: WatchPanelProps) {
   const [previewDraft, setPreviewDraft] = createSignal<PreviewCollegiumDraftResult | null>(null);
   const [ackingInboxId, setAckingInboxId] = createSignal("");
   const [inboxNotice, setInboxNotice] = createSignal("");
+
+  createEffect(() => {
+    props.molViewerActive?.set(props.serverId, {
+      viewTab: viewTab(),
+      artifactLane: artifactLane(),
+      selectedArtifactPath: selectedArtifactPath(),
+    });
+  });
 
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
@@ -565,17 +618,6 @@ export function WatchPanel(props: WatchPanelProps) {
     setSelectedArtifactPath(entry.relPath);
     setShowRawArtifact(false);
     setArtifactReading(true);
-
-    if (isStructureArtifact(entry.ext, entry.category)) {
-      const fmt = inferMolFormat(entry.ext || entry.relPath);
-      if (fmt === "sdf" || fmt === "mol" || fmt === "mol2" || fmt === "xyz") {
-        setMolStyle("ball_stick");
-        setMolColor("element");
-      } else {
-        setMolStyle("cartoon");
-        setMolColor("chain");
-      }
-    }
 
     try {
       const [doc] = await Promise.all([
@@ -925,6 +967,48 @@ export function WatchPanel(props: WatchPanelProps) {
       ok: true,
       text: "Copied H1 terminal command to clipboard. Run it in an interactive terminal.",
     });
+  };
+
+  const copyAndOpenTerminal = (command: string) => {
+    copyCollegiumCommand(command);
+    props.openTerminal?.();
+  };
+
+  const terminalTitle = (): string => {
+    const key = props.terminalKeybind?.() ?? "";
+    return key
+      ? `Toggle OpenCode's terminal pane (${key})`
+      : "Toggle OpenCode's terminal pane";
+  };
+
+  // Selected artifact as chat context. Lane and size come from the list entry
+  // when present, else from the loaded document.
+  const selectedArtifactChatInfo = (): ArtifactChatInfo | null => {
+    const relPath = selectedArtifactPath();
+    if (!relPath) return null;
+    const entry = artifactsList()?.artifacts.find((a) => a.relPath === relPath);
+    const loaded = artifactContent();
+    const loadedMatch = loaded && loaded.relPath === relPath ? loaded : null;
+    return {
+      lane: loadedMatch?.lane || artifactsList()?.lane || artifactLane() || "front",
+      laneRoot: artifactsList()?.laneRoot ?? "",
+      relPath,
+      name: entry?.name || loadedMatch?.name || relPath.split("/").pop() || relPath,
+      category: entry?.category || loadedMatch?.category || "data",
+      sizeBytes: entry?.sizeBytes ?? loadedMatch?.sizeBytes ?? 0,
+    };
+  };
+
+  const addArtifactToChat = () => {
+    const info = selectedArtifactChatInfo();
+    if (!info || typeof props.attachChatNote !== "function") return;
+    props.attachChatNote(buildArtifactChatNote(info, props.chatOrigin || "magnolia.desktop"));
+  };
+
+  const insertArtifactPath = () => {
+    const info = selectedArtifactChatInfo();
+    if (!info || typeof props.insertChatText !== "function") return;
+    props.insertChatText(artifactInsertText(info));
   };
 
   const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
@@ -1510,6 +1594,25 @@ export function WatchPanel(props: WatchPanelProps) {
           </span>
         </div>
         <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
+          <Show when={typeof props.openTerminal === "function"}>
+            <button
+              type="button"
+              aria-label="Toggle terminal"
+              onClick={() => props.openTerminal?.()}
+              style={{
+                padding: "2px 6px",
+                "border-radius": "4px",
+                "font-size": "10.5px",
+                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                background: "transparent",
+                color: "inherit",
+                cursor: "pointer",
+              }}
+              title={terminalTitle()}
+            >
+              Terminal
+            </button>
+          </Show>
           <button
             type="button"
             onClick={() => setAutoPoll((v) => !v)}
@@ -2337,15 +2440,110 @@ export function WatchPanel(props: WatchPanelProps) {
           const doc = () => artifactContent();
           // D6: interactive viewer state (picks/measurements from the sandboxed
           // iframe) and declarative commands from magnolia_view_structure.
-          const [molEvents, setMolEvents] = createSignal<readonly MolViewEvent[]>([]);
+          const [molEvents, setMolEvents] = createSignal<readonly MolViewEvent[]>(
+            savedViewerState()?.events ?? [],
+          );
+          const [molOverlays, setMolOverlays] = createSignal<readonly MolViewCommand[]>(
+            savedViewerState()?.overlays ?? [],
+          );
+          // Incremented when the artifact's saved state is loaded. The srcdoc
+          // memo reads it so a switch rebuilds with the NEW overlays even when
+          // style/color are unchanged; measurements do not bump it.
+          const [molViewerEpoch, setMolViewerEpoch] = createSignal(0);
           let molFrame: HTMLIFrameElement | undefined;
           let molPollInFlight = false;
+
+          const currentViewerState = (): MolViewerState => ({
+            styleMode: molStyle(),
+            colorScheme: molColor(),
+            overlays: molOverlays(),
+            events: molEvents(),
+          });
+
+          const saveViewerState = (patch: Partial<MolViewerState>) => {
+            const map = props.molViewerStates;
+            if (!map || !selectedArtifactPath()) return;
+            const key = selectedArtifactKey();
+            const prev = map.get(key) ?? currentViewerState();
+            map.set(key, { ...prev, ...patch });
+          };
+
+          // Remove one chip (and its drawing) without clearing the rest.
+          const removeMolEvent = (index: number) => {
+            const ev = molEvents()[index];
+            if (!ev) return;
+            const pickIndex = ev.type === "pick" ? ev.atom.index : -1;
+            // For a pick, remove every duplicate chip for the same atom.
+            const nextEvents = molEvents().filter(
+              (e, i) =>
+                i !== index &&
+                !(
+                  ev.type === "pick" &&
+                  e.type === "pick" &&
+                  e.atom.index === pickIndex
+                ),
+            );
+            const nextOverlays = [...molOverlays()];
+            const removeLast = (pred: (c: MolViewCommand) => boolean) => {
+              for (let i = nextOverlays.length - 1; i >= 0; i -= 1) {
+                if (pred(nextOverlays[i])) {
+                  nextOverlays.splice(i, 1);
+                  return;
+                }
+              }
+            };
+            if (ev.type === "measurement") {
+              removeLast(
+                (c) =>
+                  c.kind === "measure" &&
+                  c.mode === ev.mode &&
+                  c.value === ev.value &&
+                  c.unit === ev.unit &&
+                  c.atoms.length === ev.atoms.length &&
+                  c.atoms.every((a, i) => a.index === ev.atoms[i].index),
+              );
+            } else if (ev.type === "vicinity") {
+              removeLast(
+                (c) =>
+                  c.kind === "vicinity" &&
+                  c.vicinity.resi === ev.vicinity.resi &&
+                  c.vicinity.chain === ev.vicinity.chain &&
+                  c.vicinity.radius === ev.vicinity.radius,
+              );
+            } else if (ev.type === "pick") {
+              // Remove every stored select for this atom, including duplicates
+              // saved before picking became a toggle.
+              for (let i = nextOverlays.length - 1; i >= 0; i -= 1) {
+                const c = nextOverlays[i];
+                if (c.kind === "select" && c.atom.index === ev.atom.index) {
+                  nextOverlays.splice(i, 1);
+                }
+              }
+            }
+            setMolEvents(nextEvents);
+            setMolOverlays(nextOverlays);
+            saveViewerState({ events: nextEvents, overlays: nextOverlays });
+            if (ev.type === "pick") {
+              // Remove the atom's label/highlight in place (no black flash).
+              molFrame?.contentWindow?.postMessage(
+                {
+                  source: "magnolia.mol.host",
+                  command: { kind: "deselect", atom: ev.atom },
+                },
+                "*",
+              );
+            } else {
+              // Measurements/vicinities have no per-shape remove command;
+              // rebuild from the remaining overlays.
+              setMolViewerEpoch((n) => n + 1);
+            }
+          };
 
           const molEventLabel = (ev: MolViewEvent): string => {
             if (ev.type === "measurement") return measurementLabel(ev);
             if (ev.type === "vicinity") return vicinityLabel(ev);
             if (ev.type === "pick") {
-              return `Picked ${ev.atom.chain || "-"}:${ev.atom.resi} ${ev.atom.atom}`;
+              return `Picked ${atomRefName(ev.atom)}`;
             }
             return "Cleared measurements and labels";
           };
@@ -2354,19 +2552,60 @@ export function WatchPanel(props: WatchPanelProps) {
             if (!molFrame || ev.source !== molFrame.contentWindow) return;
             const parsed = validateMolViewEvent(ev.data);
             if (!parsed) return;
-            setMolEvents((prev) => [...prev.slice(-5), parsed]);
+            // Persist the chip and the replayable overlay (select/measure/vicinity).
+            const before = molEvents().length;
+            const next = applyMolViewerEvent(currentViewerState(), parsed);
+            setMolEvents(next.events);
+            setMolOverlays(next.overlays);
+            saveViewerState({ events: next.events, overlays: next.overlays });
+            if (parsed.type === "pick" && next.events.length < before) {
+              // Second click on the same atom: remove its label/highlight in
+              // place; no viewer reload, so the frame does not flash black.
+              molFrame?.contentWindow?.postMessage(
+                {
+                  source: "magnolia.mol.host",
+                  command: { kind: "deselect", atom: parsed.atom },
+                },
+                "*",
+              );
+            }
           };
           window.addEventListener("message", onMolMessage);
 
           createEffect(() => {
-            // Reset per-structure viewer state when another artifact opens.
-            selectedArtifactPath();
+            // Load the persisted state when another artifact (or lane) opens.
+            // The map itself is not reactive; the path/lane signals are.
+            // With no saved state, keep the old format-aware defaults.
+            const rel = selectedArtifactPath();
+            const state = savedViewerState();
+            if (state) {
+              setMolStyle(state.styleMode);
+              setMolColor(state.colorScheme);
+              setMolOverlays(state.overlays);
+              setMolEvents(state.events);
+              setMolViewerEpoch((n) => n + 1);
+              return;
+            }
+            const small = ["sdf", "mol", "mol2", "xyz"].includes(inferMolFormat(rel));
+            const style: MolStyleMode = small ? "ball_stick" : "cartoon";
+            const color: MolColorScheme = small ? "element" : "chain";
+            setMolStyle(style);
+            setMolColor(color);
+            setMolOverlays([]);
             setMolEvents([]);
+            setMolViewerEpoch((n) => n + 1);
+            if (rel) {
+              props.molViewerStates?.set(selectedArtifactKey(), {
+                ...emptyMolViewerState(),
+                styleMode: style,
+                colorScheme: color,
+              });
+            }
           });
 
           const molCommandTimer = setInterval(() => {
             if (molPollInFlight) return;
-            if (!molSrcDoc() || typeof props.bridge.pollMolViewCommands !== "function") return;
+            if (typeof props.bridge.pollMolViewCommands !== "function") return;
             molPollInFlight = true;
             void props.bridge
               .pollMolViewCommands({ serverId: props.serverId })
@@ -2374,18 +2613,25 @@ export function WatchPanel(props: WatchPanelProps) {
                 for (const raw of res.commands) {
                   const cmd = validateMolViewCommand(raw);
                   if (!cmd) continue;
+                  const next = applyMolViewerCommand(currentViewerState(), cmd);
+                  setMolOverlays(next.overlays);
                   if (cmd.kind === "style") {
                     // Style changes need a rebuild (3Dmol style is not patched
                     // in place); every other command goes to the live iframe,
                     // so vicinity/clear no longer reload WebGL or re-emit chips.
-                    setMolStyle(cmd.styleMode);
-                    setMolColor(cmd.colorScheme);
+                    setMolStyle(next.styleMode);
+                    setMolColor(next.colorScheme);
                   } else {
                     molFrame?.contentWindow?.postMessage(
                       { source: "magnolia.mol.host", command: cmd },
                       "*",
                     );
                   }
+                  saveViewerState({
+                    overlays: next.overlays,
+                    styleMode: next.styleMode,
+                    colorScheme: next.colorScheme,
+                  });
                 }
               })
               .catch(() => {})
@@ -2400,6 +2646,7 @@ export function WatchPanel(props: WatchPanelProps) {
           });
 
           const molSrcDoc = createMemo(() => {
+            molViewerEpoch(); // rebuild after the artifact's saved state loads
             const currentDoc = doc();
             const script3dmol = molScript();
             if (!currentDoc || !currentDoc.ok || !script3dmol || !isStructureArtifact(currentDoc.ext, currentDoc.category)) {
@@ -2412,7 +2659,50 @@ export function WatchPanel(props: WatchPanelProps) {
               label: currentDoc.name,
               styleMode: molStyle(),
               colorScheme: molColor(),
+              // Read untracked: adding an overlay must not rebuild the iframe.
+              // A rebuild for style/tab/remount still replays the current list.
+              initialCommands: untrack(() => molOverlays()),
             });
+          });
+
+          const molUnavailableReason = createMemo((): string => {
+            const currentDoc = doc();
+            if (artifactReading()) return "Reading artifact…";
+            if (!currentDoc) return "No artifact selected.";
+            if (!currentDoc.ok) return currentDoc.message || "This artifact could not be read.";
+            if (!molScript()) return molScriptError() || "Loading bundled 3Dmol viewer…";
+            if (!isStructureArtifact(currentDoc.ext, currentDoc.category)) {
+              return `Not a structure file (${currentDoc.ext || "unknown"}). The 3D viewer supports .pdb, .cif, .sdf, .mol2 and .xyz.`;
+            }
+            return "Building the 3D viewer…";
+          });
+
+          // Watch the iframe load event: a blank viewer must say why.
+          const [molReloadToken, setMolReloadToken] = createSignal(0);
+          const [molFrameStatus, setMolFrameStatus] = createSignal<
+            "loading" | "loaded" | "timeout"
+          >("loading");
+          let molLoadTimer: ReturnType<typeof setTimeout> | undefined;
+          const molSrcDocForFrame = createMemo(() => {
+            const html = molSrcDoc();
+            const token = molReloadToken();
+            const epoch = molViewerEpoch();
+            // The epoch is part of the key even when the overlays did not
+            // change: removing an old pick (a chip with no stored select) must
+            // still replace the iframe, or its label stays on screen.
+            return html ? `${html}\n<!-- reload ${token} epoch ${epoch} -->` : html;
+          });
+          createEffect(() => {
+            const html = molSrcDoc();
+            if (!html) return;
+            setMolFrameStatus("loading");
+            if (molLoadTimer) clearTimeout(molLoadTimer);
+            molLoadTimer = setTimeout(() => {
+              setMolFrameStatus((s) => (s === "loaded" ? s : "timeout"));
+            }, 6000);
+          });
+          onCleanup(() => {
+            if (molLoadTimer) clearTimeout(molLoadTimer);
           });
 
           const parsedTable = createMemo(() => {
@@ -2678,7 +2968,37 @@ export function WatchPanel(props: WatchPanelProps) {
                         {doc()?.message || (artifactReading() ? "Reading artifact…" : "")}
                       </span>
                     </div>
-                    <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
+                    <div style={{ display: "flex", gap: "4px", "align-items": "center", "flex-wrap": "wrap" }}>
+                      <Show when={typeof props.attachChatNote === "function"}>
+                        <button
+                          type="button"
+                          aria-label="Add artifact to chat context"
+                          title="Attach this file to the chat as a context chip, so the model knows which file you mean"
+                          onClick={addArtifactToChat}
+                          style={{
+                            padding: "2px 7px",
+                            "border-radius": "4px",
+                            "font-size": "10.5px",
+                            border: "1px solid rgba(37,99,235,0.55)",
+                            background: "rgba(37,99,235,0.12)",
+                            color: "inherit",
+                            cursor: "pointer",
+                          }}
+                        >
+                          + Chat Context
+                        </button>
+                      </Show>
+                      <Show when={typeof props.insertChatText === "function"}>
+                        <button
+                          type="button"
+                          aria-label="Insert artifact path into chat"
+                          title="Insert this file's absolute path into the chat prompt at the cursor"
+                          onClick={insertArtifactPath}
+                          style={sizeBtnStyle}
+                        >
+                          Insert Path
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         style={sizeBtnStyle}
@@ -2744,7 +3064,11 @@ export function WatchPanel(props: WatchPanelProps) {
                             <select
                               aria-label="3Dmol representation style"
                               value={molStyle()}
-                              onChange={(e: Event) => setMolStyle((e.target as HTMLSelectElement).value as MolStyleMode)}
+                              onChange={(e: Event) => {
+                                const mode = (e.target as HTMLSelectElement).value as MolStyleMode;
+                                setMolStyle(mode);
+                                saveViewerState({ styleMode: mode });
+                              }}
                               style={{
                                 padding: "2px 6px",
                                 "font-size": "11px",
@@ -2764,7 +3088,11 @@ export function WatchPanel(props: WatchPanelProps) {
                             <select
                               aria-label="3Dmol color scheme"
                               value={molColor()}
-                              onChange={(e: Event) => setMolColor((e.target as HTMLSelectElement).value as MolColorScheme)}
+                              onChange={(e: Event) => {
+                                const scheme = (e.target as HTMLSelectElement).value as MolColorScheme;
+                                setMolColor(scheme);
+                                saveViewerState({ colorScheme: scheme });
+                              }}
                               style={{
                                 padding: "2px 6px",
                                 "font-size": "11px",
@@ -2790,36 +3118,104 @@ export function WatchPanel(props: WatchPanelProps) {
                             >
                               Sandboxed 3Dmol · Zero IPC · Zero CDN
                             </span>
+                            <span style={{ "font-size": "9.5px", opacity: 0.6, "font-family": "monospace" }}>
+                              {GUI_BUILD}
+                            </span>
                           </div>
                           <Show
                             when={molSrcDoc()}
                             fallback={
-                              <div style={{ "font-size": "11px", color: molScriptError() ? "#dc2626" : "inherit", opacity: 0.85 }}>
-                                {molScriptError() || "Loading bundled 3Dmol viewer…"}
+                              <div style={{ "font-size": "11px", color: molScriptError() ? "#dc2626" : "inherit", opacity: 0.85, padding: "4px" }}>
+                                {molUnavailableReason()}
                               </div>
                             }
                           >
-                            <iframe
-                              ref={(el) => {
-                                molFrame = el;
-                              }}
-                              sandbox="allow-scripts"
-                              srcdoc={molSrcDoc()}
-                              title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
-                              style={{
-                                width: "100%",
-                                height: `${artifactViewerHeight()}px`,
-                                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
-                                "border-radius": "6px",
-                                background: "#11161f",
-                                "pointer-events": draggingResize() ? "none" : "auto",
-                              }}
-                            />
+                            <div style={{ position: "relative" }}>
+                              {/* Keyed: every new document gets a NEW iframe element.
+                                  Re-navigating one iframe that holds a WebGL context left
+                                  OpenCode Desktop (Windows) with a black frame after a
+                                  PDB -> SDF switch, while a first load always rendered. */}
+                              <Show when={molSrcDocForFrame()} keyed>
+                                {(html) => (
+                                  <iframe
+                                    ref={(el) => {
+                                      molFrame = el;
+                                    }}
+                                    onLoad={() => {
+                                      setMolFrameStatus("loaded");
+                                      if (molLoadTimer) clearTimeout(molLoadTimer);
+                                    }}
+                                    sandbox="allow-scripts"
+                                    srcdoc={html}
+                                    title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
+                                    style={{
+                                      width: "100%",
+                                      height: `${artifactViewerHeight()}px`,
+                                      border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                      "border-radius": "6px",
+                                      background: "#11161f",
+                                      "pointer-events": draggingResize() ? "none" : "auto",
+                                    }}
+                                  />
+                                )}
+                              </Show>
+                              <span
+                                style={{
+                                  position: "absolute",
+                                  top: "4px",
+                                  right: "6px",
+                                  "font-size": "9.5px",
+                                  "font-family": "monospace",
+                                  padding: "1px 5px",
+                                  "border-radius": "4px",
+                                  background: "rgba(15,23,42,0.85)",
+                                  color: "#e2e8f0",
+                                  "pointer-events": "none",
+                                }}
+                              >
+                                {molFrameStatus() === "loaded"
+                                  ? `3Dmol ${Math.round(molSrcDoc().length / 1024)} KB`
+                                  : molFrameStatus() === "timeout"
+                                    ? "3Dmol NOT loaded"
+                                    : "3Dmol loading…"}
+                              </span>
+                            </div>
+                          </Show>
+                          <Show when={molFrameStatus() === "timeout"}>
+                            <div style={{ display: "flex", gap: "6px", "align-items": "center", "margin-top": "4px", "font-size": "11px", color: "#dc2626" }}>
+                              <span>
+                                The 3D viewer document did not load ({Math.round(molSrcDoc().length / 1024)} KB).
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setMolReloadToken((n) => n + 1)}
+                                style={{
+                                  padding: "1px 7px",
+                                  "font-size": "10.5px",
+                                  "border-radius": "4px",
+                                  border: "1px solid rgba(220,38,38,0.5)",
+                                  background: "transparent",
+                                  color: "inherit",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                Retry
+                              </button>
+                            </div>
+                          </Show>
+                          <Show when={molFrameStatus() === "loaded"}>
+                            <div style={{ "font-size": "10px", opacity: 0.6, "margin-top": "2px" }}>
+                              3Dmol document {Math.round(molSrcDoc().length / 1024)} KB ·{" "}
+                              {untrack(() => molOverlays().length)} replayed command(s)
+                            </div>
                           </Show>
                           <Show when={molEvents().length > 0}>
-                            <div style={{ display: "flex", "flex-direction": "column", gap: "3px", "margin-top": "5px" }}>
+                            <div style={{ display: "flex", "flex-direction": "column", gap: "3px", "margin-top": "5px", "max-height": "150px", "overflow-y": "auto", "overscroll-behavior": "contain", "padding-right": "4px" }}>
+                              <div style={{ "font-size": "10px", opacity: 0.65 }}>
+                                Selected / measured ({molEvents().length})
+                              </div>
                               <For each={molEvents()}>
-                                {(ev) => (
+                                {(ev, i) => (
                                   <div style={{ display: "flex", "align-items": "center", gap: "6px", "font-size": "11px", "flex-wrap": "wrap" }}>
                                     <span style={{ color: "#fbbf24", "font-family": "monospace" }}>
                                       {molEventLabel(ev)}
@@ -2847,6 +3243,23 @@ export function WatchPanel(props: WatchPanelProps) {
                                         </button>
                                       )}
                                     </Show>
+                                    <button
+                                      type="button"
+                                      aria-label="Remove this selection"
+                                      title="Remove this selection from the list and the viewer"
+                                      onClick={() => removeMolEvent(i())}
+                                      style={{
+                                        "font-size": "10.5px",
+                                        padding: "1px 6px",
+                                        "border-radius": "4px",
+                                        border: "1px solid rgba(220,38,38,0.45)",
+                                        background: "transparent",
+                                        color: "#dc2626",
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      ×
+                                    </button>
                                   </div>
                                 )}
                               </For>
@@ -3155,6 +3568,15 @@ export function WatchPanel(props: WatchPanelProps) {
                             >
                               Copy Command
                             </props.ui.Button>
+                            <Show when={typeof props.openTerminal === "function"}>
+                              <props.ui.Button
+                                size="small"
+                                variant="neutral"
+                                onClick={() => copyAndOpenTerminal(pd().command)}
+                              >
+                                Copy &amp; Open Terminal
+                              </props.ui.Button>
+                            </Show>
                           </Show>
                         </div>
                         <div style={{ "font-size": "10px", opacity: 0.75 }}>

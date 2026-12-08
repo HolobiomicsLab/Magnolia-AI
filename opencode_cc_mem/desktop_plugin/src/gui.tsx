@@ -2,6 +2,13 @@ import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { Command, Panel, Plugin, Slot, type PanelTab } from "@opencode/plugin/gui";
 import bundled3DmolScript from "../assets/3Dmol-min.js?raw";
 import {
+  attachChatNoteVia,
+  insertChatTextVia,
+  terminalKeybindText,
+  toggleTerminalVia,
+  type ArtifactChatNote,
+} from "./chat_context.js";
+import {
   buildTargetCommand,
   resolveEndpointMode,
   runCommandSpec,
@@ -55,10 +62,11 @@ import {
   type PreviewCollegiumDraftResult,
   type ReadNotebookEntryResult,
 } from "./notebook.js";
-import { WatchPanel } from "./watch_panel.js";
+import { WatchPanel, type WatchViewTab } from "./watch_panel.js";
 import {
   buildMolViewTailSpec,
   parseMolViewTailStdout,
+  type MolViewerState,
 } from "./mol_view.js";
 
 const WATCH_TAB_ID = "watch";
@@ -292,6 +300,7 @@ export default Plugin.define({
       "command.openWatch": "Open Magnolia Watch Panel",
       "panel.title": "Magnolia Watch",
       "health.refresh": "Refresh subsystem health",
+      "terminal.toggle": "Toggle terminal",
     },
   },
 
@@ -1091,6 +1100,14 @@ export default Plugin.define({
       false,
     );
 
+    // D6 follow-up: window-lifetime viewer state. WatchPanel can unmount when
+    // the Terminal pane or a side panel opens; these maps outlive it.
+    const molViewerStates = new Map<string, MolViewerState>();
+    const molViewerActive = new Map<
+      string,
+      { viewTab: WatchViewTab; artifactLane: string; selectedArtifactPath: string }
+    >();
+
     const [health, setHealth] = createSignal<
       (HealthProbeResult & { readonly directory?: string }) | null
     >(null);
@@ -1256,6 +1273,12 @@ export default Plugin.define({
       ctx.layout.open(`${ctx.id}:${WATCH_TAB_ID}`, session);
     };
 
+    // D7: chat context + OpenCode Desktop's own terminal pane. No shell access
+    // is added to this plugin: the user types into the host's terminal.
+    const toggleTerminal = () => void toggleTerminalVia(ctx);
+    const terminalKeybind = () => terminalKeybindText(ctx);
+    const attachChatNote = (note: ArtifactChatNote) => void attachChatNoteVia(ctx, note);
+
     ctx.add(Command, () => ({
       id: "open-watch",
       title: ctx.t("command.openWatch"),
@@ -1271,6 +1294,10 @@ export default Plugin.define({
         const toggle = () =>
           ctx.layout.toggle(`${ctx.id}:${WATCH_TAB_ID}`, input.session);
         const ws = () => workspaceFor(input.session.directory);
+        const terminalTip = () => {
+          const key = terminalKeybind();
+          return key ? `${ctx.t("terminal.toggle")} (${key})` : ctx.t("terminal.toggle");
+        };
         return (
           <div style={{ display: "inline-flex", "align-items": "center", gap: "6px" }}>
             <Show
@@ -1340,6 +1367,15 @@ export default Plugin.define({
                 {ctx.t("badge.title")}
               </ctx.ui.Button>
             </Show>
+            <ctx.ui.Tooltip value={terminalTip()}>
+              <ctx.ui.IconButton
+                icon="terminal"
+                label={ctx.t("terminal.toggle")}
+                size="small"
+                variant="ghost"
+                onClick={toggleTerminal}
+              />
+            </ctx.ui.Tooltip>
           </div>
         );
       },
@@ -1443,11 +1479,14 @@ export default Plugin.define({
             }
           }}
           copyText={(text) => ctx.system?.copy(text)}
-          insertChatText={(text) => {
-            const screen = ctx.screen.current();
-            if (screen) screen.composer.insert(text);
-          }}
+          insertChatText={(text) => void insertChatTextVia(ctx, text)}
+          attachChatNote={attachChatNote}
+          chatOrigin={ctx.id}
+          openTerminal={toggleTerminal}
+          terminalKeybind={terminalKeybind}
           combineSignals={combineSignals}
+          molViewerStates={molViewerStates}
+          molViewerActive={molViewerActive}
         />
       ),
     });

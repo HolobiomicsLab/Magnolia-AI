@@ -449,6 +449,122 @@ test("D6 server plugin tool measures exactly and appends declarative commands", 
   }
 });
 
+test("D6 viewer state folds events and commands into replayable overlays", () => {
+  const empty = mv.emptyMolViewerState();
+  assert.equal(empty.overlays.length, 0);
+
+  const measurement = {
+    type: "measurement",
+    mode: "distance",
+    atoms: [ATOM_A, ATOM_B],
+    value: 5.0,
+    unit: "angstrom",
+  };
+  let state = mv.applyMolViewerEvent(empty, measurement);
+  assert.equal(state.events.length, 1);
+  assert.equal(state.overlays.length, 1);
+  assert.equal(state.overlays[0].kind, "measure");
+  assert.equal(state.overlays[0].value, 5.0);
+
+  const vicinity = {
+    type: "vicinity",
+    vicinity: { resi: 42, chain: "A", radius: 5 },
+    atomCount: 17,
+  };
+  state = mv.applyMolViewerEvent(state, vicinity);
+  assert.equal(state.overlays.length, 2);
+  assert.equal(state.overlays[1].kind, "vicinity");
+
+  const picked = mv.applyMolViewerEvent(state, { type: "pick", atom: ATOM_C });
+  assert.equal(picked.events.length, 3);
+  assert.equal(picked.overlays.length, 3); // pick is a replayable select overlay
+  assert.equal(picked.overlays[2].kind, "select");
+
+  // Picking the same atom again toggles it off.
+  const toggled = mv.applyMolViewerEvent(picked, { type: "pick", atom: ATOM_C });
+  assert.equal(toggled.events.length, 2);
+  assert.equal(toggled.overlays.length, 2);
+  assert.equal(toggled.overlays.some((c) => c.kind === "select"), false);
+
+  const selectCmd = mv.validateMolViewCommand({ kind: "select", atom: ATOM_A });
+  assert.equal(selectCmd.kind, "select");
+  const deselectCmd = mv.validateMolViewCommand({ kind: "deselect", atom: ATOM_A });
+  assert.equal(deselectCmd.kind, "deselect");
+
+  const cleared = mv.applyMolViewerEvent(picked, { type: "cleared" });
+  assert.equal(cleared.events.length, 0);
+  assert.equal(cleared.overlays.length, 0);
+
+  const styled = mv.applyMolViewerCommand(empty, {
+    kind: "style",
+    styleMode: "stick",
+    colorScheme: "element",
+  });
+  assert.equal(styled.styleMode, "stick");
+  assert.equal(styled.colorScheme, "element");
+  assert.equal(styled.overlays.length, 0);
+
+  const withVic = mv.applyMolViewerCommand(styled, {
+    kind: "vicinity",
+    vicinity: { resi: 7, chain: "B", radius: 4 },
+  });
+  assert.equal(withVic.overlays.length, 1);
+  const clearedVic = mv.applyMolViewerCommand(withVic, { kind: "clear_vicinity" });
+  assert.equal(clearedVic.overlays.length, 0);
+});
+
+test("D6 buildSandboxedMolHtml embeds and filters initial commands", () => {
+  const script3dmol = "window.$3Dmol = { createViewer: function(){ return {}; } };";
+  const html = artifacts.buildSandboxedMolHtml({
+    script3dmol,
+    structureText: PDB_LINES.join("\n") + "\nEND\n",
+    format: "pdb",
+    label: "persist.pdb",
+    styleMode: "cartoon",
+    colorScheme: "chain",
+    initialCommands: [
+      {
+        kind: "measure",
+        mode: "distance",
+        atoms: [ATOM_A, ATOM_B],
+        value: 5.0,
+        unit: "angstrom",
+      },
+      { kind: "vicinity", vicinity: { resi: 1, chain: "A", radius: 5 } },
+      { kind: "select", atom: ATOM_A },
+      { kind: "bogus" },
+    ],
+  });
+  assert.ok(html.includes('"initialCommands"'), "initialCommands not embedded");
+  assert.ok(html.includes('"kind":"select"'), "select command not embedded");
+  assert.ok(html.includes("data-initial-commands"), "replay marker missing");
+  assert.ok(html.includes("applyCommand(cfg.initialCommands[ic])"), "replay loop missing");
+  assert.ok(!html.includes('"bogus"'), "invalid command reached the iframe");
+});
+
+test("D6 click handling accepts atoms without a residue (SDF)", () => {
+  const html = artifacts.buildSandboxedMolHtml({
+    script3dmol: "window.$3Dmol = { createViewer: function(){ return {}; } };",
+    structureText: "fake\n  test\n\n  1  0  0  0  0  0  0  0  0  0  0  0\nM  END\n",
+    format: "sdf",
+    label: "ligand.sdf",
+    styleMode: "ball_stick",
+    colorScheme: "element",
+  });
+  assert.ok(
+    html.includes("typeof a.index !== 'number'"),
+    "index-based click guard missing; SDF atoms have no resi",
+  );
+  assert.ok(
+    !html.includes("typeof a.resi !== 'number'"),
+    "residue-only click guard still present",
+  );
+  assert.ok(
+    html.includes("Number.isSafeInteger(a.resi) ? { resi: a.resi } : { index: a.index }"),
+    "SDF select fallback missing",
+  );
+});
+
 test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
   const candidates = [
     process.env.CHROMIUM_BIN,
@@ -485,6 +601,20 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
       styleMode: "cartoon",
       colorScheme: "chain",
       vicinity: { resi: 1, chain: "A", radius: 5 },
+      initialCommands: [
+        { kind: "vicinity", vicinity: { resi: 1, chain: "A", radius: 5 } },
+        {
+          kind: "measure",
+          mode: "distance",
+          atoms: [ATOM_A, ATOM_B],
+          value: 5.0,
+          unit: "angstrom",
+        },
+        { kind: "select", atom: ATOM_A },
+        { kind: "deselect", atom: ATOM_A },
+        // No such residue: the replay must not zoom to an empty selection.
+        { kind: "focus", resi: 9999, chain: "Z" },
+      ],
     });
     const file = join(root, "viewer.html");
     writeFileSync(file, html);
@@ -512,6 +642,10 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
     );
     assert.ok(dom.includes('id="mode-dihedral"'), "toolbar missing");
     assert.ok(dom.includes("vicinity: pick") || dom.includes("click an atom"), "status line missing");
+    assert.ok(
+      dom.includes('data-initial-commands="5"'),
+      "persisted measure + vicinity + select + deselect + unknown-residue focus were not replayed",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

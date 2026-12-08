@@ -729,6 +729,8 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
     ["sidecar", { id: "sidecar", name: "Local", builtin: true, connected: true, compatible: true }],
     ["http://127.0.0.1:4096", { id: "http://127.0.0.1:4096", name: "WSL", builtin: false, connected: false, compatible: true }],
   ]);
+  const runCommands = [];
+  const toasts = [];
   guiMod.default.setup({
     id: "magnolia.desktop",
     options: { repoRoot: REPO_ROOT },
@@ -750,6 +752,15 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
       get: (id) => serverRefs.get(id),
     },
     sessions: { current: () => activeSession },
+    screen: { current: () => undefined },
+    commands: {
+      run: (id) => {
+        runCommands.push(id);
+        return true;
+      },
+    },
+    keybinds: { keybind: () => ["Ctrl", "T"] },
+    toast: { show: (t) => toasts.push(t) },
     layout: { open() {}, toggle() {} },
     main: () => fakeBridge,
     add(kind, entry) {
@@ -785,6 +796,10 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   });
   added[2][1].render({});
   assert.ok(capturedIconButtons.length >= 2);
+  const terminalIcon = capturedIconButtons.find((b) => b.icon === "terminal");
+  assert.ok(terminalIcon);
+  terminalIcon.onClick();
+  assert.deepEqual(runCommands, ["terminal.toggle"]);
 
   // Overlapping refreshHealth: forced second call aborts first and newer response wins.
   activeSession = {

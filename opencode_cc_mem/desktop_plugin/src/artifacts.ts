@@ -4,7 +4,12 @@ import {
   type CommandSpec,
 } from "./bridge.js";
 import { assertIdentifier } from "./watch.js";
-import type { MolPickMode, MolVicinity } from "./mol_view.js";
+import {
+  validateMolViewCommand,
+  type MolPickMode,
+  type MolViewCommand,
+  type MolVicinity,
+} from "./mol_view.js";
 
 export type ArtifactCategory =
   | "structure"
@@ -635,8 +640,14 @@ export function buildSandboxedMolHtml(params: {
   readonly background?: string;
   readonly pickMode?: MolPickMode;
   readonly vicinity?: MolVicinity | null;
+  /** Replayable overlay commands (D6 follow-up): drawn after the initial view. */
+  readonly initialCommands?: readonly MolViewCommand[];
 }): string {
   const safeScript = params.script3dmol.replace(/<\/script/gi, "<\\/script");
+  const initialCommands = (params.initialCommands ?? [])
+    .map((command) => validateMolViewCommand(command))
+    .filter((command): command is MolViewCommand => command !== null)
+    .slice(-32);
   const pickMode: MolPickMode =
     params.pickMode === "distance" ||
     params.pickMode === "angle" ||
@@ -667,6 +678,7 @@ export function buildSandboxedMolHtml(params: {
     background: params.background || "#11161f",
     pickMode,
     vicinity,
+    initialCommands,
   });
 
   return [
@@ -726,9 +738,10 @@ export function buildSandboxedMolHtml(params: {
     "  var vp = document.getElementById('viewport');",
     "  var resetBtn = document.getElementById('reset-btn');",
     "  var statusEl = document.getElementById('status');",
+    "  var replaying = false;",
     "  if (labelEl) labelEl.textContent = cfg.label + ' (' + cfg.format.toUpperCase() + ')';",
     "  function fail(msg){ if (errEl) { errEl.style.display='flex'; errEl.textContent=msg; } }",
-    "  function post(msg){ msg.source = 'magnolia.mol'; if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); }",
+    "  function post(msg){ if (replaying) return; msg.source = 'magnolia.mol'; if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); }",
     "  if (!window.$3Dmol || typeof window.$3Dmol.createViewer !== 'function') {",
     "    fail('3Dmol viewer failed to initialize inside sandbox');",
     "    return;",
@@ -772,8 +785,8 @@ export function buildSandboxedMolHtml(params: {
     "    var picked = [];",
     "    var modeBtns = { select: document.getElementById('mode-select'), distance: document.getElementById('mode-distance'), angle: document.getElementById('mode-angle'), dihedral: document.getElementById('mode-dihedral') };",
     "    function needed(){ return pickMode === 'distance' ? 2 : pickMode === 'angle' ? 3 : pickMode === 'dihedral' ? 4 : 0; }",
-    "    function refName(r){ return (r.chain || '-') + ':' + r.resi + ' ' + r.atom; }",
-    "    function atomRef(a){ return { index: a.index, serial: (typeof a.serial === 'number' ? a.serial : a.index + 1), chain: a.chain || '', resi: a.resi, resn: a.resn || '', atom: a.atom }; }",
+    "    function refName(r){ var where = r.resi ? ((r.chain || '-') + ':' + r.resi) : ('atom #' + r.serial); return where + ' ' + r.atom; }",
+    "    function atomRef(a){ return { index: a.index, serial: (typeof a.serial === 'number' ? a.serial : a.index + 1), chain: (typeof a.chain === 'string' ? a.chain : ''), resi: (Number.isSafeInteger(a.resi) ? a.resi : 0), resn: (typeof a.resn === 'string' && a.resn ? a.resn : (a.elem || '')), atom: (typeof a.atom === 'string' && a.atom ? a.atom : (a.elem || '?')) }; }",
     "    function setStatus(){",
     "      var txt = pickMode === 'select' ? 'click an atom to select it' : pickMode + ': pick ' + needed() + ' atoms (' + picked.length + '/' + needed() + ')';",
     "      if (statusEl) statusEl.textContent = txt;",
@@ -821,13 +834,31 @@ export function buildSandboxedMolHtml(params: {
     "      if (mode === 'angle') return angleVal(c[0], c[1], c[2]);",
     "      return dihedralVal(c[0], c[1], c[2], c[3]);",
     "    }",
+    "    var selectAtoms = {};",
+    "    var selectLabels = {};",
+    "    function applySelectStyle(a){",
+    "      var sel = (Number.isSafeInteger(a.resi) ? { resi: a.resi } : { index: a.index }); if (a.chain) sel.chain = a.chain;",
+    "      viewer.addStyle(sel, { stick: { radius: 0.22, color: '#fbbf24' } });",
+    "    }",
+    "    function drawSelect(a){",
+    "      selectAtoms[a.index] = a;",
+    "      if (selectLabels[a.index]) { viewer.removeLabel(selectLabels[a.index]); delete selectLabels[a.index]; }",
+    "      applySelectStyle(a);",
+    "      selectLabels[a.index] = viewer.addLabel(refName(atomRef(a)), { position: center(a), fontSize: 12, fontColor: '#fbbf24', backgroundColor: '#11161f', backgroundOpacity: 0.7 });",
+    "      viewer.render();",
+    "    }",
+    "    function deselectAtom(a){",
+    "      if (!a || typeof a.index !== 'number') return;",
+    "      if (selectLabels[a.index]) { viewer.removeLabel(selectLabels[a.index]); delete selectLabels[a.index]; }",
+    "      delete selectAtoms[a.index];",
+    "      applyBaseStyle();",
+    "      Object.keys(selectAtoms).forEach(function(k){ applySelectStyle(selectAtoms[k]); });",
+    "      viewer.render();",
+    "    }",
     "    function onAtomClick(a){",
-    "      if (!a || typeof a.resi !== 'number') return;",
+    "      if (!a || typeof a.index !== 'number') return;",
     "      if (pickMode === 'select') {",
-    "        var sel = { resi: a.resi }; if (a.chain) sel.chain = a.chain;",
-    "        viewer.addStyle(sel, { stick: { radius: 0.22, color: '#fbbf24' } });",
-    "        viewer.addLabel(refName(atomRef(a)), { position: center(a), fontSize: 12, fontColor: '#fbbf24', backgroundColor: '#11161f', backgroundOpacity: 0.7 });",
-    "        viewer.render();",
+    "        drawSelect(a);",
     "        post({ type: 'pick', atom: atomRef(a) });",
     "        return;",
     "      }",
@@ -846,17 +877,21 @@ export function buildSandboxedMolHtml(params: {
     "      }",
     "    }",
     "    viewer.setClickable({}, true, function(a){ onAtomClick(a); });",
-    "    function restoreView(){ viewer.removeAllShapes(); viewer.removeAllLabels(); applyBaseStyle(); viewer.render(); }",
+    "    function restoreView(){ viewer.removeAllShapes(); viewer.removeAllLabels(); selectAtoms = {}; selectLabels = {}; applyBaseStyle(); viewer.render(); }",
     "    function applyVicinity(v){",
     "      restoreView();",
     "      var centerSel = { resi: v.resi }; if (v.chain) centerSel.chain = v.chain;",
+    "      var centerAtoms = model.selectedAtoms(centerSel);",
+    "      if (!centerAtoms.length) {",
+    "        // No such residue in this structure (SDF has no residues, or an",
+    "        // overlay replayed from another file): zooming to an empty",
+    "        // selection blanks the camera, so keep the whole view.",
+    "        viewer.zoomTo(); viewer.render(); return;",
+    "      }",
     "      var nearSel = { within: { distance: v.radius, sel: centerSel } };",
     "      viewer.addStyle(nearSel, { stick: { radius: 0.22 } });",
-    "      var centerAtoms = model.selectedAtoms(centerSel);",
     "      var nearAtoms = model.selectedAtoms(nearSel);",
-    "      if (centerAtoms.length) {",
-    "        viewer.addLabel((v.chain || '-') + ':' + v.resi + ' +' + v.radius + 'A', { position: center(centerAtoms[0]), fontSize: 12, fontColor: '#7dd3fc', backgroundColor: '#11161f', backgroundOpacity: 0.7 });",
-    "      }",
+    "      viewer.addLabel((v.chain || '-') + ':' + v.resi + ' +' + v.radius + 'A', { position: center(centerAtoms[0]), fontSize: 12, fontColor: '#7dd3fc', backgroundColor: '#11161f', backgroundOpacity: 0.7 });",
     "      viewer.zoomTo(nearSel); viewer.render();",
     "      post({ type: 'vicinity', vicinity: v, atomCount: Math.max(0, nearAtoms.length - centerAtoms.length) });",
     "    }",
@@ -870,13 +905,11 @@ export function buildSandboxedMolHtml(params: {
     "    });",
     "    var clearBtn = document.getElementById('clear-btn');",
     "    if (clearBtn) clearBtn.addEventListener('click', function(){ picked = []; setStatus(); restoreView(); viewer.zoomTo(); viewer.render(); post({ type: 'cleared' }); });",
-    "    window.addEventListener('message', function(ev){",
-    "      if (ev.source !== window.parent) return;",
-    "      var d = ev.data;",
-    "      if (!d || d.source !== 'magnolia.mol.host' || !d.command) return;",
-    "      var c = d.command;",
+    "    function applyCommand(c){",
     "      if (c.kind === 'pick_mode' && (c.mode === 'select' || c.mode === 'distance' || c.mode === 'angle' || c.mode === 'dihedral')) { setMode(c.mode); }",
-    "      else if (c.kind === 'focus' && Number.isSafeInteger(c.resi)) { var fs = { resi: c.resi }; if (typeof c.chain === 'string' && c.chain) fs.chain = c.chain; viewer.zoomTo(fs); viewer.render(); }",
+    "      else if (c.kind === 'select' && c.atom && typeof c.atom.index === 'number') { var sa = null; for (var si = 0; si < atoms.length; si += 1) { if (atoms[si].index === c.atom.index) { sa = atoms[si]; break; } } if (sa) drawSelect(sa); }",
+    "      else if (c.kind === 'deselect' && c.atom && typeof c.atom.index === 'number') { deselectAtom(c.atom); }",
+    "      else if (c.kind === 'focus' && Number.isSafeInteger(c.resi)) { var fs = { resi: c.resi }; if (typeof c.chain === 'string' && c.chain) fs.chain = c.chain; if (model.selectedAtoms(fs).length) { viewer.zoomTo(fs); } else { viewer.zoomTo(); } viewer.render(); }",
     "      else if (c.kind === 'clear_vicinity') { restoreView(); viewer.zoomTo(); viewer.render(); }",
     "      else if (c.kind === 'vicinity' && c.vicinity && Number.isSafeInteger(c.vicinity.resi) && typeof c.vicinity.radius === 'number' && c.vicinity.radius > 0 && c.vicinity.radius <= 50) { applyVicinity({ resi: c.vicinity.resi, chain: (typeof c.vicinity.chain === 'string' ? c.vicinity.chain : ''), radius: c.vicinity.radius }); }",
     "      else if (c.kind === 'measure' && (c.mode === 'distance' || c.mode === 'angle' || c.mode === 'dihedral') && Array.isArray(c.atoms) && typeof c.value === 'number' && isFinite(c.value)) {",
@@ -889,9 +922,21 @@ export function buildSandboxedMolHtml(params: {
     "        }",
     "        if (coords.length === c.atoms.length && coords.length >= 2 && coords.length <= 4) drawMeasurement(c.mode, c.atoms, coords, c.value);",
     "      }",
+    "    }",
+    "    window.addEventListener('message', function(ev){",
+    "      if (ev.source !== window.parent) return;",
+    "      var d = ev.data;",
+    "      if (!d || d.source !== 'magnolia.mol.host' || !d.command) return;",
+    "      applyCommand(d.command);",
     "    });",
     "    setStatus();",
+    "    replaying = true;",
     "    if (cfg.vicinity) { applyVicinity(cfg.vicinity); } else { viewer.zoomTo(); viewer.render(); }",
+    "    if (Array.isArray(cfg.initialCommands) && cfg.initialCommands.length) {",
+    "      for (var ic = 0; ic < cfg.initialCommands.length; ic += 1) { applyCommand(cfg.initialCommands[ic]); }",
+    "      document.body.setAttribute('data-initial-commands', String(cfg.initialCommands.length));",
+    "    }",
+    "    replaying = false;",
     "    window.addEventListener('resize', function(){ if (viewer) { viewer.resize(); viewer.render(); } });",
     "    if (resetBtn) resetBtn.addEventListener('click', function(){ viewer.zoomTo(); viewer.render(); });",
     "  } catch (e) {",
