@@ -264,7 +264,7 @@ export interface WatchPanelProps {
 
 export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
-const GUI_BUILD = "2026-12-08-d6-r5";
+const GUI_BUILD = "2026-12-08-d6-r6";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -2472,7 +2472,17 @@ export function WatchPanel(props: WatchPanelProps) {
           const removeMolEvent = (index: number) => {
             const ev = molEvents()[index];
             if (!ev) return;
-            const nextEvents = molEvents().filter((_, i) => i !== index);
+            const pickIndex = ev.type === "pick" ? ev.atom.index : -1;
+            // For a pick, remove every duplicate chip for the same atom.
+            const nextEvents = molEvents().filter(
+              (e, i) =>
+                i !== index &&
+                !(
+                  ev.type === "pick" &&
+                  e.type === "pick" &&
+                  e.atom.index === pickIndex
+                ),
+            );
             const nextOverlays = [...molOverlays()];
             const removeLast = (pred: (c: MolViewCommand) => boolean) => {
               for (let i = nextOverlays.length - 1; i >= 0; i -= 1) {
@@ -2501,9 +2511,14 @@ export function WatchPanel(props: WatchPanelProps) {
                   c.vicinity.radius === ev.vicinity.radius,
               );
             } else if (ev.type === "pick") {
-              removeLast(
-                (c) => c.kind === "select" && c.atom.index === ev.atom.index,
-              );
+              // Remove every stored select for this atom, including duplicates
+              // saved before picking became a toggle.
+              for (let i = nextOverlays.length - 1; i >= 0; i -= 1) {
+                const c = nextOverlays[i];
+                if (c.kind === "select" && c.atom.index === ev.atom.index) {
+                  nextOverlays.splice(i, 1);
+                }
+              }
             }
             setMolEvents(nextEvents);
             setMolOverlays(nextOverlays);
@@ -2654,7 +2669,11 @@ export function WatchPanel(props: WatchPanelProps) {
           const molSrcDocForFrame = createMemo(() => {
             const html = molSrcDoc();
             const token = molReloadToken();
-            return token && html ? `${html}\n<!-- reload ${token} -->` : html;
+            const epoch = molViewerEpoch();
+            // The epoch is part of the key even when the overlays did not
+            // change: removing an old pick (a chip with no stored select) must
+            // still replace the iframe, or its label stays on screen.
+            return html ? `${html}\n<!-- reload ${token} epoch ${epoch} -->` : html;
           });
           createEffect(() => {
             const html = molSrcDoc();
