@@ -596,6 +596,8 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
           value: 5.0,
           unit: "angstrom",
         },
+        // No such residue: the replay must not zoom to an empty selection.
+        { kind: "focus", resi: 9999, chain: "Z" },
       ],
     });
     const file = join(root, "viewer.html");
@@ -625,8 +627,8 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
     assert.ok(dom.includes('id="mode-dihedral"'), "toolbar missing");
     assert.ok(dom.includes("vicinity: pick") || dom.includes("click an atom"), "status line missing");
     assert.ok(
-      dom.includes('data-initial-commands="2"'),
-      "persisted measure + vicinity were not replayed",
+      dom.includes('data-initial-commands="3"'),
+      "persisted measure + vicinity + unknown-residue focus were not replayed",
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

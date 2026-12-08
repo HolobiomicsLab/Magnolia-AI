@@ -1,0 +1,25 @@
+3Dmol.js vendored asset
+========================
+
+File:      3Dmol-min.js
+Size:      537792 bytes
+SHA-256:   e5b7daf4264660c6514ce0474e2d7b8dc582fb7186fa5def60b6be553b87ea4a
+Build:     minified webpack bundle. It has the same feature set as the
+           unminified build/3Dmol.js; only names and whitespace are removed.
+Source:    npm package "3dmol" (3Dmol.js, http://3dmol.csb.pitt.edu,
+           https://github.com/3dmol/3Dmol.js)
+License:   BSD-3-Clause, see 3Dmol-min.js.LICENSE.txt
+
+Version:   UNKNOWN. The bundle carries no version marker.
+           It is NOT 3dmol@3.0.0: that release ships a 580,276-byte
+           build/3Dmol-min.js (sha256 a886e24944310cea8111915209efb2c
+           1246e327858a898ad56ac90fccc314053).
+
+Latest known release when this file was written: 3dmol@3.0.0
+(npm dist-tag "latest"). 3.0.0 also ships build/3Dmol.js, the unminified
+build, at 5,858,523 bytes.
+
+To pin a version: replace 3Dmol-min.js and this file from one npm release,
+update the size and hash above, and run the plugin tests
+(node --test tests/*.test.mjs). The suite includes a headless Chromium
+WebGL check of the viewer.
