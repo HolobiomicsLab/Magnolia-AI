@@ -263,7 +263,7 @@ export interface WatchPanelProps {
 
 export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
-const GUI_BUILD = "2026-12-08-d6-r2";
+const GUI_BUILD = "2026-12-08-d6-r3";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -3122,7 +3122,10 @@ export function WatchPanel(props: WatchPanelProps) {
                             </div>
                           </Show>
                           <Show when={molEvents().length > 0}>
-                            <div style={{ display: "flex", "flex-direction": "column", gap: "3px", "margin-top": "5px" }}>
+                            <div style={{ display: "flex", "flex-direction": "column", gap: "3px", "margin-top": "5px", "max-height": "150px", "overflow-y": "auto", "overscroll-behavior": "contain", "padding-right": "4px" }}>
+                              <div style={{ "font-size": "10px", opacity: 0.65 }}>
+                                Selected / measured ({molEvents().length})
+                              </div>
                               <For each={molEvents()}>
                                 {(ev) => (
                                   <div style={{ display: "flex", "align-items": "center", gap: "6px", "font-size": "11px", "flex-wrap": "wrap" }}>
