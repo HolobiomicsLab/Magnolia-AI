@@ -21,6 +21,7 @@ import {
 import {
   applyMolViewerCommand,
   applyMolViewerEvent,
+  atomRefName,
   emptyMolViewerState,
   measurementLabel,
   molEventChatText,
@@ -263,7 +264,7 @@ export interface WatchPanelProps {
 
 export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
-const GUI_BUILD = "2026-12-08-d6-r4";
+const GUI_BUILD = "2026-12-08-d6-r5";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -2499,6 +2500,10 @@ export function WatchPanel(props: WatchPanelProps) {
                   c.vicinity.chain === ev.vicinity.chain &&
                   c.vicinity.radius === ev.vicinity.radius,
               );
+            } else if (ev.type === "pick") {
+              removeLast(
+                (c) => c.kind === "select" && c.atom.index === ev.atom.index,
+              );
             }
             setMolEvents(nextEvents);
             setMolOverlays(nextOverlays);
@@ -2512,7 +2517,7 @@ export function WatchPanel(props: WatchPanelProps) {
             if (ev.type === "measurement") return measurementLabel(ev);
             if (ev.type === "vicinity") return vicinityLabel(ev);
             if (ev.type === "pick") {
-              return `Picked ${ev.atom.chain || "-"}:${ev.atom.resi} ${ev.atom.atom}`;
+              return `Picked ${atomRefName(ev.atom)}`;
             }
             return "Cleared measurements and labels";
           };
@@ -2521,11 +2526,17 @@ export function WatchPanel(props: WatchPanelProps) {
             if (!molFrame || ev.source !== molFrame.contentWindow) return;
             const parsed = validateMolViewEvent(ev.data);
             if (!parsed) return;
-            // Persist the chip and the replayable overlay (measure/vicinity).
+            // Persist the chip and the replayable overlay (select/measure/vicinity).
+            const before = molEvents().length;
             const next = applyMolViewerEvent(currentViewerState(), parsed);
             setMolEvents(next.events);
             setMolOverlays(next.overlays);
             saveViewerState({ events: next.events, overlays: next.overlays });
+            if (parsed.type === "pick" && next.events.length < before) {
+              // Second click on the same atom: rebuild so its highlight/label
+              // disappears; the remaining select overlays are replayed.
+              setMolViewerEpoch((n) => n + 1);
+            }
           };
           window.addEventListener("message", onMolMessage);
 

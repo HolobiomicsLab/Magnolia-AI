@@ -477,7 +477,17 @@ test("D6 viewer state folds events and commands into replayable overlays", () =>
 
   const picked = mv.applyMolViewerEvent(state, { type: "pick", atom: ATOM_C });
   assert.equal(picked.events.length, 3);
-  assert.equal(picked.overlays.length, 2); // picks are chips only
+  assert.equal(picked.overlays.length, 3); // pick is a replayable select overlay
+  assert.equal(picked.overlays[2].kind, "select");
+
+  // Picking the same atom again toggles it off.
+  const toggled = mv.applyMolViewerEvent(picked, { type: "pick", atom: ATOM_C });
+  assert.equal(toggled.events.length, 2);
+  assert.equal(toggled.overlays.length, 2);
+  assert.equal(toggled.overlays.some((c) => c.kind === "select"), false);
+
+  const selectCmd = mv.validateMolViewCommand({ kind: "select", atom: ATOM_A });
+  assert.equal(selectCmd.kind, "select");
 
   const cleared = mv.applyMolViewerEvent(picked, { type: "cleared" });
   assert.equal(cleared.events.length, 0);
@@ -519,10 +529,12 @@ test("D6 buildSandboxedMolHtml embeds and filters initial commands", () => {
         unit: "angstrom",
       },
       { kind: "vicinity", vicinity: { resi: 1, chain: "A", radius: 5 } },
+      { kind: "select", atom: ATOM_A },
       { kind: "bogus" },
     ],
   });
   assert.ok(html.includes('"initialCommands"'), "initialCommands not embedded");
+  assert.ok(html.includes('"kind":"select"'), "select command not embedded");
   assert.ok(html.includes("data-initial-commands"), "replay marker missing");
   assert.ok(html.includes("applyCommand(cfg.initialCommands[ic])"), "replay loop missing");
   assert.ok(!html.includes('"bogus"'), "invalid command reached the iframe");
@@ -596,6 +608,7 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
           value: 5.0,
           unit: "angstrom",
         },
+        { kind: "select", atom: ATOM_A },
         // No such residue: the replay must not zoom to an empty selection.
         { kind: "focus", resi: 9999, chain: "Z" },
       ],
@@ -627,8 +640,8 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
     assert.ok(dom.includes('id="mode-dihedral"'), "toolbar missing");
     assert.ok(dom.includes("vicinity: pick") || dom.includes("click an atom"), "status line missing");
     assert.ok(
-      dom.includes('data-initial-commands="3"'),
-      "persisted measure + vicinity + unknown-residue focus were not replayed",
+      dom.includes('data-initial-commands="4"'),
+      "persisted measure + vicinity + select + unknown-residue focus were not replayed",
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -83,6 +83,7 @@ export type MolViewCommand =
   | { readonly kind: "clear_vicinity" }
   | { readonly kind: "focus"; readonly resi: number; readonly chain: string }
   | { readonly kind: "pick_mode"; readonly mode: MolPickMode }
+  | { readonly kind: "select"; readonly atom: MolAtomRef }
   | {
       readonly kind: "measure";
       readonly mode: MolMeasureMode;
@@ -209,6 +210,10 @@ export function validateMolViewCommand(raw: unknown): MolViewCommand | null {
     if (!MOL_PICK_MODES.includes(raw.mode as MolPickMode)) return null;
     return { kind: "pick_mode", mode: raw.mode as MolPickMode };
   }
+  if (raw.kind === "select") {
+    const atom = parseAtomRef(raw.atom);
+    return atom ? { kind: "select", atom } : null;
+  }
   if (raw.kind === "measure") {
     if (!isMeasureMode(raw.mode)) return null;
     const atoms = parseMeasureAtoms(raw.atoms, raw.mode);
@@ -239,9 +244,9 @@ export function emptyMolViewerState(): MolViewerState {
 /**
  * Fold one validated iframe event into the persisted viewer state.
  *
- * Measurements and vicinities become replayable overlay commands. A `cleared`
- * event resets both overlays and chips. Picks only add a chip (the transient
- * highlight is not replayed).
+ * Measurements and vicinities become replayable overlay commands. A pick
+ * becomes a `select` overlay too, so the atom label survives a redraw; picking
+ * the same atom again removes it (toggle). A `cleared` event resets both.
  */
 export function applyMolViewerEvent(
   state: MolViewerState,
@@ -249,6 +254,28 @@ export function applyMolViewerEvent(
 ): MolViewerState {
   if (event.type === "cleared") {
     return { ...state, overlays: [], events: [] };
+  }
+  if (event.type === "pick") {
+    const existing = state.events.findIndex(
+      (e) => e.type === "pick" && e.atom.index === event.atom.index,
+    );
+    if (existing >= 0) {
+      return {
+        ...state,
+        events: state.events.filter((_, i) => i !== existing),
+        overlays: state.overlays.filter(
+          (c) => !(c.kind === "select" && c.atom.index === event.atom.index),
+        ),
+      };
+    }
+    const selectCommand: MolViewCommand = { kind: "select", atom: event.atom };
+    return {
+      ...state,
+      events: [...state.events, event].slice(-MOL_VIEWER_EVENT_LIMIT),
+      overlays: [...state.overlays, selectCommand].slice(
+        -MOL_VIEWER_OVERLAY_LIMIT,
+      ),
+    };
   }
   const events = [...state.events, event].slice(-MOL_VIEWER_EVENT_LIMIT);
   let overlays = state.overlays;
@@ -302,7 +329,9 @@ export function applyMolViewerCommand(
 }
 
 export function atomRefName(ref: MolAtomRef): string {
-  const where = ref.resi ? `${ref.chain || "-"}:${ref.resi}` : `#${ref.index}`;
+  const where = ref.resi
+    ? `${ref.chain || "-"}:${ref.resi}`
+    : `atom #${ref.serial}`;
   return `${where} ${ref.atom}`;
 }export function measurementLabel(ev: {
   readonly mode: MolMeasureMode;
