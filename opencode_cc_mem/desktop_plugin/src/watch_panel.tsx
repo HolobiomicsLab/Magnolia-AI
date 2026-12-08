@@ -263,7 +263,7 @@ export interface WatchPanelProps {
 
 export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
-const GUI_BUILD = "2026-12-08-d6";
+const GUI_BUILD = "2026-12-08-d6-r2";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -3043,26 +3043,34 @@ export function WatchPanel(props: WatchPanelProps) {
                             }
                           >
                             <div style={{ position: "relative" }}>
-                              <iframe
-                                ref={(el) => {
-                                  molFrame = el;
-                                }}
-                                onLoad={() => {
-                                  setMolFrameStatus("loaded");
-                                  if (molLoadTimer) clearTimeout(molLoadTimer);
-                                }}
-                                sandbox="allow-scripts"
-                                srcdoc={molSrcDocForFrame()}
-                                title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
-                                style={{
-                                  width: "100%",
-                                  height: `${artifactViewerHeight()}px`,
-                                  border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
-                                  "border-radius": "6px",
-                                  background: "#11161f",
-                                  "pointer-events": draggingResize() ? "none" : "auto",
-                                }}
-                              />
+                              {/* Keyed: every new document gets a NEW iframe element.
+                                  Re-navigating one iframe that holds a WebGL context left
+                                  OpenCode Desktop (Windows) with a black frame after a
+                                  PDB -> SDF switch, while a first load always rendered. */}
+                              <Show when={molSrcDocForFrame()} keyed>
+                                {(html) => (
+                                  <iframe
+                                    ref={(el) => {
+                                      molFrame = el;
+                                    }}
+                                    onLoad={() => {
+                                      setMolFrameStatus("loaded");
+                                      if (molLoadTimer) clearTimeout(molLoadTimer);
+                                    }}
+                                    sandbox="allow-scripts"
+                                    srcdoc={html}
+                                    title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
+                                    style={{
+                                      width: "100%",
+                                      height: `${artifactViewerHeight()}px`,
+                                      border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                                      "border-radius": "6px",
+                                      background: "#11161f",
+                                      "pointer-events": draggingResize() ? "none" : "auto",
+                                    }}
+                                  />
+                                )}
+                              </Show>
                               <span
                                 style={{
                                   position: "absolute",
