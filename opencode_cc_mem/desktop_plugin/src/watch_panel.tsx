@@ -2572,6 +2572,42 @@ export function WatchPanel(props: WatchPanelProps) {
             });
           });
 
+          const molUnavailableReason = createMemo((): string => {
+            const currentDoc = doc();
+            if (artifactReading()) return "Reading artifact…";
+            if (!currentDoc) return "No artifact selected.";
+            if (!currentDoc.ok) return currentDoc.message || "This artifact could not be read.";
+            if (!molScript()) return molScriptError() || "Loading bundled 3Dmol viewer…";
+            if (!isStructureArtifact(currentDoc.ext, currentDoc.category)) {
+              return `Not a structure file (${currentDoc.ext || "unknown"}). The 3D viewer supports .pdb, .cif, .sdf, .mol2 and .xyz.`;
+            }
+            return "Building the 3D viewer…";
+          });
+
+          // Watch the iframe load event: a blank viewer must say why.
+          const [molReloadToken, setMolReloadToken] = createSignal(0);
+          const [molFrameStatus, setMolFrameStatus] = createSignal<
+            "loading" | "loaded" | "timeout"
+          >("loading");
+          let molLoadTimer: ReturnType<typeof setTimeout> | undefined;
+          const molSrcDocForFrame = createMemo(() => {
+            const html = molSrcDoc();
+            const token = molReloadToken();
+            return token && html ? `${html}\n<!-- reload ${token} -->` : html;
+          });
+          createEffect(() => {
+            const html = molSrcDoc();
+            if (!html) return;
+            setMolFrameStatus("loading");
+            if (molLoadTimer) clearTimeout(molLoadTimer);
+            molLoadTimer = setTimeout(() => {
+              setMolFrameStatus((s) => (s === "loaded" ? s : "timeout"));
+            }, 6000);
+          });
+          onCleanup(() => {
+            if (molLoadTimer) clearTimeout(molLoadTimer);
+          });
+
           const parsedTable = createMemo(() => {
             const currentDoc = doc();
             if (!currentDoc || !currentDoc.ok || currentDoc.category !== "table") return null;
@@ -2989,8 +3025,8 @@ export function WatchPanel(props: WatchPanelProps) {
                           <Show
                             when={molSrcDoc()}
                             fallback={
-                              <div style={{ "font-size": "11px", color: molScriptError() ? "#dc2626" : "inherit", opacity: 0.85 }}>
-                                {molScriptError() || "Loading bundled 3Dmol viewer…"}
+                              <div style={{ "font-size": "11px", color: molScriptError() ? "#dc2626" : "inherit", opacity: 0.85, padding: "4px" }}>
+                                {molUnavailableReason()}
                               </div>
                             }
                           >
@@ -2998,8 +3034,12 @@ export function WatchPanel(props: WatchPanelProps) {
                               ref={(el) => {
                                 molFrame = el;
                               }}
+                              onLoad={() => {
+                                setMolFrameStatus("loaded");
+                                if (molLoadTimer) clearTimeout(molLoadTimer);
+                              }}
                               sandbox="allow-scripts"
-                              srcdoc={molSrcDoc()}
+                              srcdoc={molSrcDocForFrame()}
                               title={`Sandboxed 3D structure viewer: ${loadedDoc().name}`}
                               style={{
                                 width: "100%",
@@ -3010,6 +3050,34 @@ export function WatchPanel(props: WatchPanelProps) {
                                 "pointer-events": draggingResize() ? "none" : "auto",
                               }}
                             />
+                          </Show>
+                          <Show when={molFrameStatus() === "timeout"}>
+                            <div style={{ display: "flex", gap: "6px", "align-items": "center", "margin-top": "4px", "font-size": "11px", color: "#dc2626" }}>
+                              <span>
+                                The 3D viewer document did not load ({Math.round(molSrcDoc().length / 1024)} KB).
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setMolReloadToken((n) => n + 1)}
+                                style={{
+                                  padding: "1px 7px",
+                                  "font-size": "10.5px",
+                                  "border-radius": "4px",
+                                  border: "1px solid rgba(220,38,38,0.5)",
+                                  background: "transparent",
+                                  color: "inherit",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                Retry
+                              </button>
+                            </div>
+                          </Show>
+                          <Show when={molFrameStatus() === "loaded"}>
+                            <div style={{ "font-size": "10px", opacity: 0.6, "margin-top": "2px" }}>
+                              3Dmol document {Math.round(molSrcDoc().length / 1024)} KB ·{" "}
+                              {untrack(() => molOverlays().length)} replayed command(s)
+                            </div>
                           </Show>
                           <Show when={molEvents().length > 0}>
                             <div style={{ display: "flex", "flex-direction": "column", gap: "3px", "margin-top": "5px" }}>
