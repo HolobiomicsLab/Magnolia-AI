@@ -16,7 +16,7 @@
 #   --project NAME      Project lane (default: front)
 #   --plugin-dir PATH   Desktop plugin directory (default: this repo's desktop_plugin)
 #   --python PATH       Python with router_runner (default: this repo's .venv)
-#   --no-windows-task   On WSL, do not register the Windows logon task
+#   --no-windows-startup  On WSL, do not install the Windows Startup item
 #   --dry-run           Print what would be written; change nothing
 #
 # The service reads ~/.config/magnolia/magnolia-desktop.env (mode 600). The
@@ -56,7 +56,7 @@ while [ $# -gt 0 ]; do
     --project)         PROJECT="$2"; shift 2 ;;
     --plugin-dir)      PLUGIN_DIR="$2"; shift 2 ;;
     --python)          PYTHON_BIN="$2"; shift 2 ;;
-    --no-windows-task) INSTALL_WINDOWS_TASK=0; shift ;;
+    --no-windows-task|--no-windows-startup) INSTALL_WINDOWS_TASK=0; shift ;;
     --dry-run)         DRY_RUN=1; shift ;;
     -h|--help)         usage; exit 0 ;;
     *) die "unknown option: $1" ;;
@@ -106,7 +106,7 @@ write_env_file() {
   {
     echo "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
     echo "LANG=C.UTF-8"
-    echo "OPENCODE_BIN=$HOME/.local/share/magnolia-v2/bin/opencode"
+    echo "OPENCODE_BIN=${OPENCODE_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
     for name in OPENCODE_GO_API_KEY OPENCODE_API_KEY DEEPSEEK_API_KEY; do
       value="$(printenv "$name" 2>/dev/null || true)"
       [ -n "$value" ] || value="$(bashrc_value "$name" || true)"
@@ -197,6 +197,7 @@ install_launchd() {
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/magnolia-desktop.log</string>
   <key>EnvironmentVariables</key><dict>
     <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>OPENCODE_BIN</key><string>${OPENCODE_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}</string>
     $env_xml
   </dict>
 </dict></plist>
