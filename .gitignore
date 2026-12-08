@@ -33,6 +33,7 @@ opencode_cc_mem/softwares/bin/*
 !opencode_cc_mem/softwares/bin/magnolia-campaign
 !opencode_cc_mem/softwares/bin/magnolia-always-on-loops
 !opencode_cc_mem/softwares/bin/magnolia-change-executors
+!opencode_cc_mem/softwares/bin/magnolia-autostart
 !opencode_cc_mem/softwares/bin/tests/
 !opencode_cc_mem/softwares/bin/tests/**
 # caches / logs

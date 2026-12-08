@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# Magnolia Desktop autostart installer.
+#
+# Installs the Magnolia server as a background service:
+#   Linux  : systemd user unit (survives logout with lingering)
+#   macOS  : launchd LaunchAgent (starts at login, restarts on failure)
+#   WSL    : systemd user unit plus a Windows logon task that boots the distro
+#
+# Usage:
+#   magnolia-autostart install   [options]
+#   magnolia-autostart uninstall [options]
+#   magnolia-autostart status    [options]
+#
+# Options:
+#   --repo-root PATH    Magnolia data repository (default: ~/repos/project_magnolia-front)
+#   --project NAME      Project lane (default: front)
+#   --plugin-dir PATH   Desktop plugin directory (default: this repo's desktop_plugin)
+#   --python PATH       Python with router_runner (default: this repo's .venv)
+#   --no-windows-task   On WSL, do not register the Windows logon task
+#   --dry-run           Print what would be written; change nothing
+#
+# The service reads ~/.config/magnolia/magnolia-desktop.env (mode 600). The
+# installer creates it with PATH, OPENCODE_BIN and any API keys it can read
+# from the current environment or ~/.bashrc. Edit that file when keys rotate.
+
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+BIN_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+REPO_ROOT="$(cd "$BIN_DIR/../../.." && pwd)"
+
+DATA_REPO="${MAGNOLIA_DATA_REPO:-$HOME/repos/project_magnolia-front}"
+PROJECT="${MAGNOLIA_DESKTOP_PROJECT:-front}"
+PLUGIN_DIR="$REPO_ROOT/opencode_cc_mem/desktop_plugin"
+PYTHON_BIN="${MAGNOLIA_PYTHON:-$REPO_ROOT/.venv/bin/python3}"
+LAUNCHER="$HOME/.local/bin/magnolia-desktop"
+ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/magnolia/magnolia-desktop.env"
+TASK_NAME="Magnolia Desktop WSL"
+INSTALL_WINDOWS_TASK=1
+DRY_RUN=0
+CMD=""
+
+log()  { printf '[magnolia-autostart] %s\n' "$*"; }
+warn() { printf '[magnolia-autostart] warning: %s\n' "$*" >&2; }
+die()  { printf '[magnolia-autostart] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'
+}
+
+[ $# -gt 0 ] || { usage; exit 2; }
+CMD="$1"; shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo-root)       DATA_REPO="$2"; shift 2 ;;
+    --project)         PROJECT="$2"; shift 2 ;;
+    --plugin-dir)      PLUGIN_DIR="$2"; shift 2 ;;
+    --python)          PYTHON_BIN="$2"; shift 2 ;;
+    --no-windows-task) INSTALL_WINDOWS_TASK=0; shift ;;
+    --dry-run)         DRY_RUN=1; shift ;;
+    -h|--help)         usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+OS="$(uname -s)"
+IS_WSL=0
+if [ "$OS" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null; then
+  IS_WSL=1
+fi
+
+[ -x "$LAUNCHER" ] || LAUNCHER="$REPO_ROOT/opencode_cc_mem/softwares/bin/magnolia-desktop"
+
+check_inputs() {
+  [ -d "$DATA_REPO" ]  || die "data repository not found: $DATA_REPO"
+  [ -d "$PLUGIN_DIR" ] || die "plugin directory not found: $PLUGIN_DIR"
+  [ -x "$PYTHON_BIN" ] || die "python not found: $PYTHON_BIN"
+  [ -x "$LAUNCHER" ]   || die "launcher not found: $LAUNCHER"
+  if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    local branch
+    branch="$(git -C "$REPO_ROOT" branch --show-current || true)"
+    if [ -n "$branch" ] && [ "$branch" != "master" ]; then
+      warn "the plugin comes from branch '$branch', not master; merged code is safer for a boot service"
+    fi
+  fi
+}
+
+bashrc_value() {
+  local name="$1" line value
+  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${name}=" "$HOME/.bashrc" 2>/dev/null | tail -1 || true)"
+  [ -n "$line" ] || return 1
+  value="${line#*=}"
+  value="${value%\"}"; value="${value#\"}"
+  value="${value%\'}"; value="${value#\'}"
+  printf '%s' "$value"
+}
+
+write_env_file() {
+  local dir; dir="$(dirname "$ENV_FILE")"
+  if [ -f "$ENV_FILE" ]; then
+    log "env file exists: $ENV_FILE"
+    return
+  fi
+  local tmp name value
+  tmp="$(mktemp)"
+  {
+    echo "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    echo "LANG=C.UTF-8"
+    echo "OPENCODE_BIN=$HOME/.local/share/magnolia-v2/bin/opencode"
+    for name in OPENCODE_GO_API_KEY OPENCODE_API_KEY DEEPSEEK_API_KEY; do
+      value="$(printenv "$name" 2>/dev/null || true)"
+      [ -n "$value" ] || value="$(bashrc_value "$name" || true)"
+      [ -n "$value" ] && printf '%s=%s\n' "$name" "$value"
+    done
+  } > "$tmp"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRY RUN: would write $ENV_FILE:"
+    sed 's/=.*/=<redacted>/' "$tmp"
+    rm -f "$tmp"
+    return
+  fi
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  install -m 600 "$tmp" "$ENV_FILE"
+  rm -f "$tmp"
+  log "wrote $ENV_FILE (mode 600; edit it when API keys rotate)"
+}
+
+install_systemd() {
+  command -v systemctl >/dev/null 2>&1 || die "systemctl not found; this Linux has no systemd user manager"
+  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local unit="$unit_dir/magnolia-desktop.service"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRY RUN: would write $unit"
+    return
+  fi
+  mkdir -p "$unit_dir"
+  cat > "$unit" <<EOF
+[Unit]
+Description=Magnolia Desktop server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-$ENV_FILE
+ExecStart="$LAUNCHER" --serve --replace --repo-root "$DATA_REPO" --project "$PROJECT" --plugin-dir "$PLUGIN_DIR" --python "$PYTHON_BIN" --allow-nonmaster
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable magnolia-desktop.service
+  systemctl --user restart magnolia-desktop.service
+  if ! loginctl enable-linger "$USER" 2>/dev/null; then
+    warn "could not enable lingering; the service starts after you log in, not at boot"
+  fi
+  log "installed systemd user unit: $unit"
+}
+
+install_launchd() {
+  command -v launchctl >/dev/null 2>&1 || die "launchctl not found; this is not macOS"
+  local plist="$HOME/Library/LaunchAgents/org.magnolia.desktop.plist"
+  local env_xml="" name value
+  for name in OPENCODE_GO_API_KEY OPENCODE_API_KEY DEEPSEEK_API_KEY; do
+    value="$(printenv "$name" 2>/dev/null || true)"
+    [ -n "$value" ] || value="$(bashrc_value "$name" || true)"
+    [ -n "$value" ] && env_xml="$env_xml<key>$name</key><string>$value</string>"
+  done
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRY RUN: would write $plist"
+    return
+  fi
+  mkdir -p "$(dirname "$plist")"
+  cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>org.magnolia.desktop</string>
+  <key>ProgramArguments</key><array>
+    <string>$LAUNCHER</string>
+    <string>--serve</string>
+    <string>--replace</string>
+    <string>--repo-root</string><string>$DATA_REPO</string>
+    <string>--project</string><string>$PROJECT</string>
+    <string>--plugin-dir</string><string>$PLUGIN_DIR</string>
+    <string>--python</string><string>$PYTHON_BIN</string>
+    <string>--allow-nonmaster</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/magnolia-desktop.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/magnolia-desktop.log</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    $env_xml
+  </dict>
+</dict></plist>
+EOF
+  chmod 600 "$plist"
+  plutil -lint "$plist" >/dev/null 2>&1 || die "plist validation failed: $plist"
+  launchctl bootout "gui/$(id -u)/org.magnolia.desktop" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  launchctl enable "gui/$(id -u)/org.magnolia.desktop" 2>/dev/null || true
+  launchctl kickstart -k "gui/$(id -u)/org.magnolia.desktop"
+  log "installed launchd agent: $plist"
+}
+
+install_windows_startup() {
+  command -v cmd.exe >/dev/null 2>&1 || { warn "cmd.exe not available; add the Startup item by hand"; return; }
+  local distro winprofile startup_win startup_unix item
+  distro="$(wsl.exe -l -q 2>/dev/null | tr -d '\0' | tr -d '\r' | awk 'NF{print; exit}')"
+  [ -n "$distro" ] || distro="Ubuntu"
+  winprofile="$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r')"
+  [ -n "$winprofile" ] || { warn "could not resolve the Windows profile path"; return; }
+  startup_win="$winprofile\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+  startup_unix="$(wslpath -u "$startup_win" 2>/dev/null || true)"
+  [ -n "$startup_unix" ] || { warn "could not resolve the Windows Startup folder"; return; }
+  item="$startup_unix/magnolia-wsl-start.cmd"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRY RUN: would write $item"
+    return
+  fi
+  mkdir -p "$startup_unix"
+  cat > "$item" <<EOF
+@echo off
+wsl.exe -d $distro -u $USER -- /bin/true
+EOF
+  log "installed Windows Startup item (no admin needed): $startup_win\\magnolia-wsl-start.cmd"
+}
+
+install_all() {
+  check_inputs
+  write_env_file
+  case "$OS" in
+    Linux)  install_systemd ;;
+    Darwin) install_launchd ;;
+    *)      die "unsupported OS: $OS" ;;
+  esac
+  if [ "$IS_WSL" = 1 ] && [ "$INSTALL_WINDOWS_TASK" = 1 ]; then
+    install_windows_startup
+  fi
+  log "done"
+  sleep 3
+  status_all
+}
+
+uninstall_all() {
+  case "$OS" in
+    Linux)
+      systemctl --user stop magnolia-desktop.service 2>/dev/null || true
+      systemctl --user disable magnolia-desktop.service 2>/dev/null || true
+      rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/magnolia-desktop.service"
+      systemctl --user daemon-reload 2>/dev/null || true
+      log "removed systemd user unit"
+      ;;
+    Darwin)
+      launchctl bootout "gui/$(id -u)/org.magnolia.desktop" 2>/dev/null || true
+      rm -f "$HOME/Library/LaunchAgents/org.magnolia.desktop.plist"
+      log "removed launchd agent"
+      ;;
+  esac
+  if [ "$IS_WSL" = 1 ]; then
+    if command -v cmd.exe >/dev/null 2>&1; then
+      local winprofile startup_win startup_unix
+      winprofile="$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r' || true)"
+      if [ -n "$winprofile" ]; then
+        startup_win="$winprofile\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+        startup_unix="$(wslpath -u "$startup_win" 2>/dev/null || true)"
+        if [ -n "$startup_unix" ] && [ -f "$startup_unix/magnolia-wsl-start.cmd" ]; then
+          rm -f "$startup_unix/magnolia-wsl-start.cmd"
+          log "removed Windows Startup item"
+        fi
+      fi
+    fi
+    command -v schtasks.exe >/dev/null 2>&1 && schtasks.exe /Delete /TN "$TASK_NAME" /F >/dev/null 2>&1 || true
+  fi
+  log "env file left in place: $ENV_FILE"
+}
+
+status_all() {
+  echo "OS:         $OS (WSL=$IS_WSL)"
+  echo "repo:       $REPO_ROOT"
+  echo "plugin:     $PLUGIN_DIR"
+  echo "data repo:  $DATA_REPO"
+  echo "launcher:   $LAUNCHER"
+  echo "env file:   $ENV_FILE"
+  case "$OS" in
+    Linux)
+      printf 'service:    '; systemctl --user is-active magnolia-desktop.service 2>/dev/null || echo "not installed"
+      printf 'enabled:    '; systemctl --user is-enabled magnolia-desktop.service 2>/dev/null || echo "no"
+      printf 'linger:     '; loginctl show-user "$USER" -p Linger 2>/dev/null | cut -d= -f2 || echo "unknown"
+      ;;
+    Darwin)
+      launchctl print "gui/$(id -u)/org.magnolia.desktop" 2>/dev/null | sed -n '1,8p' || echo "launchd agent not loaded"
+      ;;
+  esac
+  printf 'port 4096:  '; ss -ltn 2>/dev/null | awk '$4 ~ /:4096$/ {print "listening"; found=1} END{if(!found) print "not listening"}'
+  if [ "$IS_WSL" = 1 ] && command -v cmd.exe >/dev/null 2>&1; then
+    local winprofile startup_win startup_unix
+    winprofile="$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r' || true)"
+    if [ -n "$winprofile" ]; then
+      startup_win="$winprofile\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+      startup_unix="$(wslpath -u "$startup_win" 2>/dev/null || true)"
+      if [ -n "$startup_unix" ] && [ -f "$startup_unix/magnolia-wsl-start.cmd" ]; then
+        printf 'win start:  installed\n'
+      else
+        printf 'win start:  missing\n'
+      fi
+    fi
+  fi
+}
+
+case "$CMD" in
+  install)   install_all ;;
+  uninstall) uninstall_all ;;
+  status)    status_all ;;
+  *) usage; exit 2 ;;
+esac
