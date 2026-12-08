@@ -13,6 +13,12 @@ import {
 } from "./artifacts.js";
 import type { HealthProbeResult, WorkspaceMode } from "./health.js";
 import {
+  artifactInsertText,
+  buildArtifactChatNote,
+  type ArtifactChatInfo,
+  type ArtifactChatNote,
+} from "./chat_context.js";
+import {
   measurementLabel,
   molEventChatText,
   validateMolViewCommand,
@@ -225,6 +231,14 @@ export interface WatchPanelProps {
   readonly openExternalUrl?: (url: string) => void;
   readonly copyText?: (text: string) => void;
   readonly insertChatText?: (text: string) => void;
+  /** Attaches a context chip to the chat composer (host shows feedback). */
+  readonly attachChatNote?: (note: ArtifactChatNote) => void;
+  /** Toggles OpenCode Desktop's own terminal pane (host shows feedback). */
+  readonly openTerminal?: () => void;
+  /** Display text of the terminal keybind, e.g. "Ctrl+T"; "" when unbound. */
+  readonly terminalKeybind?: () => string;
+  /** Plugin id used as the origin of attached chat notes. */
+  readonly chatOrigin?: string;
   readonly combineSignals: (
     a?: AbortSignal,
     b?: AbortSignal,
@@ -927,6 +941,48 @@ export function WatchPanel(props: WatchPanelProps) {
     });
   };
 
+  const copyAndOpenTerminal = (command: string) => {
+    copyCollegiumCommand(command);
+    props.openTerminal?.();
+  };
+
+  const terminalTitle = (): string => {
+    const key = props.terminalKeybind?.() ?? "";
+    return key
+      ? `Toggle OpenCode's terminal pane (${key})`
+      : "Toggle OpenCode's terminal pane";
+  };
+
+  // Selected artifact as chat context. Lane and size come from the list entry
+  // when present, else from the loaded document.
+  const selectedArtifactChatInfo = (): ArtifactChatInfo | null => {
+    const relPath = selectedArtifactPath();
+    if (!relPath) return null;
+    const entry = artifactsList()?.artifacts.find((a) => a.relPath === relPath);
+    const loaded = artifactContent();
+    const loadedMatch = loaded && loaded.relPath === relPath ? loaded : null;
+    return {
+      lane: loadedMatch?.lane || artifactsList()?.lane || artifactLane() || "front",
+      laneRoot: artifactsList()?.laneRoot ?? "",
+      relPath,
+      name: entry?.name || loadedMatch?.name || relPath.split("/").pop() || relPath,
+      category: entry?.category || loadedMatch?.category || "data",
+      sizeBytes: entry?.sizeBytes ?? loadedMatch?.sizeBytes ?? 0,
+    };
+  };
+
+  const addArtifactToChat = () => {
+    const info = selectedArtifactChatInfo();
+    if (!info || typeof props.attachChatNote !== "function") return;
+    props.attachChatNote(buildArtifactChatNote(info, props.chatOrigin || "magnolia.desktop"));
+  };
+
+  const insertArtifactPath = () => {
+    const info = selectedArtifactChatInfo();
+    if (!info || typeof props.insertChatText !== "function") return;
+    props.insertChatText(artifactInsertText(info));
+  };
+
   const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
     !props.rootSignal.aborted &&
     !controller.signal.aborted &&
@@ -1510,6 +1566,25 @@ export function WatchPanel(props: WatchPanelProps) {
           </span>
         </div>
         <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
+          <Show when={typeof props.openTerminal === "function"}>
+            <button
+              type="button"
+              aria-label="Toggle terminal"
+              onClick={() => props.openTerminal?.()}
+              style={{
+                padding: "2px 6px",
+                "border-radius": "4px",
+                "font-size": "10.5px",
+                border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+                background: "transparent",
+                color: "inherit",
+                cursor: "pointer",
+              }}
+              title={terminalTitle()}
+            >
+              Terminal
+            </button>
+          </Show>
           <button
             type="button"
             onClick={() => setAutoPoll((v) => !v)}
@@ -2678,7 +2753,37 @@ export function WatchPanel(props: WatchPanelProps) {
                         {doc()?.message || (artifactReading() ? "Reading artifact…" : "")}
                       </span>
                     </div>
-                    <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
+                    <div style={{ display: "flex", gap: "4px", "align-items": "center", "flex-wrap": "wrap" }}>
+                      <Show when={typeof props.attachChatNote === "function"}>
+                        <button
+                          type="button"
+                          aria-label="Add artifact to chat context"
+                          title="Attach this file to the chat as a context chip, so the model knows which file you mean"
+                          onClick={addArtifactToChat}
+                          style={{
+                            padding: "2px 7px",
+                            "border-radius": "4px",
+                            "font-size": "10.5px",
+                            border: "1px solid rgba(37,99,235,0.55)",
+                            background: "rgba(37,99,235,0.12)",
+                            color: "inherit",
+                            cursor: "pointer",
+                          }}
+                        >
+                          + Chat Context
+                        </button>
+                      </Show>
+                      <Show when={typeof props.insertChatText === "function"}>
+                        <button
+                          type="button"
+                          aria-label="Insert artifact path into chat"
+                          title="Insert this file's absolute path into the chat prompt at the cursor"
+                          onClick={insertArtifactPath}
+                          style={sizeBtnStyle}
+                        >
+                          Insert Path
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         style={sizeBtnStyle}
@@ -3155,6 +3260,15 @@ export function WatchPanel(props: WatchPanelProps) {
                             >
                               Copy Command
                             </props.ui.Button>
+                            <Show when={typeof props.openTerminal === "function"}>
+                              <props.ui.Button
+                                size="small"
+                                variant="neutral"
+                                onClick={() => copyAndOpenTerminal(pd().command)}
+                              >
+                                Copy &amp; Open Terminal
+                              </props.ui.Button>
+                            </Show>
                           </Show>
                         </div>
                         <div style={{ "font-size": "10px", opacity: 0.75 }}>
