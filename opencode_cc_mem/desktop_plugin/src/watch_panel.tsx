@@ -263,7 +263,7 @@ export interface WatchPanelProps {
 
 export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
-const GUI_BUILD = "2026-12-08-d6-r3";
+const GUI_BUILD = "2026-12-08-d6-r4";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -2467,6 +2467,47 @@ export function WatchPanel(props: WatchPanelProps) {
             map.set(key, { ...prev, ...patch });
           };
 
+          // Remove one chip (and its drawing) without clearing the rest.
+          const removeMolEvent = (index: number) => {
+            const ev = molEvents()[index];
+            if (!ev) return;
+            const nextEvents = molEvents().filter((_, i) => i !== index);
+            const nextOverlays = [...molOverlays()];
+            const removeLast = (pred: (c: MolViewCommand) => boolean) => {
+              for (let i = nextOverlays.length - 1; i >= 0; i -= 1) {
+                if (pred(nextOverlays[i])) {
+                  nextOverlays.splice(i, 1);
+                  return;
+                }
+              }
+            };
+            if (ev.type === "measurement") {
+              removeLast(
+                (c) =>
+                  c.kind === "measure" &&
+                  c.mode === ev.mode &&
+                  c.value === ev.value &&
+                  c.unit === ev.unit &&
+                  c.atoms.length === ev.atoms.length &&
+                  c.atoms.every((a, i) => a.index === ev.atoms[i].index),
+              );
+            } else if (ev.type === "vicinity") {
+              removeLast(
+                (c) =>
+                  c.kind === "vicinity" &&
+                  c.vicinity.resi === ev.vicinity.resi &&
+                  c.vicinity.chain === ev.vicinity.chain &&
+                  c.vicinity.radius === ev.vicinity.radius,
+              );
+            }
+            setMolEvents(nextEvents);
+            setMolOverlays(nextOverlays);
+            saveViewerState({ events: nextEvents, overlays: nextOverlays });
+            // Rebuild from the remaining overlays; this drops the removed
+            // drawing (picks have no overlay, so their highlight also goes).
+            setMolViewerEpoch((n) => n + 1);
+          };
+
           const molEventLabel = (ev: MolViewEvent): string => {
             if (ev.type === "measurement") return measurementLabel(ev);
             if (ev.type === "vicinity") return vicinityLabel(ev);
@@ -3127,7 +3168,7 @@ export function WatchPanel(props: WatchPanelProps) {
                                 Selected / measured ({molEvents().length})
                               </div>
                               <For each={molEvents()}>
-                                {(ev) => (
+                                {(ev, i) => (
                                   <div style={{ display: "flex", "align-items": "center", gap: "6px", "font-size": "11px", "flex-wrap": "wrap" }}>
                                     <span style={{ color: "#fbbf24", "font-family": "monospace" }}>
                                       {molEventLabel(ev)}
@@ -3155,6 +3196,23 @@ export function WatchPanel(props: WatchPanelProps) {
                                         </button>
                                       )}
                                     </Show>
+                                    <button
+                                      type="button"
+                                      aria-label="Remove this selection"
+                                      title="Remove this selection from the list and the viewer"
+                                      onClick={() => removeMolEvent(i())}
+                                      style={{
+                                        "font-size": "10.5px",
+                                        padding: "1px 6px",
+                                        "border-radius": "4px",
+                                        border: "1px solid rgba(220,38,38,0.45)",
+                                        background: "transparent",
+                                        color: "#dc2626",
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      ×
+                                    </button>
                                   </div>
                                 )}
                               </For>
