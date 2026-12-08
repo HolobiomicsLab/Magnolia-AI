@@ -4,7 +4,12 @@ import {
   type CommandSpec,
 } from "./bridge.js";
 import { assertIdentifier } from "./watch.js";
-import type { MolPickMode, MolVicinity } from "./mol_view.js";
+import {
+  validateMolViewCommand,
+  type MolPickMode,
+  type MolViewCommand,
+  type MolVicinity,
+} from "./mol_view.js";
 
 export type ArtifactCategory =
   | "structure"
@@ -635,8 +640,14 @@ export function buildSandboxedMolHtml(params: {
   readonly background?: string;
   readonly pickMode?: MolPickMode;
   readonly vicinity?: MolVicinity | null;
+  /** Replayable overlay commands (D6 follow-up): drawn after the initial view. */
+  readonly initialCommands?: readonly MolViewCommand[];
 }): string {
   const safeScript = params.script3dmol.replace(/<\/script/gi, "<\\/script");
+  const initialCommands = (params.initialCommands ?? [])
+    .map((command) => validateMolViewCommand(command))
+    .filter((command): command is MolViewCommand => command !== null)
+    .slice(-32);
   const pickMode: MolPickMode =
     params.pickMode === "distance" ||
     params.pickMode === "angle" ||
@@ -667,6 +678,7 @@ export function buildSandboxedMolHtml(params: {
     background: params.background || "#11161f",
     pickMode,
     vicinity,
+    initialCommands,
   });
 
   return [
@@ -726,9 +738,10 @@ export function buildSandboxedMolHtml(params: {
     "  var vp = document.getElementById('viewport');",
     "  var resetBtn = document.getElementById('reset-btn');",
     "  var statusEl = document.getElementById('status');",
+    "  var replaying = false;",
     "  if (labelEl) labelEl.textContent = cfg.label + ' (' + cfg.format.toUpperCase() + ')';",
     "  function fail(msg){ if (errEl) { errEl.style.display='flex'; errEl.textContent=msg; } }",
-    "  function post(msg){ msg.source = 'magnolia.mol'; if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); }",
+    "  function post(msg){ if (replaying) return; msg.source = 'magnolia.mol'; if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); }",
     "  if (!window.$3Dmol || typeof window.$3Dmol.createViewer !== 'function') {",
     "    fail('3Dmol viewer failed to initialize inside sandbox');",
     "    return;",
@@ -870,11 +883,7 @@ export function buildSandboxedMolHtml(params: {
     "    });",
     "    var clearBtn = document.getElementById('clear-btn');",
     "    if (clearBtn) clearBtn.addEventListener('click', function(){ picked = []; setStatus(); restoreView(); viewer.zoomTo(); viewer.render(); post({ type: 'cleared' }); });",
-    "    window.addEventListener('message', function(ev){",
-    "      if (ev.source !== window.parent) return;",
-    "      var d = ev.data;",
-    "      if (!d || d.source !== 'magnolia.mol.host' || !d.command) return;",
-    "      var c = d.command;",
+    "    function applyCommand(c){",
     "      if (c.kind === 'pick_mode' && (c.mode === 'select' || c.mode === 'distance' || c.mode === 'angle' || c.mode === 'dihedral')) { setMode(c.mode); }",
     "      else if (c.kind === 'focus' && Number.isSafeInteger(c.resi)) { var fs = { resi: c.resi }; if (typeof c.chain === 'string' && c.chain) fs.chain = c.chain; viewer.zoomTo(fs); viewer.render(); }",
     "      else if (c.kind === 'clear_vicinity') { restoreView(); viewer.zoomTo(); viewer.render(); }",
@@ -889,9 +898,21 @@ export function buildSandboxedMolHtml(params: {
     "        }",
     "        if (coords.length === c.atoms.length && coords.length >= 2 && coords.length <= 4) drawMeasurement(c.mode, c.atoms, coords, c.value);",
     "      }",
+    "    }",
+    "    window.addEventListener('message', function(ev){",
+    "      if (ev.source !== window.parent) return;",
+    "      var d = ev.data;",
+    "      if (!d || d.source !== 'magnolia.mol.host' || !d.command) return;",
+    "      applyCommand(d.command);",
     "    });",
     "    setStatus();",
+    "    replaying = true;",
     "    if (cfg.vicinity) { applyVicinity(cfg.vicinity); } else { viewer.zoomTo(); viewer.render(); }",
+    "    if (Array.isArray(cfg.initialCommands) && cfg.initialCommands.length) {",
+    "      for (var ic = 0; ic < cfg.initialCommands.length; ic += 1) { applyCommand(cfg.initialCommands[ic]); }",
+    "      document.body.setAttribute('data-initial-commands', String(cfg.initialCommands.length));",
+    "    }",
+    "    replaying = false;",
     "    window.addEventListener('resize', function(){ if (viewer) { viewer.resize(); viewer.render(); } });",
     "    if (resetBtn) resetBtn.addEventListener('click', function(){ viewer.zoomTo(); viewer.render(); });",
     "  } catch (e) {",

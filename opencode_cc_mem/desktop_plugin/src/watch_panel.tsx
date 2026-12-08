@@ -19,12 +19,17 @@ import {
   type ArtifactChatNote,
 } from "./chat_context.js";
 import {
+  applyMolViewerCommand,
+  applyMolViewerEvent,
+  emptyMolViewerState,
   measurementLabel,
   molEventChatText,
   validateMolViewCommand,
   validateMolViewEvent,
   vicinityLabel,
+  type MolViewCommand,
   type MolViewEvent,
+  type MolViewerState,
 } from "./mol_view.js";
 import type {
   ActStagingEntryResult,
@@ -243,9 +248,20 @@ export interface WatchPanelProps {
     a?: AbortSignal,
     b?: AbortSignal,
   ) => { readonly signal: AbortSignal; cleanup(): void };
+  /** Window-lifetime per-artifact viewer state (D6 follow-up). */
+  readonly molViewerStates?: Map<string, MolViewerState>;
+  /** Window-lifetime active tab/lane/artifact per server (survives unmounts). */
+  readonly molViewerActive?: Map<
+    string,
+    {
+      readonly viewTab: WatchViewTab;
+      readonly artifactLane: string;
+      readonly selectedArtifactPath: string;
+    }
+  >;
 }
 
-type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
+export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
 
 const cardStyle: Record<string, string | number> = {
   padding: "9px 10px",
@@ -415,7 +431,8 @@ function RefreshIconButton(props: {
 }
 
 export function WatchPanel(props: WatchPanelProps) {
-  const [viewTab, setViewTab] = createSignal<WatchViewTab>("watch");
+  const savedActive = props.molViewerActive?.get(props.serverId);
+  const [viewTab, setViewTab] = createSignal<WatchViewTab>(savedActive?.viewTab ?? "watch");
   const [selectedLane, setSelectedLane] = createSignal<string>("");
   const [selectedGoalId, setSelectedGoalId] = createSignal<string>("");
   const [statusFilter, setStatusFilter] = createSignal<JobStatusFilter>("all");
@@ -436,20 +453,31 @@ export function WatchPanel(props: WatchPanelProps) {
   const [probing, setProbing] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
 
-  const [artifactLane, setArtifactLane] = createSignal("front");
+  const [artifactLane, setArtifactLane] = createSignal(savedActive?.artifactLane ?? "front");
   const [artifactsList, setArtifactsList] = createSignal<ListArtifactsResult | null>(null);
   const [artifactsLoading, setArtifactsLoading] = createSignal(false);
   const [artifactsError, setArtifactsError] = createSignal("");
   const [artifactCategory, setArtifactCategory] = createSignal<"all" | ArtifactCategory>("all");
   const [artifactQuery, setArtifactQuery] = createSignal("");
   const [artifactWorkItem, setArtifactWorkItem] = createSignal("");
-  const [selectedArtifactPath, setSelectedArtifactPath] = createSignal("");
+  const [selectedArtifactPath, setSelectedArtifactPath] = createSignal(
+    savedActive?.selectedArtifactPath ?? "",
+  );
   const [artifactContent, setArtifactContent] = createSignal<ReadArtifactResult | null>(null);
   const [artifactReading, setArtifactReading] = createSignal(false);
   const [molScript, setMolScript] = createSignal("");
   const [molScriptError, setMolScriptError] = createSignal("");
-  const [molStyle, setMolStyle] = createSignal<MolStyleMode>("cartoon");
-  const [molColor, setMolColor] = createSignal<MolColorScheme>("chain");
+  const selectedArtifactKey = (): string =>
+    `${props.serverId}\n${artifactLane()}\n${selectedArtifactPath()}`;
+  const savedViewerState = (): MolViewerState | undefined =>
+    selectedArtifactPath() ? props.molViewerStates?.get(selectedArtifactKey()) : undefined;
+  const initialViewerState = savedViewerState();
+  const [molStyle, setMolStyle] = createSignal<MolStyleMode>(
+    initialViewerState?.styleMode ?? "cartoon",
+  );
+  const [molColor, setMolColor] = createSignal<MolColorScheme>(
+    initialViewerState?.colorScheme ?? "chain",
+  );
   const [showRawArtifact, setShowRawArtifact] = createSignal(false);
   const [artifactListHeight, setArtifactListHeight] = createSignal(170);
   const [artifactListCollapsed, setArtifactListCollapsed] = createSignal(false);
@@ -479,6 +507,14 @@ export function WatchPanel(props: WatchPanelProps) {
   const [previewDraft, setPreviewDraft] = createSignal<PreviewCollegiumDraftResult | null>(null);
   const [ackingInboxId, setAckingInboxId] = createSignal("");
   const [inboxNotice, setInboxNotice] = createSignal("");
+
+  createEffect(() => {
+    props.molViewerActive?.set(props.serverId, {
+      viewTab: viewTab(),
+      artifactLane: artifactLane(),
+      selectedArtifactPath: selectedArtifactPath(),
+    });
+  });
 
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
@@ -579,17 +615,6 @@ export function WatchPanel(props: WatchPanelProps) {
     setSelectedArtifactPath(entry.relPath);
     setShowRawArtifact(false);
     setArtifactReading(true);
-
-    if (isStructureArtifact(entry.ext, entry.category)) {
-      const fmt = inferMolFormat(entry.ext || entry.relPath);
-      if (fmt === "sdf" || fmt === "mol" || fmt === "mol2" || fmt === "xyz") {
-        setMolStyle("ball_stick");
-        setMolColor("element");
-      } else {
-        setMolStyle("cartoon");
-        setMolColor("chain");
-      }
-    }
 
     try {
       const [doc] = await Promise.all([
@@ -2412,9 +2437,29 @@ export function WatchPanel(props: WatchPanelProps) {
           const doc = () => artifactContent();
           // D6: interactive viewer state (picks/measurements from the sandboxed
           // iframe) and declarative commands from magnolia_view_structure.
-          const [molEvents, setMolEvents] = createSignal<readonly MolViewEvent[]>([]);
+          const [molEvents, setMolEvents] = createSignal<readonly MolViewEvent[]>(
+            savedViewerState()?.events ?? [],
+          );
+          const [molOverlays, setMolOverlays] = createSignal<readonly MolViewCommand[]>(
+            savedViewerState()?.overlays ?? [],
+          );
           let molFrame: HTMLIFrameElement | undefined;
           let molPollInFlight = false;
+
+          const currentViewerState = (): MolViewerState => ({
+            styleMode: molStyle(),
+            colorScheme: molColor(),
+            overlays: molOverlays(),
+            events: molEvents(),
+          });
+
+          const saveViewerState = (patch: Partial<MolViewerState>) => {
+            const map = props.molViewerStates;
+            if (!map || !selectedArtifactPath()) return;
+            const key = selectedArtifactKey();
+            const prev = map.get(key) ?? currentViewerState();
+            map.set(key, { ...prev, ...patch });
+          };
 
           const molEventLabel = (ev: MolViewEvent): string => {
             if (ev.type === "measurement") return measurementLabel(ev);
@@ -2429,19 +2474,46 @@ export function WatchPanel(props: WatchPanelProps) {
             if (!molFrame || ev.source !== molFrame.contentWindow) return;
             const parsed = validateMolViewEvent(ev.data);
             if (!parsed) return;
-            setMolEvents((prev) => [...prev.slice(-5), parsed]);
+            // Persist the chip and the replayable overlay (measure/vicinity).
+            const next = applyMolViewerEvent(currentViewerState(), parsed);
+            setMolEvents(next.events);
+            setMolOverlays(next.overlays);
+            saveViewerState({ events: next.events, overlays: next.overlays });
           };
           window.addEventListener("message", onMolMessage);
 
           createEffect(() => {
-            // Reset per-structure viewer state when another artifact opens.
-            selectedArtifactPath();
+            // Load the persisted state when another artifact (or lane) opens.
+            // The map itself is not reactive; the path/lane signals are.
+            // With no saved state, keep the old format-aware defaults.
+            const rel = selectedArtifactPath();
+            const state = savedViewerState();
+            if (state) {
+              setMolStyle(state.styleMode);
+              setMolColor(state.colorScheme);
+              setMolOverlays(state.overlays);
+              setMolEvents(state.events);
+              return;
+            }
+            const small = ["sdf", "mol", "mol2", "xyz"].includes(inferMolFormat(rel));
+            const style: MolStyleMode = small ? "ball_stick" : "cartoon";
+            const color: MolColorScheme = small ? "element" : "chain";
+            setMolStyle(style);
+            setMolColor(color);
+            setMolOverlays([]);
             setMolEvents([]);
+            if (rel) {
+              props.molViewerStates?.set(selectedArtifactKey(), {
+                ...emptyMolViewerState(),
+                styleMode: style,
+                colorScheme: color,
+              });
+            }
           });
 
           const molCommandTimer = setInterval(() => {
             if (molPollInFlight) return;
-            if (!molSrcDoc() || typeof props.bridge.pollMolViewCommands !== "function") return;
+            if (typeof props.bridge.pollMolViewCommands !== "function") return;
             molPollInFlight = true;
             void props.bridge
               .pollMolViewCommands({ serverId: props.serverId })
@@ -2449,18 +2521,25 @@ export function WatchPanel(props: WatchPanelProps) {
                 for (const raw of res.commands) {
                   const cmd = validateMolViewCommand(raw);
                   if (!cmd) continue;
+                  const next = applyMolViewerCommand(currentViewerState(), cmd);
+                  setMolOverlays(next.overlays);
                   if (cmd.kind === "style") {
                     // Style changes need a rebuild (3Dmol style is not patched
                     // in place); every other command goes to the live iframe,
                     // so vicinity/clear no longer reload WebGL or re-emit chips.
-                    setMolStyle(cmd.styleMode);
-                    setMolColor(cmd.colorScheme);
+                    setMolStyle(next.styleMode);
+                    setMolColor(next.colorScheme);
                   } else {
                     molFrame?.contentWindow?.postMessage(
                       { source: "magnolia.mol.host", command: cmd },
                       "*",
                     );
                   }
+                  saveViewerState({
+                    overlays: next.overlays,
+                    styleMode: next.styleMode,
+                    colorScheme: next.colorScheme,
+                  });
                 }
               })
               .catch(() => {})
@@ -2487,6 +2566,9 @@ export function WatchPanel(props: WatchPanelProps) {
               label: currentDoc.name,
               styleMode: molStyle(),
               colorScheme: molColor(),
+              // Read untracked: adding an overlay must not rebuild the iframe.
+              // A rebuild for style/tab/remount still replays the current list.
+              initialCommands: untrack(() => molOverlays()),
             });
           });
 
@@ -2849,7 +2931,11 @@ export function WatchPanel(props: WatchPanelProps) {
                             <select
                               aria-label="3Dmol representation style"
                               value={molStyle()}
-                              onChange={(e: Event) => setMolStyle((e.target as HTMLSelectElement).value as MolStyleMode)}
+                              onChange={(e: Event) => {
+                                const mode = (e.target as HTMLSelectElement).value as MolStyleMode;
+                                setMolStyle(mode);
+                                saveViewerState({ styleMode: mode });
+                              }}
                               style={{
                                 padding: "2px 6px",
                                 "font-size": "11px",
@@ -2869,7 +2955,11 @@ export function WatchPanel(props: WatchPanelProps) {
                             <select
                               aria-label="3Dmol color scheme"
                               value={molColor()}
-                              onChange={(e: Event) => setMolColor((e.target as HTMLSelectElement).value as MolColorScheme)}
+                              onChange={(e: Event) => {
+                                const scheme = (e.target as HTMLSelectElement).value as MolColorScheme;
+                                setMolColor(scheme);
+                                saveViewerState({ colorScheme: scheme });
+                              }}
                               style={{
                                 padding: "2px 6px",
                                 "font-size": "11px",

@@ -221,12 +221,90 @@ export function validateMolViewCommand(raw: unknown): MolViewCommand | null {
   return null;
 }
 
+/** Per-artifact viewer state that survives WatchPanel unmounts (D6 follow-up). */
+export interface MolViewerState {
+  readonly styleMode: MolStyleMode;
+  readonly colorScheme: MolColorScheme;
+  readonly overlays: readonly MolViewCommand[];
+  readonly events: readonly MolViewEvent[];
+}
+
+export const MOL_VIEWER_OVERLAY_LIMIT = 32;
+export const MOL_VIEWER_EVENT_LIMIT = 8;
+
+export function emptyMolViewerState(): MolViewerState {
+  return { styleMode: "cartoon", colorScheme: "chain", overlays: [], events: [] };
+}
+
+/**
+ * Fold one validated iframe event into the persisted viewer state.
+ *
+ * Measurements and vicinities become replayable overlay commands. A `cleared`
+ * event resets both overlays and chips. Picks only add a chip (the transient
+ * highlight is not replayed).
+ */
+export function applyMolViewerEvent(
+  state: MolViewerState,
+  event: MolViewEvent,
+): MolViewerState {
+  if (event.type === "cleared") {
+    return { ...state, overlays: [], events: [] };
+  }
+  const events = [...state.events, event].slice(-MOL_VIEWER_EVENT_LIMIT);
+  let overlays = state.overlays;
+  if (event.type === "measurement") {
+    const command: MolViewCommand = {
+      kind: "measure",
+      mode: event.mode,
+      atoms: event.atoms,
+      value: event.value,
+      unit: event.unit,
+    };
+    overlays = [...overlays, command].slice(-MOL_VIEWER_OVERLAY_LIMIT);
+  } else if (event.type === "vicinity") {
+    const command: MolViewCommand = {
+      kind: "vicinity",
+      vicinity: event.vicinity,
+    };
+    overlays = [...overlays, command].slice(-MOL_VIEWER_OVERLAY_LIMIT);
+  }
+  return { ...state, overlays, events };
+}
+
+/**
+ * Fold one validated tool/host command into the persisted viewer state.
+ *
+ * Style commands update the base style. `clear_vicinity` removes stored
+ * vicinity overlays. Everything else (measure / vicinity / focus / pick_mode)
+ * is an ordered overlay command replayed when the iframe is rebuilt.
+ */
+export function applyMolViewerCommand(
+  state: MolViewerState,
+  command: MolViewCommand,
+): MolViewerState {
+  if (command.kind === "style") {
+    return {
+      ...state,
+      styleMode: command.styleMode,
+      colorScheme: command.colorScheme,
+    };
+  }
+  if (command.kind === "clear_vicinity") {
+    return {
+      ...state,
+      overlays: state.overlays.filter((c) => c.kind !== "vicinity"),
+    };
+  }
+  return {
+    ...state,
+    overlays: [...state.overlays, command].slice(-MOL_VIEWER_OVERLAY_LIMIT),
+  };
+}
+
 export function atomRefName(ref: MolAtomRef): string {
   const chain = ref.chain || "-";
   return `${chain}:${ref.resi} ${ref.atom}`;
-}
-
-export function measurementLabel(ev: {
+}export function measurementLabel(ev: {
   readonly mode: MolMeasureMode;
   readonly atoms: readonly MolAtomRef[];
   readonly value: number;

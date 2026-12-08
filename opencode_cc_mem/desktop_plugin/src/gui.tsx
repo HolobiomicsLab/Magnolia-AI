@@ -62,10 +62,11 @@ import {
   type PreviewCollegiumDraftResult,
   type ReadNotebookEntryResult,
 } from "./notebook.js";
-import { WatchPanel } from "./watch_panel.js";
+import { WatchPanel, type WatchViewTab } from "./watch_panel.js";
 import {
   buildMolViewTailSpec,
   parseMolViewTailStdout,
+  type MolViewerState,
 } from "./mol_view.js";
 
 const WATCH_TAB_ID = "watch";
@@ -1099,6 +1100,14 @@ export default Plugin.define({
       false,
     );
 
+    // D6 follow-up: window-lifetime viewer state. WatchPanel can unmount when
+    // the Terminal pane or a side panel opens; these maps outlive it.
+    const molViewerStates = new Map<string, MolViewerState>();
+    const molViewerActive = new Map<
+      string,
+      { viewTab: WatchViewTab; artifactLane: string; selectedArtifactPath: string }
+    >();
+
     const [health, setHealth] = createSignal<
       (HealthProbeResult & { readonly directory?: string }) | null
     >(null);
@@ -1476,6 +1485,8 @@ export default Plugin.define({
           openTerminal={toggleTerminal}
           terminalKeybind={terminalKeybind}
           combineSignals={combineSignals}
+          molViewerStates={molViewerStates}
+          molViewerActive={molViewerActive}
         />
       ),
     });

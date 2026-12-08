@@ -449,6 +449,85 @@ test("D6 server plugin tool measures exactly and appends declarative commands", 
   }
 });
 
+test("D6 viewer state folds events and commands into replayable overlays", () => {
+  const empty = mv.emptyMolViewerState();
+  assert.equal(empty.overlays.length, 0);
+
+  const measurement = {
+    type: "measurement",
+    mode: "distance",
+    atoms: [ATOM_A, ATOM_B],
+    value: 5.0,
+    unit: "angstrom",
+  };
+  let state = mv.applyMolViewerEvent(empty, measurement);
+  assert.equal(state.events.length, 1);
+  assert.equal(state.overlays.length, 1);
+  assert.equal(state.overlays[0].kind, "measure");
+  assert.equal(state.overlays[0].value, 5.0);
+
+  const vicinity = {
+    type: "vicinity",
+    vicinity: { resi: 42, chain: "A", radius: 5 },
+    atomCount: 17,
+  };
+  state = mv.applyMolViewerEvent(state, vicinity);
+  assert.equal(state.overlays.length, 2);
+  assert.equal(state.overlays[1].kind, "vicinity");
+
+  const picked = mv.applyMolViewerEvent(state, { type: "pick", atom: ATOM_C });
+  assert.equal(picked.events.length, 3);
+  assert.equal(picked.overlays.length, 2); // picks are chips only
+
+  const cleared = mv.applyMolViewerEvent(picked, { type: "cleared" });
+  assert.equal(cleared.events.length, 0);
+  assert.equal(cleared.overlays.length, 0);
+
+  const styled = mv.applyMolViewerCommand(empty, {
+    kind: "style",
+    styleMode: "stick",
+    colorScheme: "element",
+  });
+  assert.equal(styled.styleMode, "stick");
+  assert.equal(styled.colorScheme, "element");
+  assert.equal(styled.overlays.length, 0);
+
+  const withVic = mv.applyMolViewerCommand(styled, {
+    kind: "vicinity",
+    vicinity: { resi: 7, chain: "B", radius: 4 },
+  });
+  assert.equal(withVic.overlays.length, 1);
+  const clearedVic = mv.applyMolViewerCommand(withVic, { kind: "clear_vicinity" });
+  assert.equal(clearedVic.overlays.length, 0);
+});
+
+test("D6 buildSandboxedMolHtml embeds and filters initial commands", () => {
+  const script3dmol = "window.$3Dmol = { createViewer: function(){ return {}; } };";
+  const html = artifacts.buildSandboxedMolHtml({
+    script3dmol,
+    structureText: PDB_LINES.join("\n") + "\nEND\n",
+    format: "pdb",
+    label: "persist.pdb",
+    styleMode: "cartoon",
+    colorScheme: "chain",
+    initialCommands: [
+      {
+        kind: "measure",
+        mode: "distance",
+        atoms: [ATOM_A, ATOM_B],
+        value: 5.0,
+        unit: "angstrom",
+      },
+      { kind: "vicinity", vicinity: { resi: 1, chain: "A", radius: 5 } },
+      { kind: "bogus" },
+    ],
+  });
+  assert.ok(html.includes('"initialCommands"'), "initialCommands not embedded");
+  assert.ok(html.includes("data-initial-commands"), "replay marker missing");
+  assert.ok(html.includes("applyCommand(cfg.initialCommands[ic])"), "replay loop missing");
+  assert.ok(!html.includes('"bogus"'), "invalid command reached the iframe");
+});
+
 test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
   const candidates = [
     process.env.CHROMIUM_BIN,
@@ -485,6 +564,16 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
       styleMode: "cartoon",
       colorScheme: "chain",
       vicinity: { resi: 1, chain: "A", radius: 5 },
+      initialCommands: [
+        { kind: "vicinity", vicinity: { resi: 1, chain: "A", radius: 5 } },
+        {
+          kind: "measure",
+          mode: "distance",
+          atoms: [ATOM_A, ATOM_B],
+          value: 5.0,
+          unit: "angstrom",
+        },
+      ],
     });
     const file = join(root, "viewer.html");
     writeFileSync(file, html);
@@ -512,6 +601,10 @@ test("D6 headless Chromium renders the interactive viewer with WebGL", (t) => {
     );
     assert.ok(dom.includes('id="mode-dihedral"'), "toolbar missing");
     assert.ok(dom.includes("vicinity: pick") || dom.includes("click an atom"), "status line missing");
+    assert.ok(
+      dom.includes('data-initial-commands="2"'),
+      "persisted measure + vicinity were not replayed",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
