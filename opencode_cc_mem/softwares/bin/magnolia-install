@@ -20,10 +20,13 @@
 # Nothing here edits shell rc files or collects API keys.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OPENCODE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 REPO_ROOT="$(cd "$OPENCODE_DIR/.." && pwd)"
 PINNED_OPENCODE_VERSION="2.3.0"
+# Magnolia's isolated runtime, the one the desktop installer pins. Check it
+# before a global `opencode` on PATH, which may be a different version.
+ISOLATED_OPENCODE="${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
 PROJECT="my_project"
 DRY_RUN=1
 ASSUME_YES=0
@@ -41,7 +44,14 @@ while [ "$#" -gt 0 ]; do
         --yes|-y) ASSUME_YES=1 ;;
         --no-desktop) WITH_DESKTOP=0 ;;
         --no-autostart) WITH_AUTOSTART=0 ;;
-        --project) shift; PROJECT="${1:-}" ;;
+        --project)
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ] || [ "${2#/}" != "$2" ]; then
+                echo "error: --project needs a name (no leading '-' or '/')" >&2
+                exit 1
+            fi
+            PROJECT="$2"
+            shift
+            ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown option '$1' (try --help)" >&2; exit 1 ;;
     esac
@@ -79,10 +89,16 @@ preflight() {
         say "           install Node 18+ first (https://nodejs.org)."
         WITH_DESKTOP=0
     fi
-    if need opencode; then
-        local found
+    local found="" source=""
+    if [ -x "$ISOLATED_OPENCODE" ]; then
+        found="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1)"
+        source="isolated runtime ${ISOLATED_OPENCODE}"
+    elif need opencode; then
         found="$(opencode --version 2>/dev/null | head -1)"
-        say "  found: opencode ($found)"
+        source="PATH"
+    fi
+    if [ -n "$found" ]; then
+        say "  found: opencode ($found, $source)"
         case "$found" in
             *"$PINNED_OPENCODE_VERSION"*) ;;
             *) say "  warning: the desktop installer pins OpenCode $PINNED_OPENCODE_VERSION."
@@ -93,7 +109,12 @@ preflight() {
         if [ "$DRY_RUN" = "1" ]; then
             say "  (dry run: continuing so the plan is visible)"
         elif [ "$ASSUME_YES" = "1" ]; then
-            run npm install -g opencode-ai
+            if need npm; then
+                run npm install -g opencode-ai
+            else
+                say "  cannot install OpenCode automatically: npm is missing."
+                exit 1
+            fi
         else
             say "  re-run with --yes to let this script install it."
             exit 1
@@ -134,9 +155,19 @@ model_step() {
 
 launch() {
     step "6. First project"
-    if need magnolia-desktop; then
-        run magnolia-desktop
+    local desktop_bin=""
+    if [ "$WITH_DESKTOP" = "1" ]; then
+        local cand
+        for cand in "$HOME/.local/bin/magnolia-desktop" "$OPENCODE_DIR/softwares/bin/magnolia-desktop"; do
+            if [ -x "$cand" ]; then desktop_bin="$cand"; break; fi
+        done
+    fi
+    if [ -n "$desktop_bin" ]; then
+        run "$desktop_bin"
     else
+        if [ "$WITH_DESKTOP" = "1" ]; then
+            say "  magnolia-desktop not found; falling back to the terminal launcher."
+        fi
         run "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
     fi
 }

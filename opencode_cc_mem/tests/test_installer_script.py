@@ -40,3 +40,10 @@ def test_unknown_option_fails():
     result = subprocess.run([str(SCRIPT), "--bogus"], capture_output=True, text=True)
     assert result.returncode == 1
     assert "unknown option" in result.stderr
+
+
+def test_project_needs_a_valid_value():
+    for args in (["--project"], ["--project", ""], ["--project", "-x"], ["--project", "/abs"]):
+        result = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True)
+        assert result.returncode == 1, args
+        assert "--project needs a name" in result.stderr
