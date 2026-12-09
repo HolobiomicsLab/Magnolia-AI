@@ -5,6 +5,8 @@ Kept in compchem-tools because it is domain analysis, not memory policy. The
 memory promotion gate only reads the resulting run record.
 """
 
+from __future__ import annotations
+
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -47,7 +49,7 @@ def _capri_metrics(run_path: Path) -> dict[str, Any]:
         clust_files = list(run_path.glob("**/*_clustfcc/clustfcc.txt"))
     if clust_files:
         try:
-            text = clust_files[-1].read_text()
+            text = sorted(clust_files)[-1].read_text()
             metrics["cluster_count"] = text.count("cluster")
         except Exception:
             pass

@@ -5,6 +5,8 @@ analyzers (see TOOL_ANALYZERS) add domain metrics and quality flags. Unknown
 tools get generic output checks only, so local scripts can be assessed too.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any, Callable
 
