@@ -34,7 +34,7 @@ WITH_DESKTOP=1
 WITH_AUTOSTART=1
 
 usage() {
-    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -91,10 +91,10 @@ preflight() {
     fi
     local found="" source=""
     if [ -x "$ISOLATED_OPENCODE" ]; then
-        found="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1)"
+        found="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1 || true)"
         source="isolated runtime ${ISOLATED_OPENCODE}"
     elif need opencode; then
-        found="$(opencode --version 2>/dev/null | head -1)"
+        found="$(opencode --version 2>/dev/null | head -1 || true)"
         source="PATH"
     fi
     if [ -n "$found" ]; then

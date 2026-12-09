@@ -766,17 +766,33 @@ os.chmod(p, 0o600)
 PY
 }
 
-_key_var_for_model() {
-    local m
-    m="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+_key_var_for_choice() {
+    # The API key the memory client would need for (model, explicit provider).
+    # The routing mirrors compchem_memory.llm: opencode-go/opencode never ask
+    # for a vendor key; an unresolved vendor/model goes to OpenRouter.
+    local m p
+    m="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    p="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$p" in
+        opencode|opencode-go) return 0 ;;
+        openrouter) echo "OPENROUTER_API_KEY"; return 0 ;;
+        deepseek) echo "DEEPSEEK_API_KEY"; return 0 ;;
+        anthropic) echo "ANTHROPIC_API_KEY"; return 0 ;;
+        openai) echo "OPENAI_API_KEY"; return 0 ;;
+        kimi) echo "KIMI_API_KEY"; return 0 ;;
+        mistral) echo "MISTRAL_API_KEY"; return 0 ;;
+        zai) echo "ZHIPU_API_KEY"; return 0 ;;
+    esac
     case "$m" in
-        *deepseek*) echo "DEEPSEEK_API_KEY" ;;
+        opencode-go/*|opencode/*) return 0 ;;
+        */*) echo "OPENROUTER_API_KEY" ;;
+        deepseek*) echo "DEEPSEEK_API_KEY" ;;
         *claude*|*anthropic*) echo "ANTHROPIC_API_KEY" ;;
-        *gpt*|*o1*|*o3*|*o4*|*openai*) echo "OPENAI_API_KEY" ;;
-        *kimi*|*moonshot*) echo "KIMI_API_KEY" ;;
+        gpt-*|o1*|o3*|o4*|*openai*) echo "OPENAI_API_KEY" ;;
+        k3|k3-*|kimi*|*moonshot*) echo "KIMI_API_KEY" ;;
         *mistral*) echo "MISTRAL_API_KEY" ;;
         *glm*|*zhipu*) echo "ZHIPU_API_KEY" ;;
-        *) echo "DEEPSEEK_API_KEY" ;;
+        *) return 0 ;;
     esac
 }
 
@@ -1728,7 +1744,8 @@ except Exception:
     cur_mem="$(setup_get memory_model)"
     cur_prov="$(setup_get memory_provider)"
     if [ -z "$ans" ] && [ "$(setup_get memory_enabled)" = "true" ] && [ -n "$cur_mem" ]; then
-        # The main model did not change and memory is already verified: keep it.
+        # The main model did not change: keep the memory model but re-verify it
+        # below. setup is often run to repair auth, and one flash probe is cheap.
         mem="$cur_mem"
         mem_prov="$cur_prov"
         echo "  keeping the existing memory model: $mem${mem_prov:+ (provider: $mem_prov)}."
@@ -1749,34 +1766,44 @@ PY
         # No main model recorded: pick the best cheap OpenCode model available.
         mem_prov="opencode"
         local pref m
-        for pref in \
-            "opencode-go/deepseek-v4.1-flash" \
-            "opencode/deepseek-v4.1-flash-free" \
-            "opencode/deepseek-v4.1-flash"; do
-            for m in "${oc_models[@]}"; do
-                if [ "$m" = "$pref" ]; then mem="$m"; break 2; fi
+        if [ "${#oc_models[@]}" -gt 0 ]; then
+            for pref in \
+                "opencode-go/deepseek-v4.1-flash" \
+                "opencode/deepseek-v4.1-flash-free" \
+                "opencode/deepseek-v4.1-flash"; do
+                for m in "${oc_models[@]}"; do
+                    if [ "$m" = "$pref" ]; then mem="$m"; break 2; fi
+                done
             done
-        done
-        if [ -z "$mem" ]; then
+        fi
+        if [ -z "$mem" ] && [ "${#oc_models[@]}" -gt 0 ]; then
             for m in "${oc_models[@]}"; do
                 if _looks_cheap_model "$m"; then mem="$m"; break; fi
             done
         fi
         mem="${mem:-opencode-go/deepseek-v4.1-flash}"
     fi
-    if [ "$mem" = "$cur_mem" ] && [ "$mem_prov" = "$cur_prov" ] && [ "$(setup_get memory_enabled)" = "true" ]; then
-        echo "  (already verified — no new call)"
+    echo "  memory model: $mem${mem_prov:+ (provider: $mem_prov)}"
+    echo "  verifying with one real call…"
+    if probe_memory "$mem" "$mem_prov"; then
         setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+        echo "  OK — memory verified and enabled."
     else
-        echo "  derived memory model: $mem${mem_prov:+ (provider: $mem_prov)}"
-        echo "  verifying with one real call…"
-        if probe_memory "$mem" "$mem_prov"; then
+        # If the user signed in to this provider through OpenCode, the CLI can
+        # run the provider's model without a separate API key.
+        local oc_fallback=""
+        if [ "$mem" = "${mem#*/}" ] && [[ "$chosen_main" == */* ]]; then
+            oc_fallback="${chosen_main%%/*}/$mem"
+        fi
+        if [ -n "$oc_fallback" ] && [ "$mem_prov" != "opencode" ] && probe_memory "$oc_fallback" "opencode"; then
+            mem="$oc_fallback"
+            mem_prov="opencode"
             setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
-            echo "  OK — memory verified and enabled."
+            echo "  OK — memory verified and enabled via your OpenCode login."
         else
             local key_var key_val=""
-            key_var="$(_key_var_for_model "$mem")"
-            if [ -t 0 ] && [ "$mem_prov" != "opencode" ] && [ -n "$key_var" ] && [ -z "${!key_var:-}" ]; then
+            key_var="$(_key_var_for_choice "$mem" "$mem_prov")"
+            if [ -t 0 ] && [ -n "$key_var" ] && [ -z "${!key_var:-}" ]; then
                 echo "  No $key_var found in your environment." >&2
                 printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
                 IFS= read -rs key_val || key_val=""
