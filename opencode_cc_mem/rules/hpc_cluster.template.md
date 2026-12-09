@@ -62,6 +62,9 @@ clusters:
     tunnel_script: ""                        # empty -> no tunnel step
     modulefiles_use: ""                      # empty -> no `module use`
     requires_control_master: true            # false if ssh works unattended
+    store_root: ""                           # durable home for results, if any
+    purge_days: 0                            # documented scratch retention; 0 = unknown
+    assessment_mode: batch                   # batch | login | ask
 ```
 
 With one cluster configured, `cluster` can be omitted everywhere. With several,
@@ -76,7 +79,16 @@ fails and names the candidates rather than guessing.
   with `BatchMode=yes` can only work by riding a ControlMaster a human opened;
   keep `requires_control_master: true` and say here how to open one. If keys
   work on their own, set it to `false` and drop the ceremony.
-- **Where scratch lives, and what gets purged when.**
+- **Where scratch lives, and what gets purged when.** Record any durable
+  `store_root` the site offers (Jean Zay storedir, an archive filesystem) and
+  the scratch retention in `purge_days`. If the site documents no purge, say
+  so and leave `purge_days: 0`.
+- **Where code may run.** Read the site's own documentation and quote the rule
+  here, with the date and the URL. Set `assessment_mode` to match: `batch` for
+  a site that requires a compute node (Azzurra does), `login` only where the
+  docs allow short login-node scripts, `ask` when the rule is unclear. An
+  unset value is treated as `batch`, never as permission to run on the login
+  node.
 
 ## Your account, partition and QOS
 
