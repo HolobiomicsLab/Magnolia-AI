@@ -688,19 +688,49 @@ cmd_memory_status() {
     else
         echo "  (absent — memory MCP will be rendered disabled)"
     fi
-    if [ -s "$ACTIVE_PROJECT_FILE" ]; then
-        local proj
-        proj="$(cat "$ACTIVE_PROJECT_FILE")"
-        echo "active project: $proj"
-        "$PYTHON_CMD" -c '
-import json
-cfg = json.load(open("'"$CONFIG"'"))
-m = cfg["mcp"]["compchem-memory"]
-print("rendered opencode.json: memory enabled =", m.get("enabled"),
-      "| model =", m.get("environment", {}).get("MAGNOLIA_MEMORY_MODEL",
-              m.get("environment", {}).get("MAGNOLIA_LLM_MODEL", "(default)")))
-' 2>/dev/null || true
+    # Prefer the project of THIS shell. The shared marker names whichever
+    # project was launched last; with several sessions open that is often not
+    # this one (2026-12-09: it said collegium while the shell was in xiulian).
+    # Trust a workspace marker only when its .active-project-dir agrees with
+    # the physical cwd, so running from opencode_cc_mem/ still means "last".
+    local proj="" proj_src="" cfg_file=""
+    local cwd_real marker_dir
+    cwd_real="$(pwd -P)"
+    if [ -s "./.magnolia/.active-project" ]; then
+        marker_dir="$(cat ./.magnolia/.active-project-dir 2>/dev/null || true)"
+        if [ -n "$marker_dir" ] && [ "$(cd "$marker_dir" 2>/dev/null && pwd -P)" = "$cwd_real" ]; then
+            proj="$(cat ./.magnolia/.active-project)"
+            proj_src="current workspace"
+            cfg_file="./opencode.json"
+        fi
     fi
+    if [ -z "$proj" ] && [ -s "$ACTIVE_PROJECT_FILE" ]; then
+        proj="$(cat "$ACTIVE_PROJECT_FILE")"
+        proj_src="last launched"
+        cfg_file="$PROJECTS_DIR/$proj/opencode.json"
+    fi
+    [ -n "$proj" ] || return 0
+    if [ "$proj_src" = "current workspace" ]; then
+        echo "project: $proj (current workspace)"
+    else
+        echo "last launched project: $proj"
+        echo "  (memory is per project; run this inside a project directory for its pin)"
+    fi
+    [ -f "$cfg_file" ] || return 0
+    "$PYTHON_CMD" - "$cfg_file" <<'PY' 2>/dev/null || true
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+servers = cfg.get("mcp", {})
+servers = servers.get("servers", servers)          # v2 nests under "servers"
+m = servers.get("compchem-memory") or {}
+env = m.get("environment", {})
+enabled = (not m.get("disabled")) if "disabled" in m else m.get("enabled")
+print("rendered config:", sys.argv[1])
+print("  memory enabled =", enabled,
+      "| model =", env.get("MAGNOLIA_MEMORY_MODEL")
+      or env.get("MAGNOLIA_LLM_MODEL", "(default)"))
+print("  pinned project =", env.get("MAGNOLIA_PROJECT_DIR", "(unset)"))
+PY
 }
 
 # Portable timeout wrapper (macOS ships no GNU `timeout`).
