@@ -45,6 +45,11 @@ import type {
   StagingEntryAction,
 } from "./notebook.js";
 import type {
+  GetModelSettingsResult,
+  SetModelSettingsResult,
+  VerifyModelSettingResult,
+} from "./settings.js";
+import type {
   JobStatusFilter,
   PollWatchResult,
   WatchActionResult,
@@ -217,6 +222,28 @@ export interface WatchBridgeClient {
     },
     options?: { readonly signal?: AbortSignal },
   ): Promise<PreviewCollegiumDraftResult>;
+  getModelSettings(
+    input: { readonly serverId?: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<GetModelSettingsResult>;
+  setModelSettings(
+    input: {
+      readonly serverId?: string;
+      readonly mainModel?: string;
+      readonly memoryModel?: string;
+      readonly memoryProvider?: string;
+      readonly verify: boolean;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SetModelSettingsResult>;
+  verifyModelSetting(
+    input: {
+      readonly serverId?: string;
+      readonly model: string;
+      readonly provider?: string;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<VerifyModelSettingResult>;
 }
 
 export interface WatchPanelProps {
@@ -262,7 +289,7 @@ export interface WatchPanelProps {
   >;
 }
 
-export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics";
+export type WatchViewTab = "watch" | "jobs" | "artifacts" | "notebook" | "diagnostics" | "settings";
 
 const GUI_BUILD = "2026-12-08-d6-r7";
 
@@ -504,6 +531,14 @@ export function WatchPanel(props: WatchPanelProps) {
   const [notebookDetailHeight, setNotebookDetailHeight] = createSignal(340);
   const [stagingBusy, setStagingBusy] = createSignal(false);
   const [stagingNotice, setStagingNotice] = createSignal<ActStagingEntryResult | null>(null);
+
+  // Settings tab: model choices from <repo>/opencode_cc_mem/.magnolia/llm-setup.json.
+  const [modelSettings, setModelSettings] = createSignal<GetModelSettingsResult | null>(null);
+  const [settingsMain, setSettingsMain] = createSignal("");
+  const [settingsMemory, setSettingsMemory] = createSignal("");
+  const [settingsProvider, setSettingsProvider] = createSignal("");
+  const [settingsBusy, setSettingsBusy] = createSignal(false);
+  const [settingsNotice, setSettingsNotice] = createSignal<{ readonly ok: boolean; readonly text: string } | null>(null);
 
   const [collegiumStatus, setCollegiumStatus] = createSignal<GetCollegiumStatusResult | null>(null);
   const [collegiumProfile, setCollegiumProfile] = createSignal("");
@@ -761,6 +796,70 @@ export function WatchPanel(props: WatchPanelProps) {
     if (notebookTier() !== "skills" || filter === "all") return list;
     return list.filter((item) => item.group === filter);
   });
+
+  const refreshModelSettings = async () => {
+    if (settingsBusy() || typeof props.bridge.getModelSettings !== "function") return;
+    setSettingsBusy(true);
+    try {
+      const res = await props.bridge.getModelSettings({ serverId: props.serverId });
+      setModelSettings(res);
+      if (res.ok) {
+        setSettingsMain(res.settings.mainModel);
+        setSettingsMemory(res.settings.memoryModel);
+        setSettingsProvider(res.settings.memoryProvider);
+        setSettingsNotice(null);
+      } else {
+        setSettingsNotice({ ok: false, text: res.message || "Could not read model settings" });
+      }
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const saveModelSettings = async (verify: boolean) => {
+    if (settingsBusy() || typeof props.bridge.setModelSettings !== "function") return;
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      const res = await props.bridge.setModelSettings({
+        serverId: props.serverId,
+        mainModel: settingsMain().trim() || undefined,
+        memoryModel: settingsMemory().trim() || undefined,
+        memoryProvider: settingsProvider().trim() || undefined,
+        verify,
+      });
+      setModelSettings(res);
+      if (res.ok) {
+        setSettingsMain(res.settings.mainModel);
+        setSettingsMemory(res.settings.memoryModel);
+        setSettingsProvider(res.settings.memoryProvider);
+      }
+      setSettingsNotice({ ok: res.ok, text: res.message || (res.ok ? "Saved" : "Save failed") });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const verifyMemoryModel = async () => {
+    if (settingsBusy() || typeof props.bridge.verifyModelSetting !== "function") return;
+    const model = settingsMemory().trim();
+    if (!model) {
+      setSettingsNotice({ ok: false, text: "Enter a memory model first." });
+      return;
+    }
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      const res = await props.bridge.verifyModelSetting({
+        serverId: props.serverId,
+        model,
+        provider: settingsProvider().trim() || undefined,
+      });
+      setSettingsNotice({ ok: res.ok, text: res.message || (res.ok ? "Verified" : "Verification failed") });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
 
   const refreshNotebook = async (opts: { readonly tier?: MemoryTier; readonly lane?: string; readonly force?: boolean } = {}) => {
     if (typeof props.bridge.listNotebook !== "function") return;
@@ -1376,8 +1475,18 @@ export function WatchPanel(props: WatchPanelProps) {
   const standalonePendingJobs = () =>
     (snap()?.jobs ?? []).filter((j) => Boolean(j.pendingNonce) && !j.goalId);
 
-  const tabButtonStyle = (tab: WatchViewTab): Record<string, string | number> => ({
-    padding: "4px 9px",
+  const settingsInputStyle = (): Record<string, string | number> => ({
+    padding: "4px 7px",
+    "font-size": "11px",
+    "border-radius": "4px",
+    border: "1px solid var(--border-weak-base, rgba(128,128,128,0.35))",
+    background: "transparent",
+    color: "inherit",
+    "min-width": "220px",
+    "font-family": "monospace",
+  });
+
+  const tabButtonStyle = (tab: WatchViewTab): Record<string, string | number> => ({    padding: "4px 9px",
     "border-radius": "5px",
     "font-size": "11.5px",
     "font-weight": viewTab() === tab ? 600 : 500,
@@ -1694,6 +1803,16 @@ export function WatchPanel(props: WatchPanelProps) {
         </button>
         <button type="button" style={tabButtonStyle("diagnostics")} onClick={() => setViewTab("diagnostics")}>
           Diagnostics
+        </button>
+        <button
+          type="button"
+          style={tabButtonStyle("settings")}
+          onClick={() => {
+            setViewTab("settings");
+            void refreshModelSettings();
+          }}
+        >
+          Settings
         </button>
       </div>
 
@@ -4122,6 +4241,96 @@ export function WatchPanel(props: WatchPanelProps) {
         <Show when={gate()}>
           <pre style={monoPreStyle}>{gate()}</pre>
         </Show>
+      </Show>
+
+      {/* TAB 6: SETTINGS (model choices) */}
+      <Show when={viewTab() === "settings"}>
+        <div style={cardStyle}>
+          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+            <strong>Models</strong>
+            <RefreshIconButton
+              ui={props.ui}
+              title="Refresh model settings"
+              spinning={settingsBusy()}
+              onClick={() => void refreshModelSettings()}
+            />
+          </div>
+          <div style={{ "font-size": "11px", opacity: 0.8 }}>
+            Stored in {modelSettings()?.settings.path || "opencode_cc_mem/.magnolia/llm-setup.json"}.
+            A memory-model change applies at the next launch.
+          </div>
+          <Show when={settingsNotice()}>
+            {(n) => (
+              <div
+                style={{
+                  padding: "5px 7px",
+                  "border-radius": "4px",
+                  "font-size": "11px",
+                  border: n().ok ? "1px solid rgba(22,163,74,0.45)" : "1px solid rgba(220,38,38,0.45)",
+                  background: n().ok ? "rgba(22,163,74,0.08)" : "rgba(220,38,38,0.08)",
+                }}
+              >
+                {n().text}
+              </div>
+            )}
+          </Show>
+          <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+            <div style={{ "font-size": "11px", "font-weight": 600 }}>Main</div>
+            <div style={{ display: "flex", gap: "4px", "align-items": "center", "flex-wrap": "wrap" }}>
+              <input
+                value={settingsMain()}
+                aria-label="Main model"
+                onInput={(e: Event) => setSettingsMain((e.target as HTMLInputElement).value)}
+                style={settingsInputStyle()}
+              />
+              <props.ui.Button
+                size="small"
+                variant="neutral"
+                busy={settingsBusy()}
+                onClick={() => void saveModelSettings(false)}
+              >
+                Save
+              </props.ui.Button>
+            </div>
+          </div>
+          <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
+            <div style={{ "font-size": "11px", "font-weight": 600 }}>Memory</div>
+            <div style={{ display: "flex", gap: "4px", "align-items": "center", "flex-wrap": "wrap" }}>
+              <input
+                value={settingsMemory()}
+                aria-label="Memory model"
+                onInput={(e: Event) => setSettingsMemory((e.target as HTMLInputElement).value)}
+                style={settingsInputStyle()}
+              />
+              <input
+                value={settingsProvider()}
+                aria-label="Memory provider"
+                placeholder="provider (optional)"
+                onInput={(e: Event) => setSettingsProvider((e.target as HTMLInputElement).value)}
+                style={settingsInputStyle()}
+              />
+              <props.ui.Button
+                size="small"
+                variant="ghost"
+                busy={settingsBusy()}
+                onClick={() => void verifyMemoryModel()}
+              >
+                Verify
+              </props.ui.Button>
+              <props.ui.Button
+                size="small"
+                variant="neutral"
+                busy={settingsBusy()}
+                onClick={() => void saveModelSettings(true)}
+              >
+                Save + verify
+              </props.ui.Button>
+              <span style={{ "font-size": "10px", opacity: 0.75 }}>
+                {modelSettings()?.settings.memoryEnabled ? "enabled" : "off"}
+              </span>
+            </div>
+          </div>
+        </div>
       </Show>
     </div>
   );

@@ -553,6 +553,52 @@ export const PreviewCollegiumDraftOutput = Schema.Struct({
   message: Schema.String,
 });
 
+// Settings view: the model side file (llm-setup.json). The host reads and
+// writes it through the bridge; the renderer never touches the file.
+export const ModelSettings = Schema.Struct({
+  mainModel: Schema.String,
+  memoryModel: Schema.String,
+  memoryProvider: Schema.String,
+  memoryEnabled: Schema.Boolean,
+  path: Schema.String,
+});
+
+export const GetModelSettingsInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+});
+
+export const GetModelSettingsOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  settings: ModelSettings,
+  message: Schema.String,
+});
+
+export const SetModelSettingsInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  mainModel: Schema.optional(Schema.String),
+  memoryModel: Schema.optional(Schema.String),
+  memoryProvider: Schema.optional(Schema.String),
+  verify: Schema.Boolean,
+});
+
+export const SetModelSettingsOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  verified: Schema.Boolean,
+  settings: ModelSettings,
+  message: Schema.String,
+});
+
+export const VerifyModelSettingInput = Schema.Struct({
+  serverId: Schema.optional(Schema.String),
+  model: Schema.String,
+  provider: Schema.optional(Schema.String),
+});
+
+export const VerifyModelSettingOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  message: Schema.String,
+});
+
 // D2/D3 keep the action surface narrow and typed per Safety Property G1:
 // only explicit human approval methods use the PTY wrapper (`requirePty: true`),
 // artifact reads stay strictly confined to the resolved lane directory,
@@ -649,6 +695,18 @@ export const MagnoliaBridgeIpc = Ipc.define({
     previewCollegiumDraft: {
       input: PreviewCollegiumDraftInput,
       output: PreviewCollegiumDraftOutput,
+    },
+    getModelSettings: {
+      input: GetModelSettingsInput,
+      output: GetModelSettingsOutput,
+    },
+    setModelSettings: {
+      input: SetModelSettingsInput,
+      output: SetModelSettingsOutput,
+    },
+    verifyModelSetting: {
+      input: VerifyModelSettingInput,
+      output: VerifyModelSettingOutput,
     },
   },
 });

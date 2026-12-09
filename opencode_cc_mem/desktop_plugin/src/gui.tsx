@@ -62,6 +62,14 @@ import {
   type PreviewCollegiumDraftResult,
   type ReadNotebookEntryResult,
 } from "./notebook.js";
+import {
+  buildGetModelSettingsSpec,
+  buildSetModelSettingsSpec,
+  buildVerifyModelSettingSpec,
+  type GetModelSettingsResult,
+  type SetModelSettingsResult,
+  type VerifyModelSettingResult,
+} from "./settings.js";
 import { WatchPanel, type WatchViewTab } from "./watch_panel.js";
 import {
   buildMolViewTailSpec,
@@ -1085,6 +1093,113 @@ export default Plugin.define({
             command: `collegium share --draft ${input.draftId}`,
             message: err instanceof Error ? err.message : String(err),
           };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async getModelSettings(input, caller): Promise<GetModelSettingsResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildGetModelSettingsSpec(target);
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 15_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `model settings exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "model settings");
+          const raw = (p.settings || {}) as Record<string, unknown>;
+          return {
+            ok: Boolean(p.ok),
+            settings: {
+              mainModel: typeof raw.mainModel === "string" ? raw.mainModel : "",
+              memoryModel: typeof raw.memoryModel === "string" ? raw.memoryModel : "",
+              memoryProvider: typeof raw.memoryProvider === "string" ? raw.memoryProvider : "",
+              memoryEnabled: raw.memoryEnabled === true,
+              path: typeof raw.path === "string" ? raw.path : "",
+            },
+            message: typeof p.message === "string" ? p.message : "",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            settings: { mainModel: "", memoryModel: "", memoryProvider: "", memoryEnabled: false, path: "" },
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async setModelSettings(input, caller): Promise<SetModelSettingsResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildSetModelSettingsSpec(target, {
+            mainModel: input.mainModel,
+            memoryModel: input.memoryModel,
+            memoryProvider: input.memoryProvider,
+            verify: input.verify,
+          });
+          // verify makes one real memory call; allow for a slow provider.
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 180_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `model settings exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "model settings save");
+          const raw = (p.settings || {}) as Record<string, unknown>;
+          return {
+            ok: Boolean(p.ok),
+            verified: p.verified === true,
+            settings: {
+              mainModel: typeof raw.mainModel === "string" ? raw.mainModel : "",
+              memoryModel: typeof raw.memoryModel === "string" ? raw.memoryModel : "",
+              memoryProvider: typeof raw.memoryProvider === "string" ? raw.memoryProvider : "",
+              memoryEnabled: raw.memoryEnabled === true,
+              path: typeof raw.path === "string" ? raw.path : "",
+            },
+            message: typeof p.message === "string" ? p.message : "",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            verified: false,
+            settings: { mainModel: "", memoryModel: "", memoryProvider: "", memoryEnabled: false, path: "" },
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          combined.cleanup();
+        }
+      },
+
+      async verifyModelSetting(input, caller): Promise<VerifyModelSettingResult> {
+        const combined = combineSignals(caller.signal, ctx.signal);
+        try {
+          const { target } = resolveTargetForMain(ctx, input.serverId);
+          const spec = buildVerifyModelSettingSpec(target, {
+            model: input.model,
+            provider: input.provider,
+          });
+          const res = await runCommandSpec(spec, {
+            signal: combined.signal,
+            timeoutMs: 180_000,
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr.trim() || `model verify exited ${res.exitCode}`);
+          }
+          const p = parseLastJsonLine(res.stdout, "model verify");
+          return {
+            ok: p.ok === true,
+            message: typeof p.message === "string" ? p.message : "",
+          };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : String(err) };
         } finally {
           combined.cleanup();
         }
