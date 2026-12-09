@@ -1719,156 +1719,91 @@ except Exception:
     fi
 
     echo
-    echo "Step 2 — memory model (runs frequently in the background: distillation,"
-    echo "         handover, re-ranking)."
-    echo "  NOTE: Because it runs often in the background, a fast, inexpensive model is"
-    echo "        strongly recommended — e.g. 'opencode-go/deepseek-v4.1-flash' (OpenCode Go"
-    echo "        plan) or 'opencode/deepseek-v4.1-flash-free' — rather than an expensive"
-    echo "        flagship model."
-    echo
-    echo "  How should Magnolia run background memory?"
-    echo "    1) Use your OpenCode login (no separate API key) [recommended]"
-    echo "    2) Use a separate direct API key (fastest: DeepSeek / OpenAI / Anthropic / OpenRouter / Mistral / Kimi / Z.ai)"
-    echo "    3) Skip memory for now"
-    local mode
-    mode="$(_read_from_tty "  choice [1]: " || true)"
-    mode="${mode:-1}"
-
-    local cur_mem cur_prov mem="" mem_prov=""
+    echo "Step 2 — memory model (derived from the main model)."
+    echo "  Background memory (distillation, handover, re-ranking) uses a cheap"
+    echo "  model. The default reuses your main model when it is already a"
+    echo "  flash/mini/haiku class, otherwise it takes the same provider's cheap"
+    echo "  model. You can override it later with 'magnolia memory set <model>'."
+    local mem="" mem_prov="" derived="" cur_mem cur_prov
     cur_mem="$(setup_get memory_model)"
     cur_prov="$(setup_get memory_provider)"
-
-    case "$mode" in
-        1)
-            mem_prov="opencode"
-            # Pick the best cheap default matching whichever OpenCode provider is authenticated.
-            local def_oc=""
-            if [ -n "$cur_mem" ] && { [ "$cur_prov" = "opencode" ] || [[ "$cur_mem" == opencode-go/* ]] || [[ "$cur_mem" == opencode/* ]]; }; then
-                def_oc="$cur_mem"
-            fi
-            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
-                for pref in \
-                    "opencode-go/deepseek-v4.1-flash" \
-                    "opencode/deepseek-v4.1-flash-free" \
-                    "opencode/deepseek-v4.1-flash"; do
-                    for m in "${oc_models[@]}"; do
-                        if [ "$m" = "$pref" ]; then
-                            def_oc="$m"; break 2
-                        fi
-                    done
-                done
-            fi
-            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
-                for m in "${oc_models[@]}"; do
-                    case "$m" in
-                        opencode-go/*|opencode/*)
-                            if _looks_cheap_model "$m"; then
-                                def_oc="$m"; break
-                            fi
-                            ;;
-                    esac
-                done
-            fi
-            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
-                for m in "${oc_models[@]}"; do
-                    if _looks_cheap_model "$m"; then
-                        def_oc="$m"; break
-                    fi
-                done
-            fi
-            def_oc="${def_oc:-${chosen_main:-opencode-go/deepseek-v4.1-flash}}"
-            echo "  Press Enter to use [$def_oc], type 'b' to browse providers/models, or type a provider/model id."
-            ans="$(_read_from_tty "  memory model [$def_oc]: " || true)"
-            case "$ans" in
-                b|B|browse|\?)
-                    if [ "${#oc_models[@]}" -gt 0 ]; then
-                        local browsed=""
-                        browsed="$(_browse_opencode_models "$oc_catalog" 1 "$def_oc" || true)"
-                        mem="${browsed:-$def_oc}"
-                    else
-                        mem="$def_oc"
-                    fi
-                    ;;
-                *)
-                    mem="${ans:-$def_oc}"
-                    ;;
-            esac
-            if ! _looks_cheap_model "$mem"; then
-                echo "  WARNING: '$mem' does not look like a flash/mini/haiku model and may use" >&2
-                echo "           significant quota in background memory calls. Consider a cheaper" >&2
-                echo "           model such as 'opencode-go/deepseek-v4.1-flash'." >&2
-            fi
-            echo "  verifying '$mem' via OpenCode…"
-            if probe_memory "$mem" "opencode"; then
-                setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=true"
-                echo "  OK — memory verified and enabled ($mem via OpenCode)."
-            else
-                setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=false"
-                echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                echo "  Check 'opencode auth login' (OpenCode vs OpenCode Go are separate) or re-run 'magnolia setup'." >&2
-            fi
-            ;;
-        2)
-            echo "  Pick a direct API provider (cheap default model pre-selected):"
-            echo "    1) DeepSeek   — deepseek-flash        (DEEPSEEK_API_KEY)"
-            echo "    2) OpenAI     — gpt-4o-mini           (OPENAI_API_KEY)"
-            echo "    3) Anthropic  — claude-haiku-4-5-20251001 (ANTHROPIC_API_KEY)"
-            echo "    4) OpenRouter — deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY)"
-            echo "    5) Mistral    — mistral-small-latest  (MISTRAL_API_KEY)"
-            echo "    6) Kimi       — k3                    (KIMI_API_KEY)"
-            echo "    7) Z.ai       — glm-5.3-flash         (ZHIPU_API_KEY)"
-            local pchoice def_direct=""
-            pchoice="$(_read_from_tty "  provider [1]: " || true)"
-            case "${pchoice:-1}" in
-                1|deepseek)   mem_prov="deepseek";   def_direct="deepseek-flash" ;;
-                2|openai)     mem_prov="openai";     def_direct="gpt-4o-mini" ;;
-                3|anthropic)  mem_prov="anthropic";  def_direct="claude-haiku-4-5-20251001" ;;
-                4|openrouter) mem_prov="openrouter"; def_direct="deepseek/deepseek-v4.1-flash" ;;
-                5|mistral)    mem_prov="mistral";    def_direct="mistral-small-latest" ;;
-                6|kimi)       mem_prov="kimi";       def_direct="k3" ;;
-                7|zai)        mem_prov="zai";        def_direct="glm-5.3-flash" ;;
-                *)            mem_prov="";           def_direct="${cur_mem:-deepseek-flash}" ;;
-            esac
-            ans="$(_read_from_tty "  memory model [$def_direct]: " || true)"
-            mem="${ans:-$def_direct}"
-            echo "  verifying '$mem' with one real call…"
-            if probe_memory "$mem" "$mem_prov"; then
-                setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
-                echo "  OK — memory verified and enabled."
-            else
-                local key_var key_val=""
-                key_var="$(_key_var_for_model "$mem")"
-                if [ -t 0 ] && [ -z "${!key_var:-}" ]; then
-                    echo "  No $key_var found in your environment." >&2
-                    printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
-                    IFS= read -rs key_val || key_val=""
-                    echo >&2
-                    if [ -n "$key_val" ]; then
-                        _save_env_key "$key_var" "$key_val"
-                        export "$key_var=$key_val"
-                        echo "  re-verifying with saved $key_var…"
-                        if probe_memory "$mem" "$mem_prov"; then
-                            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
-                            echo "  OK — memory verified and enabled."
-                        else
-                            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
-                            echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                        fi
+    if [ -z "$ans" ] && [ "$(setup_get memory_enabled)" = "true" ] && [ -n "$cur_mem" ]; then
+        # The main model did not change and memory is already verified: keep it.
+        mem="$cur_mem"
+        mem_prov="$cur_prov"
+        echo "  keeping the existing memory model: $mem${mem_prov:+ (provider: $mem_prov)}."
+    elif [ -n "$chosen_main" ]; then
+        derived="$("$PYTHON_CMD" - "$OPENCODE_DIR/scripts" "$chosen_main" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from memory_model_default import derive_memory_choice
+choice = derive_memory_choice(sys.argv[2])
+print(choice.model)
+print(choice.provider)
+PY
+)" || derived=""
+        mem="$(printf '%s\n' "$derived" | sed -n '1p')"
+        mem_prov="$(printf '%s\n' "$derived" | sed -n '2p')"
+    fi
+    if [ -z "$mem" ]; then
+        # No main model recorded: pick the best cheap OpenCode model available.
+        mem_prov="opencode"
+        local pref m
+        for pref in \
+            "opencode-go/deepseek-v4.1-flash" \
+            "opencode/deepseek-v4.1-flash-free" \
+            "opencode/deepseek-v4.1-flash"; do
+            for m in "${oc_models[@]}"; do
+                if [ "$m" = "$pref" ]; then mem="$m"; break 2; fi
+            done
+        done
+        if [ -z "$mem" ]; then
+            for m in "${oc_models[@]}"; do
+                if _looks_cheap_model "$m"; then mem="$m"; break; fi
+            done
+        fi
+        mem="${mem:-opencode-go/deepseek-v4.1-flash}"
+    fi
+    if [ "$mem" = "$cur_mem" ] && [ "$mem_prov" = "$cur_prov" ] && [ "$(setup_get memory_enabled)" = "true" ]; then
+        echo "  (already verified — no new call)"
+        setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+    else
+        echo "  derived memory model: $mem${mem_prov:+ (provider: $mem_prov)}"
+        echo "  verifying with one real call…"
+        if probe_memory "$mem" "$mem_prov"; then
+            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+            echo "  OK — memory verified and enabled."
+        else
+            local key_var key_val=""
+            key_var="$(_key_var_for_model "$mem")"
+            if [ -t 0 ] && [ "$mem_prov" != "opencode" ] && [ -n "$key_var" ] && [ -z "${!key_var:-}" ]; then
+                echo "  No $key_var found in your environment." >&2
+                printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
+                IFS= read -rs key_val || key_val=""
+                echo >&2
+                if [ -n "$key_val" ]; then
+                    _save_env_key "$key_var" "$key_val"
+                    export "$key_var=$key_val"
+                    echo "  re-verifying with saved $key_var…"
+                    if probe_memory "$mem" "$mem_prov"; then
+                        setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+                        echo "  OK — memory verified and enabled."
                     else
                         setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
-                        echo "  skipped — memory left OFF (main model still works)." >&2
+                        echo "  verification FAILED — memory left OFF (main model still works)." >&2
                     fi
                 else
                     setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
-                    echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                    echo "  Fix the key/model and re-run setup, or ask your agent: \"set up memory\"." >&2
+                    echo "  skipped — memory left OFF (main model still works)." >&2
                 fi
+            else
+                setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
+                echo "  verification FAILED — memory left OFF (main model still works)." >&2
+                echo "  hints: 'opencode auth login' for OpenCode, or a provider API key;" >&2
+                echo "         override with 'magnolia memory set <model> [--provider P]'." >&2
             fi
-            ;;
-        *)
-            echo "  skipping memory setup — memory left OFF (main model still works)."
-            ;;
-    esac
+        fi
+    fi
 
     render_active_project
     echo

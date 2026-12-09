@@ -147,9 +147,9 @@ autostart() {
 
 model_step() {
     step "5. Model choice"
-    say "  Today this is the interactive 'magnolia setup' (two questions)."
-    say "  The one-model flow (derive + verify the memory model) is the next"
-    say "  change; it will replace step 2 of that command."
+    say "  One question: the main model. The memory model is derived from it"
+    say "  (cheap class reused, else the same provider's cheap model) and"
+    say "  verified with one real call. Override later: magnolia memory set."
     run "$OPENCODE_DIR/softwares/bin/magnolia" setup "$PROJECT"
 }
 
