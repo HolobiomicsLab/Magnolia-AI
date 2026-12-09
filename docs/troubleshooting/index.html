@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Troubleshooting · Magnolia</title>
+  <meta name="description" content="Diagnose launch, configuration, memory and tool failures with specific evidence.">
+  <link rel="canonical" href="https://holobiomicslab.github.io/Magnolia-AI/docs/troubleshooting/">
+
+
+  <meta property="og:title" content="Troubleshooting · Magnolia">
+  <meta property="og:description" content="Diagnose launch, configuration, memory and tool failures with specific evidence.">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <script src="/Magnolia-AI/assets/docs.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header"><div class="wrap topbar">
+  <a class="brand" href="/Magnolia-AI/"><img src="/Magnolia-AI/icon.svg" width="36" height="36" alt="">Magnolia</a>
+  <nav aria-label="Main navigation">
+    <a href="/Magnolia-AI/docs/quickstart/">Quickstart</a>
+    <a href="/Magnolia-AI/docs/">Documentation</a>
+    <a class="lang-link" href="/Magnolia-AI/fr/" hreflang="fr" lang="fr">Accueil FR</a>
+  </nav>
+</div></header>
+
+<main id="main" class="wrap doc-layout">
+
+<aside class="sidebar">
+  <search class="search" data-search data-empty="No results" hidden>
+    <label for="doc-search">Search the guides</label>
+    <input id="doc-search" type="search" autocomplete="off" placeholder="Notebook, Slurm…">
+    <p class="search-status" aria-live="polite"></p>
+    <ul class="search-results"></ul>
+  </search>
+  <details class="guide-menu" open><summary>All guides</summary>
+    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/" aria-current="page">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
+  </details>
+</aside>
+  <article class="article">
+    <header class="article-head"><p class="kicker">Reference</p>
+    <h1>Troubleshooting</h1><p class="lead">Diagnose launch, configuration, memory and tool failures with specific evidence.</p></header>
+    <nav class="toc" aria-label="On this page"><p>On this page</p><ul><li><a href="#first">Identify the failing component</a></li><li><a href="#symptoms">Diagnose by symptom</a></li><li><a href="#report">Report with a reproducible example</a></li></ul></nav>
+    <h2 id="first">Identify the failing component</h2>
+<p>Record the Magnolia revision, platform, Python and OpenCode versions, project path and failing command. Run <code>magnolia doctor PROJECT</code> from the same checkout and confirm any reported issue with a small tool call.</p>
+
+<h2 id="symptoms">Diagnose by symptom</h2>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Troubleshooting by symptom"><table>
+<thead><tr><th scope="col">Symptom</th><th scope="col">Check</th></tr></thead>
+<tbody>
+<tr><th scope="row">Launcher or packages missing</th><td>Use the project’s launcher and its <code>.venv</code>. Verify both packages imported during installation. Check that the selected OpenCode binary is available.</td></tr>
+<tr><th scope="row">Chat works but notebook tools fail</th><td>Check the separate memory model setup and <code>magnolia memory status</code>. Verify the project path and the memory server’s connection.</td></tr>
+<tr><th scope="row">An execution tool is missing</th><td>Launch through Magnolia. Compare the project’s generated config with the tools daemon status and try a real MCP call. Check the daemon log if status and call results differ.</td></tr>
+<tr><th scope="row">A scientific command fails</th><td>Check the underlying executable, runtime environment and working directory. Reproduce in a small run and inspect the raw output.</td></tr>
+<tr><th scope="row">A confirmed note does not return</th><td>Find the entry in <code>.magnolia/entries/</code> and check that retrieval is pointed at the same project. Distinguish tool capture from transcript distillation.</td></tr>
+<tr><th scope="row">MCP skills are absent</th><td>Check the opt-in flag and OpenCode version. Then confirm the project side file and the server connection using the documented doctor command.</td></tr>
+<tr><th scope="row">Desktop panels are absent</th><td>Open an active conversation and check plugin configuration and health. Verify that the client reaches the intended server.</td></tr>
+</tbody></table></div>
+
+<h2 id="report">Report with a reproducible example</h2>
+<p>Include the exact command, minimum public inputs, expected and actual output, and a short redacted log. Use a disposable project for an installation report. Remove credentials, private paths and unrelated project records before sharing it.</p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#7-troubleshooting">Troubleshooting table in the source guide</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/issues">Public issue tracker</a></p>
+
+  </article>
+</main>
+  <footer class="footer"><div class="wrap footer-inner">
+    <div><p class="footer-brand">Magnolia</p><p>Institut de Chimie de Nice · UMR 7272</p>
+      <p class="footer-links"><a href="https://github.com/HolobiomicsLab/Magnolia-AI">Source code</a>
+      <a href="https://arxiv.org/abs/2610.27230">Preprint</a></p>
+    </div>
+    <div class="footer-affiliations">
+      <ul class="team-marks">
+        <li><a href="https://ediam.cnrs.fr/"><img src="/Magnolia-AI/assets/ediam.svg" width="24" height="24" alt="">eDIAM</a></li>
+        <li><a href="https://holobiomicslab.cnrs.fr/"><img src="/Magnolia-AI/assets/holobiomicslab.svg" width="24" height="24" alt="">HolobiomicsLab</a></li>
+      </ul>
+      <ul class="institution-marks" aria-label="Affiliations">
+        <li><a href="https://www.cnrs.fr/"><img src="/Magnolia-AI/assets/cnrs.png" width="46" height="46" alt="CNRS"></a></li>
+        <li><a href="https://univ-cotedazur.fr/"><img src="/Magnolia-AI/assets/unica.png" width="95" height="43" alt="Université Côte d’Azur"></a></li>
+      </ul>
+    </div>
+  </div></footer>
+</body>
+</html>

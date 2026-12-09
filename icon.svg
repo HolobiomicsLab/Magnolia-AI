@@ -1,0 +1,8 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- Magnolia: a three-petal bud above a stem (from the Magnolia logo). -->
+  <rect width="32" height="32" rx="7" fill="#0a2238"/>
+  <path d="M16 21.5C10.6 21.3 7.4 17 7.8 11.6 11.6 12.4 14.6 16 16 21.5Z" fill="#f4c542" opacity="0.6"/>
+  <path d="M16 21.5C21.4 21.3 24.6 17 24.2 11.6 20.4 12.4 17.4 16 16 21.5Z" fill="#f4c542" opacity="0.6"/>
+  <path d="M16 5.5C19.8 9 20.6 16.6 16 21.5 11.4 16.6 12.2 9 16 5.5Z" fill="#f4c542"/>
+  <path d="M16 21.5V27.5M16 25.3C17.8 23.9 19.8 23.7 21.4 24.3M16 25.3C14.2 23.9 12.2 23.7 10.6 24.3" stroke="#93cf7e" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

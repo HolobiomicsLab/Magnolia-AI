@@ -1,0 +1,7 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- eDIAM: a faceted diamond; the lower-right facet takes the charter's second tone. -->
+  <rect width="32" height="32" rx="7" fill="#0f3d63"/>
+  <path d="M16 5 27 16 16 27 5 16z" fill="#f4c542"/>
+  <path d="M16 16H27L16 27z" fill="#6fb6ea"/>
+  <path d="M16 5v22M5 16h22" stroke="#0f3d63" stroke-width="1" opacity="0.45"/>
+</svg>

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quickstart · Magnolia</title>
+  <meta name="description" content="Install Magnolia and recover a confirmed note in a new session.">
+  <link rel="canonical" href="https://holobiomicslab.github.io/Magnolia-AI/docs/quickstart/">
+  <link rel="alternate" hreflang="en" href="https://holobiomicslab.github.io/Magnolia-AI/docs/quickstart/">
+<link rel="alternate" hreflang="fr" href="https://holobiomicslab.github.io/Magnolia-AI/fr/demarrage/">
+
+  <meta property="og:title" content="Quickstart · Magnolia">
+  <meta property="og:description" content="Install Magnolia and recover a confirmed note in a new session.">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <script src="/Magnolia-AI/assets/docs.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header"><div class="wrap topbar">
+  <a class="brand" href="/Magnolia-AI/"><img src="/Magnolia-AI/icon.svg" width="36" height="36" alt="">Magnolia</a>
+  <nav aria-label="Main navigation">
+    <a href="/Magnolia-AI/docs/quickstart/" aria-current="page">Quickstart</a>
+    <a href="/Magnolia-AI/docs/">Documentation</a>
+    <a class="lang-link" href="/Magnolia-AI/fr/demarrage/" hreflang="fr" lang="fr">Français</a>
+  </nav>
+</div></header>
+
+<main id="main" class="wrap doc-layout">
+
+<aside class="sidebar">
+  <search class="search" data-search data-empty="No results" hidden>
+    <label for="doc-search">Search the guides</label>
+    <input id="doc-search" type="search" autocomplete="off" placeholder="Notebook, Slurm…">
+    <p class="search-status" aria-live="polite"></p>
+    <ul class="search-results"></ul>
+  </search>
+  <details class="guide-menu" open><summary>All guides</summary>
+    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/" aria-current="page">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
+  </details>
+</aside>
+  <article class="article">
+    <header class="article-head"><p class="kicker">Start here</p>
+    <h1>Quickstart</h1><p class="lead">Install Magnolia and recover a confirmed note in a new session.</p></header>
+    <nav class="toc" aria-label="On this page"><p>On this page</p><ul><li><a href="#requirements">Before you start</a></li><li><a href="#install">Install and open the demo</a></li><li><a href="#capture">Check that a command leaves a trace</a></li><li><a href="#resume">Review a note and retrieve it</a></li></ul></nav>
+    <h2 id="requirements">Before you start</h2>
+<p>Use a terminal on Linux, macOS or Windows with WSL2. Linux is the reference environment. You need Git, curl, Bash, Python 3.11 or newer with <code>venv</code>, and an OpenCode CLI. The checked-in guide pins OpenCode 2.3.0 and explains how to verify the archive. For the interactive exercise, set up access to a model for OpenCode and a memory model. No chemistry package or cluster is needed.</p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#1-prepare-the-machine">Platform prerequisites and OpenCode checksums</a> · <a href="/Magnolia-AI/docs/desktop/">Desktop path and platform notes</a></p>
+
+<h2 id="install">Install and open the demo</h2>
+<p>Run the installation from a fresh clone. The optional launcher link is placed in <code>~/.local/bin</code>. If you skip it, prefix the <code>magnolia</code> commands below with <code>./opencode_cc_mem/softwares/bin/</code> from the repository root.</p>
+<pre tabindex="0"><code>git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
+cd Magnolia-AI
+git checkout --detach 760d61c79569155ff4ae761615c2f10186a70552
+export MAGNOLIA_ALLOW_NONMASTER=1
+./install.sh
+opencode auth login
+magnolia setup onboarding_demo</code></pre>
+<p>Accept the project scaffold. Leave the initial goal blank while you set up the models. The launcher can use OpenCode’s default interactive model. Select and verify a memory model in setup. If its probe fails, you can still converse while the persistence check below remains incomplete.</p>
+<p>Open a second terminal and run <code>magnolia doctor onboarding_demo</code>. Set <code>MAGNOLIA_ALLOW_NONMASTER=1</code> in that terminal too while using the pinned checkout. The diagnostic checks the Python packages, OpenCode, memory configuration and tool daemon. The next steps exercise the tool calls themselves.</p>
+
+<h2 id="capture">Check that a command leaves a trace</h2>
+<p>In the Magnolia conversation, ask it to get context for <code>onboarding_demo</code>, run <code>printf 'capture works\n'</code> with the recorded shell tool in that project, and identify the exit status and session file. Check the command and exit status under that project’s <code>.magnolia/sessions/</code>.</p>
+<p>For a check without OpenCode or a model, use the installed CLI after <code>./install.sh</code>. It records the command you just executed into a temporary project directory.</p>
+<pre tabindex="0"><code>demo_dir="$(mktemp -d)"
+printf 'Magnolia capture check\n'
+.venv/bin/magnolia-memory log-bash \
+  --project-dir "$demo_dir" --working-dir "$PWD" \
+  --command "printf 'Magnolia capture check\\n'" \
+  --exit 0 --result-summary "Magnolia capture check"
+grep -F '"event_type": "bash_execution"' "$demo_dir"/.magnolia/sessions/*.jsonl</code></pre>
+
+<h2 id="resume">Review a note and retrieve it</h2>
+<ol>
+  <li>Ask Magnolia to record the note “Onboarding output convention”. For this demo, checked results go under <code>runs/</code>. Ask it to show the draft and its ID.</li>
+  <li>Read the entry in <code>.magnolia/staging/</code>. When the wording and scope are right, ask Magnolia to confirm that exact ID with <code>memory_confirm</code> and check for the entry in <code>.magnolia/entries/</code>.</li>
+  <li>Exit normally and reopen with <code>magnolia onboarding_demo</code>. Ask for the output convention and the source entry, without giving the answer in the prompt.</li>
+</ol>
+<p class="note">The exercise succeeds when the new session identifies the entry and its demo scope. If it cannot, check the project path and the memory connection before proceeding to a research dataset.</p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#6-verify-a-complete-first-session">Upstream verification procedure</a> · <a href="/Magnolia-AI/docs/notebook/">Read more about the notebook</a> · <a href="/Magnolia-AI/docs/troubleshooting/">Troubleshoot setup</a></p>
+
+  </article>
+</main>
+  <footer class="footer"><div class="wrap footer-inner">
+    <div><p class="footer-brand">Magnolia</p><p>Institut de Chimie de Nice · UMR 7272</p>
+      <p class="footer-links"><a href="https://github.com/HolobiomicsLab/Magnolia-AI">Source code</a>
+      <a href="https://arxiv.org/abs/2610.27230">Preprint</a></p>
+    </div>
+    <div class="footer-affiliations">
+      <ul class="team-marks">
+        <li><a href="https://ediam.cnrs.fr/"><img src="/Magnolia-AI/assets/ediam.svg" width="24" height="24" alt="">eDIAM</a></li>
+        <li><a href="https://holobiomicslab.cnrs.fr/"><img src="/Magnolia-AI/assets/holobiomicslab.svg" width="24" height="24" alt="">HolobiomicsLab</a></li>
+      </ul>
+      <ul class="institution-marks" aria-label="Affiliations">
+        <li><a href="https://www.cnrs.fr/"><img src="/Magnolia-AI/assets/cnrs.png" width="46" height="46" alt="CNRS"></a></li>
+        <li><a href="https://univ-cotedazur.fr/"><img src="/Magnolia-AI/assets/unica.png" width="95" height="43" alt="Université Côte d’Azur"></a></li>
+      </ul>
+    </div>
+  </div></footer>
+</body>
+</html>

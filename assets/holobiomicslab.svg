@@ -1,0 +1,6 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- HolobiomicsLab: the pollen disc and bold "H" of the lab mark. -->
+  <rect width="32" height="32" rx="7" fill="#0a2238"/>
+  <circle cx="16" cy="16" r="11" fill="#f4c542"/>
+  <path fill="#0a2238" d="M11.2 10.2h2.9v4.4h3.8v-4.4h2.9v11.6h-2.9v-4.7h-3.8v4.7h-2.9z"/>
+</svg>
