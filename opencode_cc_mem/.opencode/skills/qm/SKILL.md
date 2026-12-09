@@ -4,6 +4,7 @@ description: "ORCA/Gaussian/xTB quantum chemistry: input setup, method/basis cho
 metadata:
   version: "1.0"
   last_verified: "2026-04-01"
+  status: "provisional"
   tags: "[qm, orca, gaussian, dft, scf, job-management]"
 ---
 
