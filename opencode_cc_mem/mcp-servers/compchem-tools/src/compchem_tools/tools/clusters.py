@@ -42,6 +42,15 @@ USER_CLUSTERS = Path.home() / ".config" / "magnolia" / "clusters.yaml"
 CLUSTER_DEFAULTS: dict[str, Any] = {
     "ssh_host": "",
     "scratch_root": "/scratch/{user}/magnolia",
+    # Optional durable home for results (Jean Zay storedir, an archive FS).
+    # Empty means the site has none; results stay on scratch.
+    "store_root": "",
+    # Days before scratch is purged, when the site documents it. 0 = unknown.
+    "purge_days": 0,
+    # Where a post-run analysis may run: batch | login | ask. batch is the
+    # least intrusive action on a Slurm site; login is set only where the
+    # site's own documentation allows short scripts there.
+    "assessment_mode": "batch",
     "default_user": "",
     "default_account": "",
     "default_qos": "",
@@ -154,3 +163,18 @@ def remote_scratch(settings: dict[str, Any]) -> str:
             f"in {USER_CLUSTERS} or export USER"
         )
     return settings["scratch_root"].format(user=user)
+
+
+ASSESSMENT_MODES = ("batch", "login", "ask")
+
+
+def assessment_mode(settings: dict[str, Any]) -> str:
+    """Where a post-run analysis may run for this site.
+
+    ``batch`` is a tiny Slurm job; ``login`` is the login node, only where the
+    site's own documentation allows short scripts there; ``ask`` stops and
+    asks the human. An unset or invalid value is ``batch``: an unknown site is
+    never assumed to allow login-node code.
+    """
+    value = str(settings.get("assessment_mode") or "").strip().lower()
+    return value if value in ASSESSMENT_MODES else "batch"

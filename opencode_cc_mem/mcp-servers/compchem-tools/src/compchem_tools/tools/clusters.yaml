@@ -15,6 +15,16 @@
 # Everything else defaults to "this site does not have one" and the matching
 # step is skipped: no tunnel_script means no tunnel, an empty default_account
 # means no #SBATCH --account and Slurm picks your default association.
+#
+# Optional post-run fields:
+#   store_root: /store/{user}/magnolia   # durable home for results, if the site has one
+#   purge_days: 30                       # documented scratch retention; 0 = unknown
+#   assessment_mode: batch               # batch | login | ask
+#
+# assessment_mode says where a post-run analysis may run. Leave it unset unless
+# the site's own documentation allows short scripts on the login node: an
+# unset or unknown value is treated as "batch" (a tiny Slurm job), never as
+# permission to run code on the login node.
 
 clusters:
   # Université Côte d'Azur HPC. The specific case that the generic backend must

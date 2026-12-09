@@ -201,3 +201,25 @@ def test_remote_scratch_refuses_to_build_a_path_with_a_hole_in_it():
 def test_a_scratch_root_without_a_placeholder_needs_no_user():
     settings = {"scratch_root": "/shared/magnolia", "default_user": ""}
     assert clusters.remote_scratch(settings) == "/shared/magnolia"
+
+
+# ── post-run analysis policy ──────────────────────────────────────────────
+
+def test_assessment_mode_defaults_to_batch():
+    """An unknown site is never assumed to allow login-node code."""
+    assert clusters.assessment_mode({}) == "batch"
+    assert clusters.assessment_mode({"assessment_mode": "bogus"}) == "batch"
+    assert clusters.assessment_mode({"assessment_mode": "login"}) == "login"
+    assert clusters.assessment_mode({"assessment_mode": "ask"}) == "ask"
+
+
+def test_storage_and_assessment_fields_survive_the_merge(isolated):
+    packaged, user, write = isolated
+    write(packaged, site={"ssh_host": "login.example", "scratch_root": "/scratch/{user}"})
+    write(user, site={"store_root": "/store/{user}", "purge_days": 30,
+                      "assessment_mode": "login"})
+    settings = clusters.load()["site"]
+    assert settings["scratch_root"] == "/scratch/{user}"
+    assert settings["store_root"] == "/store/{user}"
+    assert settings["purge_days"] == 30
+    assert clusters.assessment_mode(settings) == "login"
