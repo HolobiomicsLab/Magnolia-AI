@@ -816,25 +816,53 @@ export function WatchPanel(props: WatchPanelProps) {
     }
   };
 
-  const saveModelSettings = async (verify: boolean) => {
+  const saveMainModel = async () => {
     if (settingsBusy() || typeof props.bridge.setModelSettings !== "function") return;
+    const model = settingsMain().trim();
+    if (!model) {
+      setSettingsNotice({ ok: false, text: "Enter a main model first." });
+      return;
+    }
     setSettingsBusy(true);
     setSettingsNotice(null);
     try {
+      // Main only: never send a half-typed Memory field with it.
       const res = await props.bridge.setModelSettings({
         serverId: props.serverId,
-        mainModel: settingsMain().trim() || undefined,
-        memoryModel: settingsMemory().trim() || undefined,
-        memoryProvider: settingsProvider().trim() || undefined,
-        verify,
+        mainModel: model,
+        verify: false,
+      });
+      setModelSettings(res);
+      if (res.ok) setSettingsMain(res.settings.mainModel);
+      setSettingsNotice({ ok: res.ok, text: res.message || (res.ok ? "Saved" : "Save failed") });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const saveMemoryModel = async () => {
+    if (settingsBusy() || typeof props.bridge.setModelSettings !== "function") return;
+    const model = settingsMemory().trim();
+    if (!model) {
+      setSettingsNotice({ ok: false, text: "Enter a memory model first." });
+      return;
+    }
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      // The backend verifies before writing; a failed verify writes nothing.
+      const res = await props.bridge.setModelSettings({
+        serverId: props.serverId,
+        memoryModel: model,
+        memoryProvider: settingsProvider().trim(),
+        verify: true,
       });
       setModelSettings(res);
       if (res.ok) {
-        setSettingsMain(res.settings.mainModel);
         setSettingsMemory(res.settings.memoryModel);
         setSettingsProvider(res.settings.memoryProvider);
       }
-      setSettingsNotice({ ok: res.ok, text: res.message || (res.ok ? "Saved" : "Save failed") });
+      setSettingsNotice({ ok: res.ok, text: res.message || (res.ok ? "Saved and verified" : "Verification failed") });
     } finally {
       setSettingsBusy(false);
     }
@@ -1486,7 +1514,8 @@ export function WatchPanel(props: WatchPanelProps) {
     "font-family": "monospace",
   });
 
-  const tabButtonStyle = (tab: WatchViewTab): Record<string, string | number> => ({    padding: "4px 9px",
+  const tabButtonStyle = (tab: WatchViewTab): Record<string, string | number> => ({
+    padding: "4px 9px",
     "border-radius": "5px",
     "font-size": "11.5px",
     "font-weight": viewTab() === tab ? 600 : 500,
@@ -4287,7 +4316,7 @@ export function WatchPanel(props: WatchPanelProps) {
                 size="small"
                 variant="neutral"
                 busy={settingsBusy()}
-                onClick={() => void saveModelSettings(false)}
+                onClick={() => void saveMainModel()}
               >
                 Save
               </props.ui.Button>
@@ -4321,7 +4350,7 @@ export function WatchPanel(props: WatchPanelProps) {
                 size="small"
                 variant="neutral"
                 busy={settingsBusy()}
-                onClick={() => void saveModelSettings(true)}
+                onClick={() => void saveMemoryModel()}
               >
                 Save + verify
               </props.ui.Button>
