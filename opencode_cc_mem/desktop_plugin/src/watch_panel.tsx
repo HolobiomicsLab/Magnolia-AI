@@ -802,8 +802,8 @@ export function WatchPanel(props: WatchPanelProps) {
     setSettingsBusy(true);
     try {
       const res = await props.bridge.getModelSettings({ serverId: props.serverId });
-      setModelSettings(res);
       if (res.ok) {
+        setModelSettings(res);
         setSettingsMain(res.settings.mainModel);
         setSettingsMemory(res.settings.memoryModel);
         setSettingsProvider(res.settings.memoryProvider);
@@ -832,8 +832,10 @@ export function WatchPanel(props: WatchPanelProps) {
         mainModel: model,
         verify: false,
       });
-      setModelSettings(res);
-      if (res.ok) setSettingsMain(res.settings.mainModel);
+      if (res.ok) {
+        setModelSettings(res);
+        setSettingsMain(res.settings.mainModel);
+      }
       setSettingsNotice({ ok: res.ok, text: res.message || (res.ok ? "Saved" : "Save failed") });
     } finally {
       setSettingsBusy(false);
@@ -857,8 +859,8 @@ export function WatchPanel(props: WatchPanelProps) {
         memoryProvider: settingsProvider().trim(),
         verify: true,
       });
-      setModelSettings(res);
       if (res.ok) {
+        setModelSettings(res);
         setSettingsMemory(res.settings.memoryModel);
         setSettingsProvider(res.settings.memoryProvider);
       }
