@@ -7,6 +7,9 @@ import { assertSafeRelPath } from "./artifacts.js";
 import { assertIdentifier } from "./watch.js";
 
 export type MemoryTier = "entries" | "staging" | "skills";
+// Delivery groups for the Knowledge tier (wire value stays "skills").
+export type NotebookGroup = "always-on" | "on-demand" | "adopted" | "memory";
+export type NotebookOrigin = "repo" | "project" | "user" | "hub";
 export type StagingEntryAction =
   | "confirm"
   | "confirm_acknowledge"
@@ -43,6 +46,9 @@ export interface NotebookEntrySummary {
   readonly tags: readonly string[];
   readonly tools: readonly string[];
   readonly relPath: string;
+  // P0: delivery group and origin. "memory" for entries/staging rows.
+  readonly group: NotebookGroup;
+  readonly origin: NotebookOrigin;
 }
 
 export interface ListNotebookResult {
@@ -221,11 +227,31 @@ const NOTEBOOK_COMMON_HEAD = [
   "def _skill_records(proj_dir):",
   "    records = []",
   "    seen_ids = set()",
+  "    # P0: always-on doctrine first (AGENTS.md, rules/), then on-demand skills.",
+  "    agents_md = code_dir / 'AGENTS.md'",
+  "    if _confined_file(agents_md, code_dir.resolve()):",
+  "        records.append(('agents:AGENTS.md', 'AGENTS.md', agents_md, 'AGENTS.md', 'agents', 'always-on', 'repo'))",
+  "    rules_dir = code_dir / 'rules'",
+  "    if not rules_dir.is_symlink() and rules_dir.is_dir():",
+  "        rules_real = rules_dir.resolve()",
+  "        for rf in sorted(rules_dir.glob('*.md'), key=lambda p: p.name):",
+  "            if not _confined_file(rf, rules_real):",
+  "                continue",
+  "            sid = f'rule:{rf.stem}'",
+  "            if sid in seen_ids:",
+  "                continue",
+  "            seen_ids.add(sid)",
+  "            records.append((sid, rf.name, rf, f'rules/{rf.name}', 'rule', 'always-on', 'repo'))",
   "    roots = [",
   "        ('project', proj_dir / '.opencode' / 'skills'),",
   "        ('workspace', code_dir / '.opencode' / 'skills'),",
   "    ]",
+  "    proj_opencode = proj_dir / '.opencode'",
   "    for scope, sdir in roots:",
+  "        # A launcher-created .opencode symlink resolves to the repo copy; the",
+  "        # workspace root already lists those files, so skip the duplicate.",
+  "        if scope == 'project' and proj_opencode.is_symlink():",
+  "            continue",
   "        if sdir.is_symlink() or not sdir.is_dir():",
   "            continue",
   "        sdir_real = sdir.resolve()",
@@ -240,18 +266,8 @@ const NOTEBOOK_COMMON_HEAD = [
   "                continue",
   "            seen_ids.add(sid)",
   "            rel = f'{scope}/.opencode/skills/{child.name}/SKILL.md'",
-  "            records.append((sid, child.name, skill_md, rel, scope))",
-  "    rules_dir = code_dir / 'rules'",
-  "    if not rules_dir.is_symlink() and rules_dir.is_dir():",
-  "        rules_real = rules_dir.resolve()",
-  "        for rf in sorted(rules_dir.glob('*.md'), key=lambda p: p.name):",
-  "            if not _confined_file(rf, rules_real):",
-  "                continue",
-  "            sid = f'rule:{rf.stem}'",
-  "            if sid in seen_ids:",
-  "                continue",
-  "            seen_ids.add(sid)",
-  "            records.append((sid, rf.name, rf, f'rules/{rf.name}', 'rule'))",
+  "            origin = 'project' if scope == 'project' else 'repo'",
+  "            records.append((sid, child.name, skill_md, rel, scope, 'on-demand', origin))",
   "    return records",
   "",
   "def _tier_records(proj_dir, tier):",
@@ -266,7 +282,7 @@ const NOTEBOOK_COMMON_HEAD = [
   "    for f in sorted(tdir.glob('*.md'), key=lambda p: p.name, reverse=True):",
   "        if f.name == 'INDEX.md' or not _confined_file(f, tdir_real):",
   "            continue",
-  "        out.append((f.name, f.name, f, f'.magnolia/{sub}/{f.name}', tier))",
+  "        out.append((f.name, f.name, f, f'.magnolia/{sub}/{f.name}', tier, 'memory', 'project'))",
   "    return out",
 ];
 
@@ -285,7 +301,8 @@ const NOTEBOOK_LIST_LINES = [
   "staging_recs = _tier_records(proj_dir, 'staging')",
   "skills_recs = _tier_records(proj_dir, 'skills')",
   "parked_count = 0",
-  "for _sid, _name, fp, _rel, _sc in staging_recs:",
+  "for _rec in staging_recs:",
+  "    fp = _rec[2]",
   "    try:",
   "        fm, _ = _parse_doc(fp.read_text(encoding='utf-8', errors='replace'))",
   "        if fm.get('parked') is True:",
@@ -296,7 +313,7 @@ const NOTEBOOK_LIST_LINES = [
   "tokens = [t.lower() for t in query.split() if t.strip()]",
   "active_recs = entries_recs if tier == 'entries' else (staging_recs if tier == 'staging' else skills_recs)",
   "items = []",
-  "for sid, name, fp, rel, scope in active_recs:",
+  "for sid, name, fp, rel, scope, group, origin in active_recs:",
   "    try:",
   "        raw = fp.read_text(encoding='utf-8', errors='replace')",
   "    except OSError:",
@@ -334,7 +351,13 @@ const NOTEBOOK_LIST_LINES = [
   "        'tags': tags,",
   "        'tools': tools,",
   "        'relPath': rel,",
+  "        'group': group,",
+  "        'origin': origin,",
   "    })",
+  "",
+  "if tier == 'skills':",
+  "    _rank = {'always-on': 0, 'on-demand': 1, 'adopted': 2}",
+  "    items.sort(key=lambda it: (_rank.get(it['group'], 9), it['name'].lower()))",
   "",
   "print(json.dumps({",
   "    'ok': True,",
@@ -395,15 +418,16 @@ const NOTEBOOK_READ_LINES = [
   "    _empty_fail(f'Unknown tier: {tier}')",
   "",
   "match = None",
-  "for sid, name, fp, rel, scope in _tier_records(proj_dir, tier):",
+  "for rec in _tier_records(proj_dir, tier):",
+  "    sid, name, fp, rel, scope = rec[:5]",
   "    if sid == entry_id or name == entry_id or rel == entry_id:",
-  "        match = (sid, name, fp, rel, scope)",
+  "        match = rec",
   "        break",
   "",
   "if match is None:",
   "    _empty_fail(f'Entry not found in {tier}: {entry_id}')",
   "",
-  "sid, name, fp, rel, scope = match",
+  "sid, name, fp, rel, scope = match[:5]",
   "try:",
   "    raw = fp.read_text(encoding='utf-8', errors='replace')",
   "except OSError as exc:",
@@ -471,9 +495,9 @@ const STAGING_ACT_LINES = [
   "",
   "staging_real = (proj_dir / '.magnolia' / 'staging').resolve()",
   "target = None",
-  "for sid, _name, fp, _rel, _sc in _tier_records(proj_dir, 'staging'):",
-  "    if sid == entry_id:",
-  "        target = fp",
+  "for rec in _tier_records(proj_dir, 'staging'):",
+  "    if rec[0] == entry_id:",
+  "        target = rec[2]",
   "        break",
   "if target is None:",
   "    raw_cand = (proj_dir / '.magnolia' / 'staging' / entry_id)",

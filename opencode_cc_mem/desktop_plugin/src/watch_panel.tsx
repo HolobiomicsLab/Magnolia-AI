@@ -490,6 +490,8 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const [notebookLane, setNotebookLane] = createSignal("front");
   const [notebookTier, setNotebookTier] = createSignal<MemoryTier>("staging");
+  // P0: group filter for the Knowledge tier. "all" shows every delivery group.
+  const [notebookGroupFilter, setNotebookGroupFilter] = createSignal("all");
   const [notebookQuery, setNotebookQuery] = createSignal("");
   const [notebookList, setNotebookList] = createSignal<ListNotebookResult | null>(null);
   const [notebookLoading, setNotebookLoading] = createSignal(false);
@@ -750,6 +752,15 @@ export function WatchPanel(props: WatchPanelProps) {
       notebookReadInFlight.delete(controller);
     }
   };
+
+  // P0: the list the Knowledge tier renders. The group filter is client-side;
+  // the probe returns the whole tier (capped at 250 rows).
+  const notebookVisibleEntries = createMemo(() => {
+    const list = notebookList()?.entries ?? [];
+    const filter = notebookGroupFilter();
+    if (notebookTier() !== "skills" || filter === "all") return list;
+    return list.filter((item) => item.group === filter);
+  });
 
   const refreshNotebook = async (opts: { readonly tier?: MemoryTier; readonly lane?: string; readonly force?: boolean } = {}) => {
     if (typeof props.bridge.listNotebook !== "function") return;
@@ -3376,8 +3387,21 @@ export function WatchPanel(props: WatchPanelProps) {
           const tiers: ReadonlyArray<{ readonly id: MemoryTier; readonly label: string; readonly count: () => number }> = [
             { id: "entries", label: "Project", count: () => notebookList()?.counts.entries ?? 0 },
             { id: "staging", label: "Staging", count: () => notebookList()?.counts.staging ?? 0 },
-            { id: "skills", label: "Skills", count: () => notebookList()?.counts.skills ?? 0 },
+            { id: "skills", label: "Knowledge", count: () => notebookList()?.counts.skills ?? 0 },
           ];
+          // P0: the wire tier stays "skills"; the UI says Knowledge and groups by delivery.
+          const tierLabel = () => tiers.find((t) => t.id === notebookTier())?.label ?? notebookTier();
+          // Read the LOADED list's tier, not the selected one: during an async
+          // tier switch the outgoing rows must not flash Knowledge badges.
+          const listIsKnowledge = () => (notebookList()?.tier ?? notebookTier()) === "skills";
+          const groupLabel = (group: string) =>
+            group === "always-on"
+              ? "Always on · every session"
+              : group === "on-demand"
+                ? "On demand · when the task matches"
+                : group === "adopted"
+                  ? "Adopted from the lab · agent runs"
+                  : "";
           const scopeChoices = createMemo(() => {
             const list = ["front", ...laneNames()];
             return [...new Set(list)];
@@ -3663,7 +3687,7 @@ export function WatchPanel(props: WatchPanelProps) {
                   </div>
                 </div>
 
-                {/* Tier selector bar (Project / Staging / Skills) */}
+                {/* Tier selector bar (Project / Staging / Knowledge) */}
                 <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
                   <For each={tiers}>
                     {(t) => {
@@ -3676,6 +3700,7 @@ export function WatchPanel(props: WatchPanelProps) {
                             notebookListSeq += 1;
                             notebookReadSeq += 1;
                             setNotebookTier(t.id);
+                            setNotebookGroupFilter("all");
                             setSelectedNotebookId("");
                             setNotebookDetail(null);
                             setStagingNotice(null);
@@ -3707,7 +3732,7 @@ export function WatchPanel(props: WatchPanelProps) {
                 <input
                   type="text"
                   aria-label="Search notebook tier"
-                  placeholder={`Search ${notebookTier()} entries (title, tags, tools, text)…`}
+                  placeholder={`Search ${tierLabel()} entries (title, tags, tools, text)…`}
                   value={notebookQuery()}
                   onInput={(e: Event) => {
                     setNotebookQuery((e.target as HTMLInputElement).value);
@@ -3727,16 +3752,57 @@ export function WatchPanel(props: WatchPanelProps) {
                   }}
                 />
 
+                <Show when={notebookTier() === "skills"}>
+                  <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
+                    <For
+                      each={[
+                        { id: "all", label: "All" },
+                        { id: "always-on", label: "Always on" },
+                        { id: "on-demand", label: "On demand" },
+                        { id: "adopted", label: "Adopted" },
+                      ]}
+                    >
+                      {(g) => {
+                        const active = () => notebookGroupFilter() === g.id;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setNotebookGroupFilter(g.id)}
+                            style={{
+                              padding: "2px 7px",
+                              "border-radius": "9999px",
+                              "font-size": "10px",
+                              "font-weight": active() ? 600 : 500,
+                              border: active()
+                                ? "1px solid rgba(37,99,235,0.65)"
+                                : "1px solid var(--border-weak-base, rgba(128,128,128,0.28))",
+                              background: active() ? "rgba(37,99,235,0.12)" : "transparent",
+                              color: "inherit",
+                              cursor: "pointer",
+                            }}
+                          >
+                            {g.label}
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+
                 <Show when={notebookError()}>
                   <div style={{ "font-size": "11px", color: "#dc2626" }}>{notebookError()}</div>
                 </Show>
 
                 <Show when={!notebookListCollapsed()}>
                   <Show
-                    when={(notebookList()?.entries.length ?? 0) > 0}
+                    when={notebookVisibleEntries().length > 0}
                     fallback={
                       <div style={{ "font-size": "11px", opacity: 0.75 }}>
-                        {notebookLoading() ? "Loading notebook…" : `No entries in ${notebookTier()}.`}
+                        {notebookLoading()
+                          ? "Loading notebook…"
+                          : notebookTier() === "skills" && notebookGroupFilter() !== "all"
+                            ? "No rows in this group."
+                            : `No entries in ${tierLabel()}.`}
                       </div>
                     }
                   >
@@ -3749,13 +3815,36 @@ export function WatchPanel(props: WatchPanelProps) {
                         overflow: "auto",
                       }}
                     >
-                      <For each={notebookList()?.entries ?? []}>
-                        {(item) => {
+                      <For each={notebookVisibleEntries()}>
+                        {(item, index) => {
                           const isSelected = () => selectedNotebookId() === item.id;
+                          // P0: one header per delivery group, only in the Knowledge tier.
+                          const showGroup = () => {
+                            if (!listIsKnowledge() || !groupLabel(item.group)) return false;
+                            if (index() === 0) return true;
+                            const list = notebookVisibleEntries();
+                            return list[index() - 1]?.group !== item.group;
+                          };
                           return (
-                            <button
-                              type="button"
-                              onClick={() => void openNotebookEntry(item)}
+                            <>
+                              <Show when={showGroup()}>
+                                <div
+                                  style={{
+                                    "font-size": "9.5px",
+                                    "font-weight": 600,
+                                    "text-transform": "uppercase",
+                                    "letter-spacing": "0.04em",
+                                    opacity: 0.6,
+                                    "margin-top": index() === 0 ? 0 : "6px",
+                                    "padding-left": "2px",
+                                  }}
+                                >
+                                  {groupLabel(item.group)}
+                                </div>
+                              </Show>
+                              <button
+                                type="button"
+                                onClick={() => void openNotebookEntry(item)}
                               style={{
                                 "text-align": "left",
                                 padding: "5px 7px",
@@ -3776,7 +3865,9 @@ export function WatchPanel(props: WatchPanelProps) {
                                 <span style={{ "font-size": "11.5px", "font-weight": 600 }}>{item.title}</span>
                                 <span style={{ "font-size": "10px", opacity: 0.75, "white-space": "nowrap", "font-family": "monospace" }}>
                                   {item.parked ? "parked · " : ""}
-                                  {item.entryType} · conf {item.confidence.toFixed(1)}
+                                  {listIsKnowledge()
+                                    ? `read-only · ${item.origin}`
+                                    : `${item.entryType} · conf ${item.confidence.toFixed(1)}`}
                                 </span>
                               </div>
                               <Show when={item.tags.length > 0}>
@@ -3798,6 +3889,7 @@ export function WatchPanel(props: WatchPanelProps) {
                                 </div>
                               </Show>
                             </button>
+                            </>
                           );
                         }}
                       </For>

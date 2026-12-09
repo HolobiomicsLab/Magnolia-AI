@@ -57,10 +57,12 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
     const stagingDir = join(projDir, ".magnolia", "staging");
     const entriesDir = join(projDir, ".magnolia", "entries");
     const skillDir = join(codeDir, ".opencode", "skills", "docking-site-definition");
+    const projectSkillDir = join(projDir, ".opencode", "skills", "project-skill");
     const rulesDir = join(codeDir, "rules");
     mkdirSync(stagingDir, { recursive: true });
     mkdirSync(entriesDir, { recursive: true });
     mkdirSync(skillDir, { recursive: true });
+    mkdirSync(projectSkillDir, { recursive: true });
     mkdirSync(rulesDir, { recursive: true });
 
     // Point compchem-memory module import at real source when present.
@@ -109,6 +111,12 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
       "---\nname: docking-site-definition\ndescription: Define binding pocket residues cleanly.\n---\n\nAlways inspect pocket waters.\n",
       "utf8",
     );
+    writeFileSync(
+      join(projectSkillDir, "SKILL.md"),
+      "---\nname: project-skill\ndescription: A project-only protocol.\n---\n\nRun the project check.\n",
+      "utf8",
+    );
+    writeFileSync(join(codeDir, "AGENTS.md"), "# Doctrine\nAlways cite data provenance.\n", "utf8");
     writeFileSync(join(rulesDir, "memory-setup.md"), "# Memory Rule\nFollow provenance.\n", "utf8");
 
     const envWithMem = {
@@ -135,7 +143,41 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
     assert.equal(stParsed.ok, true);
     assert.equal(stParsed.counts.staging, 2);
     assert.equal(stParsed.counts.entries, 0);
-    assert.equal(stParsed.counts.skills, 2);
+    assert.equal(stParsed.counts.skills, 4);
+    assert.equal(stParsed.entries[0].group, "memory");
+    assert.equal(stParsed.entries[0].origin, "project");
+
+    // 1b) Knowledge tier: delivery groups and origin (P0)
+    const listSkills = runSpec(notebook.buildListNotebookSpec(target, { lane: "front", tier: "skills" }));
+    assert.equal(listSkills.status, 0, listSkills.stderr);
+    const skParsed = notebook.parseLastJsonLine(listSkills.stdout, "list skills");
+    assert.equal(skParsed.counts.skills, 4);
+    const byName = Object.fromEntries(skParsed.entries.map((e) => [e.name, e]));
+    assert.equal(byName["AGENTS.md"].group, "always-on");
+    assert.equal(byName["AGENTS.md"].origin, "repo");
+    assert.equal(byName["memory-setup.md"].group, "always-on");
+    assert.equal(byName["memory-setup.md"].origin, "repo");
+    assert.equal(byName["docking-site-definition"].group, "on-demand");
+    assert.equal(byName["docking-site-definition"].origin, "repo");
+    assert.equal(byName["project-skill"].group, "on-demand");
+    assert.equal(byName["project-skill"].origin, "project");
+    // Always-on rows come before on-demand rows.
+    assert.deepEqual([...new Set(skParsed.entries.map((e) => e.group))], ["always-on", "on-demand"]);
+
+    // 1c) A launcher-created .opencode symlink must not duplicate repo skills.
+    const linkedProj = join(codeDir, "projects", "linked");
+    mkdirSync(linkedProj, { recursive: true });
+    symlinkSync(join(codeDir, ".opencode"), join(linkedProj, ".opencode"));
+    const linkedParsed = notebook.parseLastJsonLine(
+      runSpec(notebook.buildListNotebookSpec(target, { lane: "linked", tier: "skills" })).stdout,
+      "list linked skills",
+    );
+    assert.equal(linkedParsed.counts.skills, 3);
+    assert.equal(
+      linkedParsed.entries.filter((e) => e.name === "docking-site-definition").length,
+      1,
+    );
+    assert.equal(linkedParsed.entries.find((e) => e.name === "docking-site-definition").origin, "repo");
 
     // 2) Read full staging entry
     const readRes = runSpec(notebook.buildReadNotebookEntrySpec(target, { lane: "front", tier: "staging", entryId: entryOne }));

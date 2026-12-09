@@ -383,6 +383,11 @@ export const StagingEntryAction = Schema.Literals([
   "reject",
 ]);
 
+// P0: delivery group and origin for the Knowledge tier. The wire tier value
+// stays "skills"; these two fields say how a row is delivered and who owns it.
+export const NotebookGroup = Schema.Literals(["always-on", "on-demand", "adopted", "memory"]);
+export const NotebookOrigin = Schema.Literals(["repo", "project", "user", "hub"]);
+
 export const CollegiumObservePage = Schema.Literals([
   "index",
   "mine",
@@ -414,6 +419,8 @@ export const NotebookEntrySummary = Schema.Struct({
   tags: Schema.Array(Schema.String),
   tools: Schema.Array(Schema.String),
   relPath: Schema.String,
+  group: NotebookGroup,
+  origin: NotebookOrigin,
 });
 
 export const ListNotebookInput = Schema.Struct({
