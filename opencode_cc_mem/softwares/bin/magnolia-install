@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# One-stop installer for Magnolia (Linux and macOS).
+#
+# This is the orchestrator: it calls the existing installers in the right
+# order. It is dry-run by default; --run executes.
+#
+#   ./magnolia-install                 # print the plan
+#   ./magnolia-install --run           # execute, interactive at the model step
+#   ./magnolia-install --run --yes     # execute without asking (model step still
+#                                      #   needs a TTY until the one-model flow lands)
+#
+# Steps:
+#   1. preflight: OS, git, curl, python3, npm, opencode
+#   2. core:      install.sh (venv, MCP packages, magnolia on PATH)
+#   3. desktop:   install-magnolia-desktop.sh (builds the plugin)
+#   4. autostart: magnolia-autostart install
+#   5. model:     magnolia setup <project>  (interactive today)
+#   6. launch:    magnolia-desktop, else magnolia <project>
+#
+# Nothing here edits shell rc files or collects API keys.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+OPENCODE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+REPO_ROOT="$(cd "$OPENCODE_DIR/.." && pwd)"
+PINNED_OPENCODE_VERSION="2.3.0"
+PROJECT="my_project"
+DRY_RUN=1
+ASSUME_YES=0
+WITH_DESKTOP=1
+WITH_AUTOSTART=1
+
+usage() {
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --run) DRY_RUN=0 ;;
+        --dry-run) DRY_RUN=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
+        --no-desktop) WITH_DESKTOP=0 ;;
+        --no-autostart) WITH_AUTOSTART=0 ;;
+        --project) shift; PROJECT="${1:-}" ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "error: unknown option '$1' (try --help)" >&2; exit 1 ;;
+    esac
+    shift
+done
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n== %s ==\n' "$*"; }
+run() {
+    if [ "$DRY_RUN" = "1" ]; then
+        printf '  [dry-run] %s\n' "$*"
+        return 0
+    fi
+    printf '  $ %s\n' "$*"
+    "$@"
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+preflight() {
+    step "1. Preflight"
+    local os
+    os="$(uname -s)"
+    case "$os" in
+        Linux|Darwin) say "  OS: $os" ;;
+        *) say "  OS: $os — supported: Linux, macOS. Stop."; exit 1 ;;
+    esac
+    for tool in git curl python3; do
+        if need "$tool"; then say "  found: $tool"; else say "  MISSING: $tool"; exit 1; fi
+    done
+    if need npm; then say "  found: npm"; else
+        say "  MISSING: npm — the desktop plugin build needs Node/npm."
+        say "           install Node 18+ first (https://nodejs.org)."
+        WITH_DESKTOP=0
+    fi
+    if need opencode; then
+        local found
+        found="$(opencode --version 2>/dev/null | head -1)"
+        say "  found: opencode ($found)"
+        case "$found" in
+            *"$PINNED_OPENCODE_VERSION"*) ;;
+            *) say "  warning: the desktop installer pins OpenCode $PINNED_OPENCODE_VERSION."
+               say "           '$found' may not load the plugin until the pins agree." ;;
+        esac
+    else
+        say "  MISSING: opencode — install it first: npm install -g opencode-ai"
+        if [ "$DRY_RUN" = "1" ]; then
+            say "  (dry run: continuing so the plan is visible)"
+        elif [ "$ASSUME_YES" = "1" ]; then
+            run npm install -g opencode-ai
+        else
+            say "  re-run with --yes to let this script install it."
+            exit 1
+        fi
+    fi
+}
+
+core() {
+    step "2. Core (venv, MCP packages, magnolia on PATH)"
+    run bash "$REPO_ROOT/install.sh" --link
+}
+
+desktop() {
+    if [ "$WITH_DESKTOP" = "0" ]; then
+        say "  desktop: skipped (--no-desktop or npm missing)"
+        return 0
+    fi
+    step "3. Desktop plugin (build + install)"
+    run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh"
+}
+
+autostart() {
+    if [ "$WITH_AUTOSTART" = "0" ]; then
+        say "  autostart: skipped (--no-autostart)"
+        return 0
+    fi
+    step "4. Boot service"
+    run "$OPENCODE_DIR/softwares/bin/magnolia-autostart" install
+}
+
+model_step() {
+    step "5. Model choice"
+    say "  Today this is the interactive 'magnolia setup' (two questions)."
+    say "  The one-model flow (derive + verify the memory model) is the next"
+    say "  change; it will replace step 2 of that command."
+    run "$OPENCODE_DIR/softwares/bin/magnolia" setup "$PROJECT"
+}
+
+launch() {
+    step "6. First project"
+    if need magnolia-desktop; then
+        run magnolia-desktop
+    else
+        run "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+    fi
+}
+
+say "Magnolia one-stop installer"
+say "  repo:    $REPO_ROOT"
+say "  project: $PROJECT"
+if [ "$DRY_RUN" = "1" ]; then
+    say "  mode:    dry-run (use --run to execute)"
+else
+    say "  mode:    RUN"
+fi
+
+preflight
+core
+desktop
+autostart
+model_step
+launch
+
+say
+if [ "$DRY_RUN" = "1" ]; then
+    say "Dry run complete. Nothing changed."
+else
+    say "Install complete. Start with: magnolia $PROJECT"
+fi
