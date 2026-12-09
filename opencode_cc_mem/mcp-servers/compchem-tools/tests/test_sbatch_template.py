@@ -11,6 +11,7 @@ def test_sbatch_stamps_jobid(tmp_path):
         account="a",
         qos="q",
         partition="p",
+        gres="",
         time_limit="00:10:00",
         ncores=1,
         memory="1GB",
