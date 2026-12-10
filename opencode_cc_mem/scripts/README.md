@@ -26,3 +26,16 @@ The hook uses `~/.config/magnolia/project-terms-deny.txt` by default.
 
 Set the repository secret `PROJECT_TERMS_DENY` to the private list, one term
 per line. The workflow writes it to a temporary file and runs the scanner.
+
+## Release version
+
+Run from the repository root with Python 3.11 or newer.
+
+```bash
+python3 opencode_cc_mem/scripts/release_version.py --check
+python3 opencode_cc_mem/scripts/release_version.py X.Y.Z
+```
+
+The first command compares the package and citation versions with `VERSION`.
+Replace `X.Y.Z` with the release number to update those files and date the
+Unreleased entries. Use `--date YYYY-MM-DD` to override today's date.
