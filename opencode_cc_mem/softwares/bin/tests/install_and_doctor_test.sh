@@ -175,6 +175,14 @@ EOF
 
     assert_eq "$rc" "0" "doctor_healthy_exit_0"
 
+    # The import line carries the fastmcp version alone, on one line: stderr
+    # chatter from the import (boot-timing) must not leak into it.
+    if printf '%s\n' "$out" | grep -qE 'Magnolia packages import cleanly \(fastmcp ([0-9][0-9A-Za-z.]*|unknown)\)$'; then
+        pass "doctor_import_line_is_one_clean_line"
+    else
+        fail "doctor_import_line_is_one_clean_line" "out=$out"
+    fi
+
     if printf '%s\n' "$out" | grep -q "Magnolia packages import cleanly" && \
        printf '%s\n' "$out" | grep -q "OpenCode opencode 2.4.3" && \
        printf '%s\n' "$out" | grep -q "Credential file loaded" && \
