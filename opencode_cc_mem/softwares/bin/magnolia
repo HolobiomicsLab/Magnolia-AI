@@ -578,6 +578,21 @@ if isinstance(project_mcp, dict):
         else:
             print(f"warning: ignoring MCP server {name!r} in {op}", file=sys.stderr)
 
+# A project may also add an OpenCode provider (for example a local Strata
+# server) and compaction settings. Only that project gets them.
+project_providers = override.get("providers")
+if isinstance(project_providers, dict):
+    providers = cfg.setdefault("providers", {})
+    for name, provider in project_providers.items():
+        if isinstance(name, str) and isinstance(provider, dict):
+            providers[name] = provider
+        else:
+            print(f"warning: ignoring provider {name!r} in {op}", file=sys.stderr)
+project_compaction = override.get("compaction")
+if isinstance(project_compaction, dict):
+    compaction = cfg.setdefault("compaction", {})
+    compaction.update(project_compaction)
+
 # opencode v2 shape translation (2026-10-06, gate-1 follow-up). Applied ONLY
 # in v2 mode (--opencode-v2): the template stays the single source of truth
 # and v1 renders are byte-identical to before. Mappings per
