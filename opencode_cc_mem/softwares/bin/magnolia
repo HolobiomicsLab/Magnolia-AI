@@ -1753,6 +1753,11 @@ except Exception:
             echo "  OK — main model verified."
         else
             echo "  FAILED to verify '$ans'." >&2
+            if [ -n "$verify_out" ]; then
+                printf '%s\n' "$verify_out" | tail -5 \
+                    | sed -E 's/(sk-|key-)[A-Za-z0-9_-]+/<redacted>/g' \
+                    | sed 's/^/  | /' >&2
+            fi
             echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
             echo "         id must be provider/model; check credits/network." >&2
             exit 1

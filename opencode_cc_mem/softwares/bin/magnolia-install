@@ -6,15 +6,17 @@
 #
 #   ./magnolia-install                 # print the plan
 #   ./magnolia-install --run           # execute, interactive at the model step
-#   ./magnolia-install --run --yes     # also create the project without asking
+#   ./magnolia-install --run --yes     # also install and scaffold without asking
 #
 # Steps:
 #   1. preflight: OS, git, curl, python3, npm, opencode
 #   2. core:      install.sh (venv, MCP packages, magnolia on PATH)
-#   3. model:     magnolia setup <project> --no-launch (one model question)
-#   4. desktop:   install-magnolia-desktop.sh (builds the plugin)
-#   5. autostart: magnolia-autostart install for the same repo and project
-#   6. launch:    magnolia-desktop --repo-root <repo> --project <name>
+#   3. runtime:   pinned OpenCode v2.3.0 in an isolated directory
+#   4. signin:    opencode auth login, only when no provider is known
+#   5. model:     magnolia setup <project> --no-launch (one model question)
+#   6. desktop:   install-magnolia-desktop.sh (builds the plugin)
+#   7. autostart: magnolia-autostart install for the same repo and project
+#   8. launch:    magnolia-desktop --repo-root <repo> --project <name>
 #
 # The model step comes before the boot service: a service started first
 # serves memory-off and blocks the port the first launch needs.
@@ -25,6 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OPENCODE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 REPO_ROOT="$(cd "$OPENCODE_DIR/.." && pwd)"
 PINNED_OPENCODE_VERSION="2.3.0"
+OPENCODE_ASSET=""
 # Magnolia's isolated runtime, the one the desktop installer pins. Check it
 # before a global `opencode` on PATH, which may be a different version.
 ISOLATED_OPENCODE="${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
@@ -34,8 +37,13 @@ ASSUME_YES=0
 WITH_DESKTOP=1
 WITH_AUTOSTART=1
 
+# Scratch directory for the pinned OpenCode download; removed on any exit.
+RUNTIME_TMP=""
+cleanup_runtime() { [ -n "$RUNTIME_TMP" ] && rm -rf "$RUNTIME_TMP"; }
+trap cleanup_runtime EXIT
+
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -123,13 +131,175 @@ preflight() {
     fi
 }
 
+# --- pinned OpenCode runtime ------------------------------------------------
+# One version everywhere: the desktop installer refuses anything but v2.3.0,
+# so the orchestrator fetches the same release instead of leaving that stop
+# for the desktop step. Assets and checksums come from the GitHub release.
+OPENCODE_RELEASE="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}"
+
+pick_opencode_asset() {
+    local os arch
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    case "$os/$arch" in
+        Linux/x86_64)               OPENCODE_ASSET="opencode-linux-x64.tar.gz" ;;
+        Linux/aarch64|Linux/arm64)  OPENCODE_ASSET="opencode-linux-arm64.tar.gz" ;;
+        Darwin/arm64)               OPENCODE_ASSET="opencode-darwin-arm64.zip" ;;
+        Darwin/x86_64)              OPENCODE_ASSET="opencode-darwin-x64.zip" ;;
+        *)
+            say "  no pinned OpenCode build for $os/$arch."
+            say "  install v${PINNED_OPENCODE_VERSION} manually, set MAGNOLIA_OPENCODE_V2_BIN, and re-run."
+            exit 1
+            ;;
+    esac
+}
+
+sha256_file() {
+    if need sha256sum; then
+        sha256sum "$1" | awk '{print $1}'
+    elif need shasum; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+runtime() {
+    step "3. OpenCode runtime (pinned v${PINNED_OPENCODE_VERSION})"
+    local current=""
+    if [ -x "$ISOLATED_OPENCODE" ]; then
+        current="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1 || true)"
+        case "$current" in
+            *"$PINNED_OPENCODE_VERSION"*)
+                say "  found: $ISOLATED_OPENCODE ($current)"
+                return 0
+                ;;
+            *)
+                say "  replacing $ISOLATED_OPENCODE (${current:-unknown}) with v${PINNED_OPENCODE_VERSION}"
+                ;;
+        esac
+    else
+        say "  installing v${PINNED_OPENCODE_VERSION} at $ISOLATED_OPENCODE"
+    fi
+    pick_opencode_asset
+
+    if [ "$DRY_RUN" = "1" ]; then
+        say "  [dry-run] download $OPENCODE_RELEASE/$OPENCODE_ASSET"
+        say "  [dry-run] verify it against SHA256SUMS and install the binary"
+        return 0
+    fi
+
+    RUNTIME_TMP="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-opencode.XXXXXX")"
+    say "  downloading $OPENCODE_ASSET…"
+    if ! curl -fL --retry 3 --connect-timeout 20 \
+            -o "$RUNTIME_TMP/$OPENCODE_ASSET" \
+            "$OPENCODE_RELEASE/$OPENCODE_ASSET"; then
+        say "  download failed."
+        say "  install v${PINNED_OPENCODE_VERSION} manually from $OPENCODE_RELEASE"
+        say "  and re-run with MAGNOLIA_OPENCODE_V2_BIN pointing at the binary."
+        exit 1
+    fi
+
+    local expected actual
+    expected="$(curl -fsSL --max-time 30 "$OPENCODE_RELEASE/SHA256SUMS" 2>/dev/null \
+        | awk -v a="$OPENCODE_ASSET" '$2 == a {print $1}')"
+    if [ -n "$expected" ]; then
+        actual="$(sha256_file "$RUNTIME_TMP/$OPENCODE_ASSET" || true)"
+        if [ "$actual" != "$expected" ]; then
+            say "  checksum mismatch for $OPENCODE_ASSET"
+            say "    expected: $expected"
+            say "    actual:   ${actual:-unavailable}"
+            exit 1
+        fi
+        say "  checksum OK"
+    else
+        say "  warning: no checksum published for $OPENCODE_ASSET; continuing"
+    fi
+
+    case "$OPENCODE_ASSET" in
+        *.tar.gz)
+            tar -xzf "$RUNTIME_TMP/$OPENCODE_ASSET" -C "$RUNTIME_TMP"
+            ;;
+        *.zip)
+            if ! need unzip; then
+                say "  unzip is missing; cannot extract $OPENCODE_ASSET"
+                exit 1
+            fi
+            unzip -q "$RUNTIME_TMP/$OPENCODE_ASSET" -d "$RUNTIME_TMP"
+            ;;
+    esac
+
+    local found_bin=""
+    while IFS= read -r f; do
+        if [ -x "$f" ]; then found_bin="$f"; break; fi
+    done < <(find "$RUNTIME_TMP" -maxdepth 4 -type f -name opencode 2>/dev/null)
+    if [ -z "$found_bin" ]; then
+        say "  no 'opencode' binary inside $OPENCODE_ASSET"
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$ISOLATED_OPENCODE")"
+    install -m 0755 "$found_bin" "$ISOLATED_OPENCODE"
+    local installed
+    installed="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1 || true)"
+    case "$installed" in
+        *"$PINNED_OPENCODE_VERSION"*)
+            say "  installed: $installed"
+            ;;
+        *)
+            say "  installed binary reports '${installed:-nothing}', expected v${PINNED_OPENCODE_VERSION}"
+            exit 1
+            ;;
+    esac
+}
+
+# --- sign-in ----------------------------------------------------------------
+# `opencode auth list` prints provider names and where each credential comes
+# from; it never prints secret values. Any line means at least one provider
+# is usable. With none, open the provider flow once.
+signin() {
+    step "4. Sign in"
+    local bin="$ISOLATED_OPENCODE"
+    if [ ! -x "$bin" ]; then
+        bin="$(command -v opencode || true)"
+    fi
+    if [ -z "$bin" ]; then
+        say "  no opencode binary found; cannot sign in."
+        exit 1
+    fi
+    local known=""
+    # Each row is `<provider> <credential name> <stored|environment>`. A
+    # friendly "no credentials" message has no such last column, so match on
+    # the last word instead of counting rows.
+    known="$("$bin" auth list 2>/dev/null | grep -E '(stored|environment)[[:space:]]*$' || true)"
+    if [ -n "$known" ]; then
+        say "  already signed in:"
+        printf '%s\n' "$known" | sed 's/^/    /' | head -8
+        return 0
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        say "  [dry-run] $bin auth login"
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        say "  no terminal; skipping sign-in. The model step may fail to verify."
+        return 0
+    fi
+    say "  No provider is signed in. Opening the sign-in flow."
+    say "  Sign in to one provider; keys stay with OpenCode."
+    if ! "$bin" auth login; then
+        say "  sign-in failed. The model step cannot verify a model without it."
+        exit 1
+    fi
+}
+
 core() {
     step "2. Core (venv, MCP packages, magnolia on PATH)"
     run bash "$REPO_ROOT/install.sh" --link
 }
 
 model_step() {
-    step "3. Model choice"
+    step "5. Model choice"
     say "  One question: the main model. The memory model is derived from it"
     say "  (cheap class reused, else the same provider's cheap model) and"
     say "  verified with one real call. Override later: magnolia memory set."
@@ -145,7 +315,7 @@ desktop() {
         say "  desktop: skipped (--no-desktop or npm missing)"
         return 0
     fi
-    step "4. Desktop plugin (build + install)"
+    step "6. Desktop plugin (build + install)"
     run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh"
 }
 
@@ -154,13 +324,13 @@ autostart() {
         say "  autostart: skipped (--no-autostart)"
         return 0
     fi
-    step "5. Boot service"
+    step "7. Boot service"
     run "$OPENCODE_DIR/softwares/bin/magnolia-autostart" install \
         --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
 
 launch() {
-    step "6. First project"
+    step "8. First project"
     local desktop_bin=""
     if [ "$WITH_DESKTOP" = "1" ]; then
         local cand
@@ -189,6 +359,8 @@ fi
 
 preflight
 core
+runtime
+signin
 model_step
 desktop
 autostart
