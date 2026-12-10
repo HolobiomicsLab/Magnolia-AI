@@ -1,0 +1,22 @@
+name: new-user-path
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  new-user-path:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run the Linux new-user path
+        run: docker run --rm -v "$PWD":/src:ro ubuntu:24.04 bash /src/.github/scripts/new-user-path.sh
