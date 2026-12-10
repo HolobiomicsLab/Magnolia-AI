@@ -30,6 +30,11 @@ if [[ $# -eq 1 ]]; then
         echo "Build tagged releases from a clean checkout" >&2
         exit 1
     fi
+    # A release tag belongs on master: refuse a tag put on any other commit.
+    if ! git merge-base --is-ancestor HEAD refs/remotes/origin/master 2>/dev/null; then
+        echo "Tag $tag is not on origin/master (fetch it first, or tag a master commit)" >&2
+        exit 1
+    fi
 fi
 
 mkdir -p -- "$outdir"
