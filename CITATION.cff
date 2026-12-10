@@ -37,6 +37,5 @@ authors:
     family-names: Nothias
     affiliation: "Université Côte d'Azur, CNRS"
     orcid: "https://orcid.org/0000-0001-6711-6719"
-# The repository carries no tag yet. On the first release, add:
-#   version: "X.Y.Z"
-#   date-released: "YYYY-MM-DD"
+version: "2.2.0"
+date-released: "2026-12-10"

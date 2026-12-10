@@ -1,11 +1,17 @@
 {
   "name": "magnolia-desktop-plugin",
-  "version": "0.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "OpenCode Desktop (v2.3.0) GUI plugin for Project Magnolia (Linux + Windows/WSL2)",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",
+  "files": [
+    "dist/",
+    "assets/*.LICENSE.txt",
+    "LICENSE",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
