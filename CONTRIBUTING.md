@@ -74,6 +74,12 @@ A test that patches away the effect it is meant to observe is worse than no test
 out a filesystem or network call, satisfy yourself that the assertion would still fail when the
 behaviour regresses.
 
+## Version and changelog
+
+[`VERSION`](VERSION) is the source of the Magnolia version.
+From the repository root, run `python3 opencode_cc_mem/scripts/release_version.py --check`.
+Add a bullet under Unreleased in [`CHANGELOG.md`](CHANGELOG.md) in the same pull request as any user-facing change.
+
 ## Commits and pull requests
 
 - **Conventional Commits**, with a scope: `feat(tools):`, `fix(memory):`, `docs:`, `test(memory):`,
