@@ -6,17 +6,18 @@
 #
 #   ./magnolia-install                 # print the plan
 #   ./magnolia-install --run           # execute, interactive at the model step
-#   ./magnolia-install --run --yes     # execute without asking (model step still
-#                                      #   needs a TTY until the one-model flow lands)
+#   ./magnolia-install --run --yes     # also create the project without asking
 #
 # Steps:
 #   1. preflight: OS, git, curl, python3, npm, opencode
 #   2. core:      install.sh (venv, MCP packages, magnolia on PATH)
-#   3. desktop:   install-magnolia-desktop.sh (builds the plugin)
-#   4. autostart: magnolia-autostart install
-#   5. model:     magnolia setup <project>  (interactive today)
-#   6. launch:    magnolia-desktop, else magnolia <project>
+#   3. model:     magnolia setup <project> --no-launch (one model question)
+#   4. desktop:   install-magnolia-desktop.sh (builds the plugin)
+#   5. autostart: magnolia-autostart install for the same repo and project
+#   6. launch:    magnolia-desktop --repo-root <repo> --project <name>
 #
+# The model step comes before the boot service: a service started first
+# serves memory-off and blocks the port the first launch needs.
 # Nothing here edits shell rc files or collects API keys.
 set -euo pipefail
 
@@ -127,12 +128,24 @@ core() {
     run bash "$REPO_ROOT/install.sh" --link
 }
 
+model_step() {
+    step "3. Model choice"
+    say "  One question: the main model. The memory model is derived from it"
+    say "  (cheap class reused, else the same provider's cheap model) and"
+    say "  verified with one real call. Override later: magnolia memory set."
+    local setup_args=(setup "$PROJECT" --no-launch)
+    if [ "$ASSUME_YES" = "1" ]; then
+        setup_args+=(--yes)
+    fi
+    run "$OPENCODE_DIR/softwares/bin/magnolia" "${setup_args[@]}"
+}
+
 desktop() {
     if [ "$WITH_DESKTOP" = "0" ]; then
         say "  desktop: skipped (--no-desktop or npm missing)"
         return 0
     fi
-    step "3. Desktop plugin (build + install)"
+    step "4. Desktop plugin (build + install)"
     run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh"
 }
 
@@ -141,16 +154,9 @@ autostart() {
         say "  autostart: skipped (--no-autostart)"
         return 0
     fi
-    step "4. Boot service"
-    run "$OPENCODE_DIR/softwares/bin/magnolia-autostart" install
-}
-
-model_step() {
-    step "5. Model choice"
-    say "  One question: the main model. The memory model is derived from it"
-    say "  (cheap class reused, else the same provider's cheap model) and"
-    say "  verified with one real call. Override later: magnolia memory set."
-    run "$OPENCODE_DIR/softwares/bin/magnolia" setup "$PROJECT"
+    step "5. Boot service"
+    run "$OPENCODE_DIR/softwares/bin/magnolia-autostart" install \
+        --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
 
 launch() {
@@ -163,7 +169,7 @@ launch() {
         done
     fi
     if [ -n "$desktop_bin" ]; then
-        run "$desktop_bin"
+        run "$desktop_bin" --repo-root "$REPO_ROOT" --project "$PROJECT"
     else
         if [ "$WITH_DESKTOP" = "1" ]; then
             say "  magnolia-desktop not found; falling back to the terminal launcher."
@@ -183,9 +189,9 @@ fi
 
 preflight
 core
+model_step
 desktop
 autostart
-model_step
 launch
 
 say

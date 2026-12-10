@@ -15,7 +15,22 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+# Follow symlinks portably: macOS has no `realpath` before Ventura, and
+# `readlink -f` is GNU-only. `cd -P` is POSIX and every shell has it.
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]}" dir target
+    while [ -L "$src" ]; do
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        target="$(readlink "$src")"
+        case "$target" in
+            /*) src="$target" ;;
+            *)  src="$dir/$target" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
 # softwares/bin/magnolia → opencode_cc_mem/
 OPENCODE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # opencode_cc_mem/ → repo root
@@ -109,6 +124,10 @@ Setup (two-step, run once):
                    rules/memory-setup.md). Choices persist in
                    .magnolia/llm-setup.json and are re-injected into
                    opencode.json on every launch.
+  --no-launch      With setup: stop when setup finishes; do not open the
+                   project. Used by the one-stop installer.
+  --yes            With setup: create a missing project without asking and
+                   write the empty GOAL.md template.
 
 Options:
   --opencode-v2    Launch the opencode v2 binary (pinned at
@@ -317,6 +336,14 @@ prompt_create_project() {
     echo "Project '$proj' does not exist at $PROJECTS_DIR/$proj/" >&2
     echo >&2
     local answer
+    if [ "$ASSUME_YES" = "1" ]; then
+        # Non-interactive install (--yes): create with the empty goal template.
+        create_project_structure "$proj"
+        write_goal_md "$proj" ""
+        echo "Project '$proj' ready (goal template written)." >&2
+        echo >&2
+        return 0
+    fi
     if ! answer="$(_read_from_tty "Create it? [y/N] ")"; then
         echo >&2
         echo "error: no controlling terminal — cannot prompt to create project." >&2
@@ -1885,10 +1912,14 @@ SETUP=0
 PROFILE=""
 PROJECT=""
 PRINT_ENV=0
+NO_LAUNCH=0
+ASSUME_YES=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --critic) CRITIC=1 ;;
         setup) SETUP=1 ;;
+        --no-launch) NO_LAUNCH=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
         --opencode-v2) export MAGNOLIA_OPENCODE_V2=1 ;;
         --print-env) PRINT_ENV=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -2048,9 +2079,9 @@ fi
 # Two-step interactive setup (step 2 can be deferred to the agent).
 if [ "$SETUP" = "1" ]; then
     setup_run
-    if [ -z "$PROJECT" ]; then
+    if [ "$NO_LAUNCH" = "1" ]; then
         echo
-        echo "Launch a project with: magnolia <project>"
+        echo "Setup-only run: not launching. Start later with: magnolia $PROJECT"
         exit 0
     fi
     echo
