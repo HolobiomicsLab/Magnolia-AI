@@ -1991,7 +1991,7 @@ fi
 
 # Same rule as magnolia-desktop: a project is one path component. Without
 # this, a typo like '..' or 'a/b' writes outside opencode_cc_mem/projects/.
-if ! printf '%s' "$PROJECT" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+if [[ ! "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     echo "error: invalid project name '$PROJECT' (expected [A-Za-z0-9][A-Za-z0-9._-]*)" >&2
     exit 1
 fi
