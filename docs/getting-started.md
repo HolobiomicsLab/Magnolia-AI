@@ -113,8 +113,8 @@ python3 -m venv .venv
   -e opencode_cc_mem/mcp-servers/compchem-memory
 ```
 
-The repository currently requires collaborator access. A clone error may concern
-GitHub access or Git authentication, before Python is involved.
+The repository is public. A clone error concerns network access or Git itself,
+before Python is involved.
 
 Install **both packages in the same environment**: execution imports memory. If pip
 is absent, run `.venv/bin/python3 -m ensurepip --upgrade` and retry. Use the explicit

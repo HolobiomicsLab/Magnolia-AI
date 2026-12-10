@@ -1159,7 +1159,8 @@ cmd_doctor() {
                        MAGNOLIA_RULES_DIR="$OPENCODE_DIR/rules" \
                        MAGNOLIA_DISABLE_BACKGROUND_POLLER=1 \
                        "$PYTHON_CMD" -c 'import compchem_tools.server, compchem_memory.server, fastmcp; print(getattr(fastmcp, "__version__", "unknown"))' 2>&1)"; then
-            _ok "Magnolia packages import cleanly (fastmcp $imp_info)"
+            # stderr is captured for the failure detail; the version is the last line.
+            _ok "Magnolia packages import cleanly (fastmcp $(printf '%s' "$imp_info" | tail -n 1))"
         else
             _fail "Magnolia Python packages failed to import — run ./install.sh"
             echo "         detail: $(printf '%s' "$imp_info" | tail -n 1)"
