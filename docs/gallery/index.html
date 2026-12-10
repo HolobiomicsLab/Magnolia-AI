@@ -10,7 +10,10 @@
 
   <meta property="og:title" content="Gallery · Magnolia">
   <meta property="og:description" content="A first session in a terminal, and figures from projects the research team ran with Magnolia.">
-  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/social-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
   <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
@@ -49,8 +52,8 @@
     <p>The first section shows a real first session in a terminal. The figures that follow come from the <a href="https://arxiv.org/abs/2610.27230">Magnolia preprint</a> and are reproduced under its CC BY 4.0 licence. Each belongs to a project the research team ran with Magnolia. The paper gives the methods, the baselines and the limits of each case.</p>
 
 <h2 id="first-session">A first session, as recorded</h2>
-<p class="facts">Clean Ubuntu 24.04 container · OpenCode 2.3.0 · 10 December 2026</p>
-<p>These are terminal captures of one run on a freshly installed Magnolia, with a hosted model. The requests follow the first-session check of the <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/master/docs/getting-started.md">installation guide</a>. The optional literature server was switched off, as the guide advises when it is not running.</p>
+<p class="facts">Clean Ubuntu 24.04 container · OpenCode 2.3.0 · Mistral Large · 10 December 2026</p>
+<p>These are terminal captures of one run on a freshly installed Magnolia, with Mistral Large as the main model and Mistral Small for the background memory. The requests follow the first-session check of the <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/master/docs/getting-started.md">installation guide</a>. The optional literature server was switched off, as the guide advises when it is not running.</p>
 <figure class="plate"><img src="/Magnolia-AI/assets/gallery/session-recorded-command.png" width="1500" height="796" loading="lazy" alt="Terminal capture: the agent reports a recorded shell command, its exit status and the session file that holds the event."><figcaption>The agent runs a harmless command through the recorded shell, then shows the exit status and the session file that holds the event.</figcaption></figure>
 <figure class="plate"><img src="/Magnolia-AI/assets/gallery/session-staged-note.png" width="1500" height="796" loading="lazy" alt="Terminal capture: a note in staging with its tags and identifier, and the agent asking whether to confirm it."><figcaption>A note is written to staging and shown with its identifier. The agent asks before confirming it.</figcaption></figure>
 <figure class="plate"><img src="/Magnolia-AI/assets/gallery/session-new-session.png" width="1500" height="796" loading="lazy" alt="Terminal capture: in a new session the agent answers from the confirmed note and names the file it comes from."><figcaption>After a restart, a new session answers from the confirmed note and names the file it comes from.</figcaption></figure>
