@@ -141,7 +141,7 @@ Options:
                    it. Config is rendered in v2 shape (mcp.servers,
                    permissions rules; plugins/instructions dropped — v1
                    plugin code does not run under v2 until the dual-shape
-                   port lands, and v2 never loads `instructions`, so
+                   port lands, and v2 never loads \`instructions\`, so
                    boot-context injection waits for the plugin port).
   --print-env      Debug: resolve everything (binary, version, db, project,
                    profile flags), print it, and exit without launching.

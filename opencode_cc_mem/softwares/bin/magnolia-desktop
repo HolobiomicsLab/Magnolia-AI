@@ -396,6 +396,9 @@ resolve_mode() {
     echo "desktop"
     return
   fi
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    warn "opencode-desktop not found; serving headless. Install it from https://github.com/anomalyco/opencode/releases/tag/v2.3.0 to get the GUI."
+  fi
   echo "serve"
 }
 

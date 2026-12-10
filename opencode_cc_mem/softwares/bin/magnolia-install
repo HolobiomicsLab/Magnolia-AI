@@ -38,10 +38,16 @@ DRY_RUN=1
 ASSUME_YES=0
 WITH_DESKTOP=1
 WITH_AUTOSTART=1
+DESKTOP_APP_OK=1
 
 # Scratch directory for the pinned OpenCode download; removed on any exit.
 RUNTIME_TMP=""
-cleanup_runtime() { [ -n "$RUNTIME_TMP" ] && rm -rf "$RUNTIME_TMP"; }
+cleanup_runtime() {
+    if [ -n "$RUNTIME_TMP" ]; then
+        rm -rf "$RUNTIME_TMP"
+    fi
+    return 0
+}
 trap cleanup_runtime EXIT
 
 usage() {
@@ -99,6 +105,18 @@ preflight() {
         say "  MISSING: npm — the desktop plugin build needs Node/npm."
         say "           install Node 18+ first (https://nodejs.org)."
         WITH_DESKTOP=0
+    fi
+    if [ "$WITH_DESKTOP" = "1" ]; then
+        if command -v opencode-desktop >/dev/null 2>&1; then
+            say "  found: opencode-desktop (GUI app)"
+        else
+            DESKTOP_APP_OK=0
+            say "  MISSING: opencode-desktop (the GUI app)."
+            say "           Install it for your OS (.deb/.rpm/.AppImage/.dmg):"
+            say "           https://github.com/anomalyco/opencode/releases/tag/v${PINNED_OPENCODE_VERSION}"
+            say "           The plugin is still installed; the last step falls"
+            say "           back to the terminal UI until the app is present."
+        fi
     fi
     local found="" source=""
     if [ -x "$ISOLATED_OPENCODE" ]; then
@@ -338,10 +356,12 @@ launch() {
             if [ -x "$cand" ]; then desktop_bin="$cand"; break; fi
         done
     fi
-    if [ -n "$desktop_bin" ]; then
+    if [ -n "$desktop_bin" ] && [ "$DESKTOP_APP_OK" = "1" ]; then
         run "$desktop_bin" --repo-root "$REPO_ROOT" --project "$PROJECT"
     else
-        if [ "$WITH_DESKTOP" = "1" ]; then
+        if [ -n "$desktop_bin" ]; then
+            say "  opencode-desktop is missing; opening the terminal UI instead."
+        elif [ "$WITH_DESKTOP" = "1" ]; then
             say "  magnolia-desktop not found; falling back to the terminal launcher."
         fi
         run "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
