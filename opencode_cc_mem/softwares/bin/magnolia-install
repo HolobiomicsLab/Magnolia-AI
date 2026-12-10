@@ -20,7 +20,9 @@
 #
 # The model step comes before the boot service: a service started first
 # serves memory-off and blocks the port the first launch needs.
-# Nothing here edits shell rc files or collects API keys.
+# No key is asked for here. The boot service may copy an existing
+# OPENCODE_GO_API_KEY / OPENCODE_API_KEY / DEEPSEEK_API_KEY from your
+# environment or ~/.bashrc into a mode-600 file, so it can run at boot.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
