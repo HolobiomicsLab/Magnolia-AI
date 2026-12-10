@@ -64,6 +64,12 @@ def test_release_notes(tree):
     assert not result.stdout
     assert "2.0.0" in result.stderr
 
+    changelog.write_text(content + f"\n{section}", encoding="utf-8")
+    result = run_version("--notes", "2.2.0", "--root", tree)
+    assert result.returncode == 1
+    assert not result.stdout
+    assert "found 2" in result.stderr
+
 
 @pytest.mark.parametrize("first_release", [False, True])
 def test_bump(tree, first_release):

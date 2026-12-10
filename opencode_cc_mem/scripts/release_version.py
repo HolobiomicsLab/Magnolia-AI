@@ -112,9 +112,10 @@ def release_changelog(content: str, version: str, release_date: str) -> str:
 
 def release_notes(content: str, version: str) -> str:
     """Return one version's changelog section as Markdown."""
-    heading = re.search(rf"^## {re.escape(version)} - \d{{4}}-\d{{2}}-\d{{2}}[ \t]*$", content, re.MULTILINE)
-    if heading is None:
-        raise ValueError(f"{CHANGELOG}: missing section for {version}")
+    headings = version_headings(content, version)
+    if len(headings) != 1:
+        raise ValueError(f"{CHANGELOG}: expected one section for {version}, found {len(headings)}")
+    heading = headings[0]
     remainder = content[heading.end():]
     next_heading = re.search(r"^##[ \t]+", remainder, re.MULTILINE)
     body = remainder[:next_heading.start()] if next_heading else remainder
