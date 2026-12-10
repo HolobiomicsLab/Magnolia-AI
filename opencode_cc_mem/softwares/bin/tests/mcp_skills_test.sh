@@ -71,9 +71,14 @@ case "${1:-}" in
         printf '%s\n' "$*" >> "$STUB_STATE/cli"
         case "$2" in
             get)
+                [ "${STUB_FAIL_FLAGS_READ:-0}:$4" != "1:OPENCODE_FLAGS" ] || exit 1
                 if [ -f "$STUB_STATE/$4" ]; then cat "$STUB_STATE/$4"; fi
                 ;;
-            set) printf '%s\n' "$5" > "$STUB_STATE/$4" ;;
+            set)
+                [ "${STUB_FAIL_FLAGS_WRITE:-0}:$4" != "1:OPENCODE_FLAGS" ] || exit 1
+                printf '%s\n' "$5" > "$STUB_STATE/$4"
+                ;;
+            unset) rm -f "$STUB_STATE/$4" ;;
             status) printf '%s\n' "${STUB_SERVICE_STATUS:-http://127.0.0.1:49999}" ;;
         esac
         ;;
@@ -287,12 +292,15 @@ test_doctor() {
     assert_match "$OUT" '\[(WARN|FAIL)\].*collegium.*skill' "doctor diagnoses missing served skill"
     assert_eq "$(grep -c '^GET /api/skill ' "$STUB_STATE/requests")" 3 "missing skill stops after three tries"
 
-    printf 'todo,mcp_skills\n' > "$STUB_STATE/OPENCODE_FLAGS"
+    printf 'foo,mcp_skills\n' > "$STUB_STATE/OPENCODE_FLAGS"
     : > "$STUB_STATE/cli"
     MAGNOLIA_MCP_SKILLS=0 run doctor demo
-    assert_eq "$(grep -c 'OPENCODE_FLAGS' "$STUB_STATE/cli")" 0 "switch off: doctor asks nothing about service flags"
-    assert_eq "$(printf '%s\n' "$OUT" | grep -c 'mcp_skills')" 0 "switch off: doctor says nothing about MCP skills"
+    assert_eq "$(printf '%s\n' "$OUT" | grep -cE '\[WARN\].*OPENCODE_FLAGS.*mcp_skills.*magnolia service mcp-skills off')" 1 "switch off: doctor warns once and names the off command"
     assert_eq "$(grep -c '^GET /api/skill ' "$STUB_STATE/requests")" 3 "switch off skips project HTTP checks"
+    rm -f "$STUB_STATE/OPENCODE_FLAGS"
+    MAGNOLIA_MCP_SKILLS=0 run doctor demo
+    assert_eq "$(printf '%s\n' "$OUT" | grep -c 'magnolia service mcp-skills off')" 0 "doctor is quiet with no recorded flags"
+    printf 'todo,mcp_skills\n' > "$STUB_STATE/OPENCODE_FLAGS"
 
     rm -f "$SIDE"
     printf '%s\n' '{"servers":{
@@ -386,12 +394,104 @@ test_reconnect() {
     assert_eq "$(grep -c 'reload' "$STUB_STATE/cli")" 0 "launcher never reloads OpenCode"
 }
 
+test_mcp_skills_off() {
+    local flags="$STUB_STATE/OPENCODE_FLAGS" cli="$STUB_STATE/cli"
+    local writes='^service (set|unset) env OPENCODE_FLAGS( |$)'
+    local stopped='stopped' recorded
+    unset MAGNOLIA_MCP_SKILLS
+    rm -f "$flags"
+    : > "$cli"
+    run service mcp-skills off
+    assert_eq "$RC" 0 "off succeeds with no recorded flags"
+    assert_match "$OUT" 'nothing to remove' "off explains the missing flag"
+    assert_eq "$(grep -cE "$writes|^service restart$" "$cli")" 0 "off does not write or restart without a flag"
+
+    printf 'foo,mcp_skills,bar\n' > "$flags"
+    : > "$cli"
+    STUB_SERVICE_STATUS="$stopped" run service mcp-skills off
+    assert_eq "$RC" 0 "off succeeds with the service stopped"
+    assert_eq "$(grep -E "$writes|^service restart$" "$cli")" 'service set env OPENCODE_FLAGS foo,bar' "off keeps both other flags without restarting"
+    assert_match "$OUT" 'foo,bar' "off reports the remaining flags"
+
+    printf 'mcp_skills\n' > "$flags"
+    : > "$cli"
+    STUB_SERVICE_STATUS="$stopped" run service mcp-skills off
+    assert_eq "$RC" 0 "off succeeds with only mcp_skills recorded"
+    assert_eq "$(grep -E "$writes" "$cli")" 'service unset env OPENCODE_FLAGS' "off unsets the last flag"
+    [ ! -e "$flags" ] && pass "off clears the recorded list" \
+        || fail "off clears the recorded list" "OPENCODE_FLAGS is still recorded"
+
+    printf 'all\n' > "$flags"
+    STUB_SERVICE_STATUS="$stopped" run service mcp-skills off
+    assert_eq "$RC" 0 "off succeeds with the wildcard recorded"
+    assert_eq "$(cat "$flags")" 'all,-mcp_skills' "off keeps the wildcard and negates mcp_skills"
+    for recorded in 'all,-mcp_skills' 'foo,-mcp_skills'; do
+        printf '%s\n' "$recorded" > "$flags"
+        : > "$cli"
+        run service mcp-skills off
+        assert_eq "$RC" 0 "off succeeds with '$recorded' recorded"
+        assert_match "$OUT" 'nothing to remove' "off reports mcp_skills already disabled in '$recorded'"
+        assert_eq "$(grep -cE "$writes" "$cli")" 0 "off leaves '$recorded' unchanged"
+    done
+
+    printf ' mcp_skills , all ,mcp_skills, -media_blob \r\n' > "$flags"
+    STUB_SERVICE_STATUS="$stopped" run service mcp-skills off
+    assert_eq "$(cat "$flags")" ' all , -media_blob ,-mcp_skills' "off drops duplicates and preserves the other entries verbatim"
+
+    printf 'foo,mcp_skills\n' > "$flags"
+    : > "$cli"
+    run service mcp-skills off
+    assert_eq "$RC" 1 "off refuses while the service is running"
+    assert_match "$OUT" 'magnolia service mcp-skills off --restart' "off refusal names the restart command"
+    assert_eq "$(grep -cE "$writes|^service restart$" "$cli")" 0 "off refusal leaves the service untouched"
+
+    : > "$cli"
+    MAGNOLIA_MCP_SKILLS=1 run service mcp-skills off --restart
+    assert_eq "$RC" 0 "off with --restart succeeds while the service is running"
+    assert_eq "$(grep -E "$writes|^service restart$" "$cli")" $'service set env OPENCODE_FLAGS foo\nservice restart' "off writes before restarting and does not restore mcp_skills"
+    assert_eq "$(cat "$flags")" 'foo' "off keeps mcp_skills disabled after restarting"
+    assert_match "$OUT" 'MAGNOLIA_MCP_SKILLS.*still set.*start\|restart' "off warns that the opt-in still records the flag"
+
+    printf 'foo,mcp_skills\n' > "$flags"
+    : > "$cli"
+    STUB_SERVICE_STATUS="$stopped" run service mcp-skills off --restart
+    assert_eq "$RC" 0 "off with --restart succeeds with the service stopped"
+    assert_eq "$(grep -E "$writes|^service restart$" "$cli")" 'service set env OPENCODE_FLAGS foo' "off with --restart leaves a stopped service stopped"
+
+    for recorded in '' on; do
+        run service mcp-skills ${recorded:+"$recorded"}
+        assert_eq "$RC" 1 "off rejects sub-action '$recorded'"
+        assert_match "$OUT" 'magnolia service mcp-skills off \[--restart\]' "off reports usage for sub-action '$recorded'"
+    done
+    run service mcp-skills off --unknown
+    assert_eq "$RC" 1 "off rejects unknown options"
+    assert_match "$OUT" '--unknown' "off identifies the unknown option"
+    MAGNOLIA_OPENCODE_V2=0 run service mcp-skills off
+    assert_eq "$RC" 1 "off requires v2 mode"
+    assert_match "$OUT" 'requires OpenCode v2' "off names the v2 requirement"
+    MAGNOLIA_OPENCODE_V2_BIN="$ROOT/bin/none" run service mcp-skills off
+    assert_eq "$RC" 1 "off requires the v2 binary"
+    assert_match "$OUT" 'opencode v2 binary not found' "off reports the missing binary"
+
+    printf 'foo,mcp_skills\n' > "$flags"
+    : > "$cli"
+    STUB_FAIL_FLAGS_READ=1 run service mcp-skills off --restart
+    assert_eq "$RC" 1 "off fails when the flags cannot be read"
+    assert_match "$OUT" 'could not read persisted OpenCode service OPENCODE_FLAGS' "off reports the read error"
+    assert_eq "$(grep -cE "$writes|^service restart$" "$cli")" 0 "off leaves the service untouched after a read error"
+    STUB_FAIL_FLAGS_WRITE=1 run service mcp-skills off --restart
+    assert_eq "$RC" 1 "off fails when the flags cannot be written"
+    assert_match "$OUT" 'could not remove mcp_skills' "off reports the write error"
+    assert_eq "$(grep -c '^service restart$' "$cli")" 0 "off does not restart after a write error"
+}
+
 prepare
 test_launch
 if start_http "$(cd "$PROJECT" && pwd -P)"; then
     test_doctor
     test_reconnect
 fi
+test_mcp_skills_off
 
 echo "Total: $PASS_COUNT passed, $FAIL_COUNT failed"
 [ "$FAIL_COUNT" -eq 0 ]
