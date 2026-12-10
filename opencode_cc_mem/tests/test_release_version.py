@@ -42,6 +42,28 @@ def test_check_repository():
     assert result.returncode == 0, result.stderr
 
 
+def test_release_notes(tree):
+    changelog = tree / "CHANGELOG.md"
+    section = "## 2.2.0 - 2026-12-10\n\n### Added\n\n- Release entry.\n"
+    content = (
+        "## Unreleased\n\n- Pending entry.\n\n"
+        "## 2.2.1 - 2026-12-11\n\n- Later entry.\n\n"
+        f"{section}\n"
+        "## 2.1.0 - 2026-12-01\n\n- Earlier entry.\n"
+    )
+    changelog.write_text(content, encoding="utf-8")
+
+    result = run_version("--notes", "2.2.0", "--root", tree)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == section
+    assert changelog.read_text(encoding="utf-8") == content
+
+    result = run_version("--notes", "2.0.0", "--root", tree)
+    assert result.returncode == 1
+    assert not result.stdout
+    assert "2.0.0" in result.stderr
+
+
 @pytest.mark.parametrize("first_release", [False, True])
 def test_bump(tree, first_release):
     citation = tree / "CITATION.cff"
