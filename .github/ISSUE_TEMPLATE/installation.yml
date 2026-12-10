@@ -1,0 +1,42 @@
+name: Installation problem
+description: Report a failed Magnolia installation.
+body:
+  - type: markdown
+    attributes:
+      value: Remove usernames, account names, home and cluster paths, and keys or tokens before posting.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+    validations:
+      required: true
+  - type: input
+    id: python-version
+    attributes:
+      label: Python version
+      description: Paste the output of `python3 --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: install-output
+    attributes:
+      label: Installer output
+      description: Paste the full, redacted output of `./install.sh`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: doctor-output
+    attributes:
+      label: Magnolia diagnostics
+      description: Paste the full, redacted output of `magnolia doctor` or say why it could not run.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: opencode-install
+    attributes:
+      label: How did you install OpenCode?
+      description: Give the install method, or say if OpenCode was unavailable.
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Magnolia documentation
+    url: https://magnolia.cnrs.fr/docs/
+    about: Start here for setup and usage guides.
+  - name: Troubleshooting
+    url: https://magnolia.cnrs.fr/docs/troubleshooting/
+    about: Check common problems before opening an issue.
