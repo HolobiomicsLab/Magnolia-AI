@@ -15,6 +15,7 @@
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
   <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/showcase.css">
   <script src="/Magnolia-AI/assets/docs.js" defer></script>
 </head>
 <body>
@@ -31,7 +32,7 @@
   <main id="main">
   <section class="hero"><div class="wrap hero-grid">
     <div>
-      <p class="kicker">AI for computational chemistry</p>
+      <p class="kicker">AI for computational research</p>
       <h1>Research that remembers.</h1>
       <p>Magnolia is a research agent that keeps a readable notebook of your computational work. When you return to a project, you can recover what ran, what failed and why you changed course.</p>
       <div class="actions">
@@ -61,12 +62,60 @@
     </div>
   </section>
 
+  <section class="section wrap wide" id="works-with">
+    <h2>Works with the programs you already run.</h2>
+    <p class="section-lead">Magnolia drives software installed on your machine or your cluster and records each run. Typed wrappers cover computational chemistry today. Any other command-line program runs through the recorded shell.</p>
+    <div class="toolgrid">
+      <article><h3>Computational chemistry</h3><p class="tools">P2Rank · HADDOCK3 · gnina · GROMACS · ORCA · Gaussian · xTB · ACPYPE</p><p>Typed wrappers with written protocols for binding sites, docking, molecular dynamics and quantum chemistry.</p><a href="/Magnolia-AI/docs/tools/">Scientific tools <span aria-hidden="true">→</span></a></article>
+      <article><h3>Clusters</h3><p class="tools">Slurm · SSH</p><p>Submit a checked job, follow it to its final state and bring the results back into the run record.</p><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC <span aria-hidden="true">→</span></a></article>
+      <article><h3>Any command-line program</h3><p class="tools">run_shell · magnolia-run</p><p>A workflow with no wrapper still leaves its exact command, exit status and output files in the notebook.</p><a href="/Magnolia-AI/docs/tools/#execution">Execution routes <span aria-hidden="true">→</span></a></article>
+      <article><h3>Literature</h3><p class="tools">Perspicacité · MCP</p><p>With the optional Perspicacité server running, a literature survey ends in the notebook as an annotated entry carrying its DOIs.</p><a href="https://github.com/HolobiomicsLab/Perspicacite-AI">Perspicacité <span aria-hidden="true">→</span></a></article>
+    </div>
+  </section>
+
+  <section class="section band"><div class="wrap">
+    <h2>From the case studies.</h2>
+    <p class="section-lead">Figures from the preprint, produced in projects the research team ran with Magnolia.</p>
+    <div class="teaser">
+      <figure><img src="/Magnolia-AI/assets/gallery/overall_aromatiques.png" width="1500" height="1105" loading="lazy" alt="Four panels comparing computed electronic properties of 179 aromatic compounds across methods."><figcaption><strong>Quantum chemistry</strong>179 aromatic compounds screened with two levels of theory.</figcaption></figure>
+      <figure><img src="/Magnolia-AI/assets/gallery/summary_butane.png" width="1500" height="1097" loading="lazy" alt="Automated analysis of two molecular dynamics trajectories of butane."><figcaption><strong>Molecular dynamics</strong>A classical and an ab initio trajectory of butane, analysed side by side.</figcaption></figure>
+      <figure><img src="/Magnolia-AI/assets/gallery/fig3_restraint.png" width="1500" height="848" loading="lazy" alt="Docking scores of a protein–peptide campaign under successive protocols."><figcaption><strong>Docking</strong>A protein–peptide campaign, including the protocol that had to be corrected.</figcaption></figure>
+    </div>
+    <p><a href="/Magnolia-AI/docs/gallery/">Open the gallery <span aria-hidden="true">→</span></a></p>
+  </div></section>
+
+  <section class="section wrap wide" id="beyond">
+    <h2>The notebook is not tied to chemistry.</h2>
+    <p class="section-lead">The notebook, the review of what was learnt and the record of each run do not depend on chemistry. A new field brings its own programs and its own criteria.</p>
+    <div class="split">
+      <div><h3>What carries over unchanged</h3><ul>
+        <li>A project notebook in Markdown that you can read, edit and version.</li>
+        <li>Notes that become standing rules only after a person agrees.</li>
+        <li>Commands, job identifiers and outcomes recorded as they happen.</li>
+        <li>Job follow-up on a Slurm cluster, and MCP servers that another client can connect to.</li>
+      </ul></div>
+      <div><h3>What a new field brings</h3><ul>
+        <li>Its programs, wrapped or run through the recorded shell.</li>
+        <li>Its written procedures, as skills loaded when a task calls for them.</li>
+        <li>The checks that say when a result is valid.</li>
+      </ul></div>
+    </div>
+    <p>The worked examples include a preprocessing comparison on a metabolomics feature table next to a quantum chemistry run. The general design does not by itself establish tested support in another field: start from one procedure people already trust. <a href="/Magnolia-AI/docs/integrations/#domain">Adapt to a domain</a> · <a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></p>
+  </section>
+
   <section class="section band"><div class="wrap evidence">
     <h2>Developed through real chemistry projects.</h2>
     <div><p>The preprint describes four case studies spanning quantum chemistry, molecular dynamics and docking. The research team uses them to examine what a written record can carry forward between sessions.</p>
     <p>Magnolia is research software under active development. Researchers review the procedures, records and conclusions.</p>
     <p><a href="https://arxiv.org/abs/2610.27230">Read the preprint</a> · <a href="/Magnolia-AI/docs/project/">Project, source and citation</a></p></div>
   </div></section>
+  <section class="section wrap wide" id="ecosystem">
+    <h2>From the same lab.</h2>
+    <div class="ecosystem">
+      <article><h3>Perspicacité</h3><p>An assistant for finding and reading the scientific literature. Magnolia connects to it as an optional MCP server.</p><a class="more" href="https://github.com/HolobiomicsLab/Perspicacite-AI">Perspicacité on GitHub <span aria-hidden="true">→</span></a></article>
+      <article><h3>ASB Skill Collections</h3><p>Skills and software-tool records for scientific agents, distilled from published method papers and released for ten domains, from metabolomics to astronomy. A source of written procedures when you adapt Magnolia to another field; the combination is not yet a documented route.</p><a class="more" href="https://github.com/HolobiomicsLab/asb-skill-collections">ASB Skill Collections on GitHub <span aria-hidden="true">→</span></a></article>
+    </div>
+  </section>
 </main>
 
   <footer class="footer"><div class="wrap footer-inner">

@@ -15,6 +15,7 @@
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
   <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/showcase.css">
   <script src="/Magnolia-AI/assets/docs.js" defer></script>
 </head>
 <body>
@@ -31,7 +32,7 @@
   <main id="main">
   <section class="hero"><div class="wrap hero-grid">
     <div>
-      <p class="kicker">IA pour la chimie computationnelle</p>
+      <p class="kicker">IA pour la recherche computationnelle</p>
       <h1>La recherche garde le fil.</h1>
       <p>Magnolia est un agent de recherche qui tient un carnet lisible de vos travaux de calcul. Quand vous reprenez un projet, vous retrouvez les calculs lancés, les échecs et les raisons de vos choix.</p>
       <div class="actions">
@@ -61,12 +62,60 @@
     </div>
   </section>
 
+  <section class="section wrap wide" id="outils">
+    <h2>Fonctionne avec les programmes que vous utilisez déjà.</h2>
+    <p class="section-lead">Magnolia pilote des logiciels installés sur votre machine ou votre cluster et consigne chaque exécution. Des interfaces dédiées couvrent aujourd’hui la chimie computationnelle. Tout autre programme en ligne de commande passe par le shell consigné.</p>
+    <div class="toolgrid">
+      <article><h3>Chimie computationnelle</h3><p class="tools">P2Rank · HADDOCK3 · gnina · GROMACS · ORCA · Gaussian · xTB · ACPYPE</p><p>Des interfaces dédiées et des protocoles écrits pour les sites de liaison, le docking, la dynamique moléculaire et la chimie quantique.</p><a href="/Magnolia-AI/docs/tools/" hreflang="en">Outils scientifiques (EN) <span aria-hidden="true">→</span></a></article>
+      <article><h3>Clusters de calcul</h3><p class="tools">Slurm · SSH</p><p>Soumettez un calcul vérifié, suivez-le jusqu’à son état final et rapatriez les résultats dans la trace de l’exécution.</p><a href="/Magnolia-AI/docs/hpc/" hreflang="en">Slurm et HPC (EN) <span aria-hidden="true">→</span></a></article>
+      <article><h3>Tout programme en ligne de commande</h3><p class="tools">run_shell · magnolia-run</p><p>Un traitement sans interface dédiée laisse quand même dans le carnet sa commande exacte, son code de sortie et ses fichiers produits.</p><a href="/Magnolia-AI/docs/tools/#execution" hreflang="en">Modes d’exécution (EN) <span aria-hidden="true">→</span></a></article>
+      <article><h3>Littérature scientifique</h3><p class="tools">Perspicacité · MCP</p><p>Avec le serveur optionnel Perspicacité, une recherche bibliographique aboutit dans le carnet sous la forme d’une entrée annotée, avec ses DOI.</p><a href="https://github.com/HolobiomicsLab/Perspicacite-AI">Perspicacité <span aria-hidden="true">→</span></a></article>
+    </div>
+  </section>
+
+  <section class="section band"><div class="wrap">
+    <h2>Extraits des études de cas.</h2>
+    <p class="section-lead">Des figures de la prépublication, issues de projets que l’équipe de recherche a menés avec Magnolia.</p>
+    <div class="teaser">
+      <figure><img src="/Magnolia-AI/assets/gallery/overall_aromatiques.png" width="1500" height="1105" loading="lazy" alt="Quatre panneaux comparant des propriétés électroniques calculées pour 179 composés aromatiques selon les méthodes."><figcaption><strong>Chimie quantique</strong>179 composés aromatiques criblés à deux niveaux de théorie.</figcaption></figure>
+      <figure><img src="/Magnolia-AI/assets/gallery/summary_butane.png" width="1500" height="1097" loading="lazy" alt="Analyse automatisée de deux trajectoires de dynamique moléculaire du butane."><figcaption><strong>Dynamique moléculaire</strong>Une trajectoire classique et une trajectoire ab initio du butane, analysées côte à côte.</figcaption></figure>
+      <figure><img src="/Magnolia-AI/assets/gallery/fig3_restraint.png" width="1500" height="848" loading="lazy" alt="Scores de docking d’une campagne protéine–peptide selon les protocoles successifs."><figcaption><strong>Docking</strong>Une campagne protéine–peptide, y compris le protocole qu’il a fallu corriger.</figcaption></figure>
+    </div>
+    <p><a href="/Magnolia-AI/docs/gallery/" hreflang="en">Voir la galerie (EN) <span aria-hidden="true">→</span></a></p>
+  </div></section>
+
+  <section class="section wrap wide" id="au-dela">
+    <h2>Le carnet n’est pas lié à la chimie.</h2>
+    <p class="section-lead">Le carnet, la relecture de ce qui a été appris et la trace de chaque exécution ne dépendent pas de la chimie. Un nouveau domaine apporte ses propres programmes et ses propres critères.</p>
+    <div class="split">
+      <div><h3>Ce qui se transpose tel quel</h3><ul>
+        <li>Un carnet de projet en Markdown, que vous pouvez lire, modifier et versionner.</li>
+        <li>Des notes qui ne deviennent des règles durables qu’avec l’accord d’une personne.</li>
+        <li>Des commandes, des identifiants de calcul et des résultats consignés au fil de l’eau.</li>
+        <li>Le suivi des calculs sur un cluster Slurm, et des serveurs MCP auxquels un autre client peut se connecter.</li>
+      </ul></div>
+      <div><h3>Ce qu’apporte un nouveau domaine</h3><ul>
+        <li>Ses programmes, avec une interface dédiée ou via le shell consigné.</li>
+        <li>Ses procédures écrites, sous forme de skills chargés quand une tâche les appelle.</li>
+        <li>Les vérifications qui disent quand un résultat est valide.</li>
+      </ul></div>
+    </div>
+    <p>Les exemples guidés comprennent une comparaison de prétraitements sur une table de variables de métabolomique, à côté d’un calcul de chimie quantique. La conception générale ne suffit pas à établir une prise en charge éprouvée dans un autre domaine : partez d’une procédure en laquelle l’équipe a déjà confiance. <a href="/Magnolia-AI/docs/integrations/#domain" hreflang="en">Adapter à un domaine (EN)</a> · <a href="/Magnolia-AI/docs/case-studies/" hreflang="en">Exemples guidés (EN)</a></p>
+  </section>
+
   <section class="section band"><div class="wrap evidence">
     <h2>Développé au fil de projets de chimie.</h2>
     <div><p>La prépublication décrit quatre études de cas en chimie quantique, en dynamique moléculaire et en docking. L’équipe s’appuie sur ces cas pour examiner ce qu’un carnet permet de retrouver d’une session à l’autre.</p>
     <p>Magnolia est un logiciel de recherche en cours de développement. Les chercheurs gardent la responsabilité des protocoles, de la vérification des traces et de l’interprétation des résultats.</p>
     <p><a href="https://arxiv.org/abs/2610.27230">Lire la prépublication</a> · <a href="/Magnolia-AI/docs/project/" hreflang="en">Projet, code source et citation (EN)</a></p></div>
   </div></section>
+  <section class="section wrap wide" id="ecosysteme">
+    <h2>Du même laboratoire.</h2>
+    <div class="ecosystem">
+      <article><h3>Perspicacité</h3><p>Un assistant pour trouver et lire la littérature scientifique. Magnolia s’y connecte comme à un serveur MCP optionnel.</p><a class="more" href="https://github.com/HolobiomicsLab/Perspicacite-AI">Perspicacité sur GitHub <span aria-hidden="true">→</span></a></article>
+      <article><h3>ASB Skill Collections</h3><p>Des skills et des fiches d’outils logiciels pour agents scientifiques, tirés d’articles de méthodes publiés et diffusés pour dix domaines, de la métabolomique à l’astronomie. Une source de procédures écrites pour adapter Magnolia à un autre domaine ; cette combinaison n’est pas encore une voie documentée.</p><a class="more" href="https://github.com/HolobiomicsLab/asb-skill-collections">ASB Skill Collections sur GitHub <span aria-hidden="true">→</span></a></article>
+    </div>
+  </section>
 </main>
 
   <footer class="footer"><div class="wrap footer-inner">

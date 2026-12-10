@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gallery · Magnolia</title>
+  <meta name="description" content="Figures from projects the research team ran with Magnolia, as published in the preprint.">
+  <link rel="canonical" href="https://holobiomicslab.github.io/Magnolia-AI/docs/gallery/">
+
+
+  <meta property="og:title" content="Gallery · Magnolia">
+  <meta property="og:description" content="Figures from projects the research team ran with Magnolia, as published in the preprint.">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/showcase.css">
+  <script src="/Magnolia-AI/assets/docs.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header"><div class="wrap topbar">
+  <a class="brand" href="/Magnolia-AI/"><img src="/Magnolia-AI/icon.svg" width="36" height="36" alt="">Magnolia</a>
+  <nav aria-label="Main navigation">
+    <a href="/Magnolia-AI/docs/quickstart/">Quickstart</a>
+    <a href="/Magnolia-AI/docs/">Documentation</a>
+    <a class="lang-link" href="/Magnolia-AI/fr/" hreflang="fr" lang="fr">Accueil FR</a>
+  </nav>
+</div></header>
+
+<main id="main" class="wrap doc-layout">
+
+<aside class="sidebar">
+  <search class="search" data-search data-empty="No results" hidden>
+    <label for="doc-search">Search the guides</label>
+    <input id="doc-search" type="search" autocomplete="off" placeholder="Notebook, Slurm…">
+    <p class="search-status" aria-live="polite"></p>
+    <ul class="search-results"></ul>
+  </search>
+  <details class="guide-menu" open><summary>All guides</summary>
+    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li><li><a href="/Magnolia-AI/docs/gallery/" aria-current="page">Gallery</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
+  </details>
+</aside>
+  <article class="article">
+    <header class="article-head"><p class="kicker">Start here</p>
+    <h1>Gallery</h1><p class="lead">Figures from projects the research team ran with Magnolia, as published in the preprint.</p></header>
+    <nav class="toc" aria-label="On this page"><p>On this page</p><ul><li><a href="#aromatics">Screening aromatic compounds</a></li><li><a href="#butane">Comparing two kinds of dynamics for butane</a></li><li><a href="#dna">Setting up simulations of modified DNA</a></li><li><a href="#docking">A docking campaign and its correction</a></li><li><a href="#memory">What the notebook accumulated</a></li><li><a href="#beyond">Beyond these cases</a></li></ul></nav>
+    <p>These figures come from the <a href="https://arxiv.org/abs/2610.27230">Magnolia preprint</a> and are reproduced under its CC BY 4.0 licence. Each belongs to a project the research team ran with Magnolia. The paper gives the methods, the baselines and the limits of each case.</p>
+
+<h2 id="aromatics">Screening aromatic compounds</h2>
+<p class="facts">Quantum chemistry · GFN2-xTB and B3LYP/def2-SVP · 179 compounds</p>
+<p>Case study 1 screens the 179 polycyclic aromatic compounds with up to seven rings extracted from the COMPAS database. Magnolia ran the semi-empirical calculations and placed them against the density functional reference and against experimental ionization energies.</p>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/overall_aromatiques.png" width="1500" height="1105" loading="lazy" alt="Four panels: HOMO–LUMO gaps by ring count for two methods, computed against experimental ionization energies, and singlet–triplet gaps by method."><figcaption>Quantum-chemistry benchmark on the COMPAS subset: HOMO–LUMO gaps by ring count, computed versus experimental ionization energies, and singlet–triplet gaps by method. Figure 3 of the preprint.</figcaption></figure>
+
+<h2 id="butane">Comparing two kinds of dynamics for butane</h2>
+<p class="facts">Molecular dynamics · classical and ab initio · 10 ns and 50 ps</p>
+<p>Case study 2 compares a classical trajectory of 10 ns with an ab initio trajectory of 50 ps. The record keeps a negative result too: 50 ps is too short for the torsion barrier of butane, so the torsional populations of that trajectory reflect its starting point.</p>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/summary_butane.png" width="1500" height="1097" loading="lazy" alt="Panels of an automated analysis of two butane trajectories, including the torsion angle over time."><figcaption>Magnolia’s automated analysis of the classical and ab initio trajectories of butane. Figure 4 of the preprint.</figcaption></figure>
+
+<h2 id="dna">Setting up simulations of modified DNA</h2>
+<p class="facts">Molecular dynamics · DNA duplexes · a non-canonical nucleobase</p>
+<p>Case study 3 needs several related oligonucleotides that carry a non-canonical nucleobase. Magnolia generated the structures of six double-stranded duplexes and set up their solvated simulation boxes.</p>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/seq1_rmsd_dssr_summary.png" width="1500" height="1223" loading="lazy" alt="Time series of structural descriptors for one DNA duplex: RMSD, bend, opening and propeller."><figcaption>Structural analysis of the first sequence over time: RMSD, bend, opening and propeller. Figure 5b of the preprint.</figcaption></figure>
+
+<h2 id="docking">A docking campaign and its correction</h2>
+<p class="facts">Protein–peptide docking · HADDOCK3 · 195 tracked runs</p>
+<p>Case study 4 follows a protein–peptide docking campaign from a first set of restraints to a corrected protocol. An apparent improvement under predicted pockets was later shown to reflect docking against the wrong site, and the notebook kept that correction. The campaign produced 195 tracked runs and 109 project-tier entries.</p>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/fig3_restraint.png" width="1500" height="848" loading="lazy" alt="Two panels of docking scores: the initial restraint sets, then the corrected protocol with peptide variants."><figcaption>Docking scores under the initial restraints and under the corrected protocol. Figure 6 of the preprint.</figcaption></figure>
+
+<h2 id="memory">What the notebook accumulated</h2>
+<p class="facts">317 tracked runs · 116 project-tier entries · 4 cross-project rules</p>
+<p>Across the four case studies, Magnolia tracked 317 runs and accumulated 116 project-tier entries, from which four cross-project rules were promoted. The figure shows how the kinds of entries changed over six weeks of the docking campaign.</p>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/fig7_entrymix.png" width="1500" height="1140" loading="lazy" alt="Two panels: the share of each learning type per bin of entries, and cumulative entries by learning type."><figcaption>Learning-type mix and cumulative entries by learning type in the docking campaign’s store. Figure 7 of the preprint.</figcaption></figure>
+
+<h2 id="beyond">Beyond these cases</h2>
+<p>The gallery holds published cases only, and they are all chemistry. For a first exercise in another field, the <a href="/Magnolia-AI/docs/case-studies/#preprocessing">worked examples</a> include a preprocessing comparison on a metabolomics feature table, and the <a href="/Magnolia-AI/docs/integrations/#domain">integration guide</a> says how to adapt Magnolia to a domain.</p>
+<p class="note">Figures by the authors of the preprint (Jiang, Navet, Taghzouti, Gandon, Nothias and Dumont, <a href="https://arxiv.org/abs/2610.27230">arXiv:2610.27230</a>), CC BY 4.0, resized for the web.</p>
+
+  </article>
+</main>
+  <footer class="footer"><div class="wrap footer-inner">
+    <div><p class="footer-brand">Magnolia</p><p>Institut de Chimie de Nice · UMR 7272</p>
+      <p class="footer-links"><a href="https://github.com/HolobiomicsLab/Magnolia-AI">Source code</a>
+      <a href="https://arxiv.org/abs/2610.27230">Preprint</a></p>
+    </div>
+    <div class="footer-affiliations">
+      <ul class="team-marks">
+        <li><a href="https://ediam.cnrs.fr/"><img src="/Magnolia-AI/assets/ediam.svg" width="24" height="24" alt="">eDIAM</a></li>
+        <li><a href="https://holobiomicslab.cnrs.fr/"><img src="/Magnolia-AI/assets/holobiomicslab.svg" width="24" height="24" alt="">HolobiomicsLab</a></li>
+      </ul>
+      <ul class="institution-marks" aria-label="Affiliations">
+        <li><a href="https://www.cnrs.fr/"><img src="/Magnolia-AI/assets/cnrs.png" width="46" height="46" alt="CNRS"></a></li>
+        <li><a href="https://univ-cotedazur.fr/"><img src="/Magnolia-AI/assets/unica.png" width="95" height="43" alt="Université Côte d’Azur"></a></li>
+      </ul>
+    </div>
+  </div></footer>
+</body>
+</html>
