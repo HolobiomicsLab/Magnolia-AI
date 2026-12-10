@@ -24,6 +24,10 @@ if (( EUID == 0 )); then
 fi
 
 cd "$HOME/Magnolia-AI"
+# A new user has a git clone on master: make the copied tree one.
+git init -q -b master
+git add -A
+git -c user.name='CI user' -c user.email='ci-user@example.invalid' commit -q -m 'Checkout under test'
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 step_log="$scratch/step.log"
@@ -54,6 +58,10 @@ run_step() {
         else
             result=FAIL
             failed=1
+            if [[ $verify != doctor_after_opencode ]]; then
+                printf -- '--- full output of the failed step ---\n'
+                cat "$step_log"
+            fi
         fi
     fi
     printf '%s (command exit %s)\n' "$result" "$step_exit"
@@ -120,8 +128,9 @@ install_pinned_opencode() (
 )
 
 doctor_after_opencode() {
-    grep -qE '^[[:space:]]*\[OK\][[:space:]]+OpenCode ' "$step_log" &&
-        ! grep -qE '\[FAIL\][[:space:]]+OpenCode|Traceback \(most recent call last\):' "$step_log"
+    succeeded &&
+        grep -qE '^[[:space:]]*\[OK\][[:space:]]+OpenCode ' "$step_log" &&
+        ! grep -qE '\[FAIL\]|Traceback \(most recent call last\):' "$step_log"
 }
 
 run_step 'Install Magnolia' installation_complete ./install.sh --link
@@ -139,8 +148,7 @@ run_step 'Re-run the installer' succeeded ./install.sh --link
 run_step 'Show launcher help' succeeded bash -lc 'magnolia --help'
 run_step 'Doctor before OpenCode' doctor_before_opencode bash -lc 'magnolia doctor ci_demo'
 run_step 'Verify and install OpenCode 2.3.0' succeeded install_pinned_opencode
-run_step 'Doctor after OpenCode (command exit informational)' doctor_after_opencode \
-    bash -lc 'magnolia doctor ci_demo'
+run_step 'Doctor after OpenCode' doctor_after_opencode bash -lc 'magnolia doctor ci_demo'
 run_step 'Desktop preflight (informational)' informational \
     bash opencode_cc_mem/desktop_plugin/scripts/install-magnolia-desktop.sh --check
 
