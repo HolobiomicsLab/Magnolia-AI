@@ -245,6 +245,18 @@ is_opencode_pid() {
   esac
 }
 
+# True when the running server works in this project workspace. The serve port
+# is machine-wide, so a server for another project must never be reused.
+pid_serves_project() {
+  local pid="$1" cwd=""
+  if [ -r "/proc/$pid/cwd" ]; then
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  else
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+  fi
+  [ -n "$cwd" ] && [ "$cwd" = "$PROJECT_WORKSPACE" ]
+}
+
 kill_tracked_or_opencode_port() {
   local sig="$1" port="$2"
   local pidfile="$STATE_DIR/serve-${port}.pid" pid=""
@@ -719,6 +731,7 @@ if [ "$SYNC_WIN_CONFIG" = "1" ]; then
   sync_windows_plugin_config "$SERVE_CFG"
 fi
 
+REUSE_SERVE=0
 if [ -n "$(port_pids "$PORT")" ]; then
   if [ "$REPLACE_PORT" = "1" ]; then
     log "replacing existing listener on :$PORT…"
@@ -729,7 +742,17 @@ if [ -n "$(port_pids "$PORT")" ]; then
       die "port :$PORT is still held by a non-opencode process"
     fi
   else
-    die "port :$PORT is already in use (pass --replace or run --stop first)"
+    reuse_pid=""
+    [ -f "$STATE_DIR/serve-${PORT}.pid" ] && reuse_pid="$(tr -d '[:space:]' < "$STATE_DIR/serve-${PORT}.pid" 2>/dev/null || true)"
+    if [ "$RUN_MODE" = "desktop" ] && [ -n "$reuse_pid" ] \
+        && kill -0 "$reuse_pid" 2>/dev/null \
+        && is_opencode_pid "$reuse_pid" \
+        && pid_serves_project "$reuse_pid"; then
+      REUSE_SERVE=1
+      log "reusing the Magnolia server already on :$PORT (pid $reuse_pid)"
+    else
+      die "port :$PORT is already in use (pass --replace or run --stop first)"
+    fi
   fi
 fi
 
@@ -753,7 +776,9 @@ cleanup() {
     sleep 1
     kill -KILL "$SERVE_PID" 2>/dev/null || true
   fi
-  rm -f "$SERVE_PIDFILE"
+  if [ -n "$SERVE_PID" ]; then
+    rm -f "$SERVE_PIDFILE"
+  fi
   exit "$rc"
 }
 trap cleanup INT TERM EXIT
@@ -770,6 +795,12 @@ export MAGNOLIA_PYTHON="$PYTHON_BIN"
 cd "$PROJECT_WORKSPACE"
 if [ "$RUN_MODE" = "desktop" ]; then
   PROBE_HOST="$(probe_host_for_url)"
+  if [ "$REUSE_SERVE" = "1" ]; then
+    log "attaching opencode-desktop to the existing server on http://$PROBE_HOST:$PORT (project: $PROJECT)…"
+    opencode_serve_ready "$PROBE_HOST" "$PORT" "$PASSWORD" || die "existing server failed health check — see $STATE_DIR/opencode-serve.log"
+    opencode-desktop --server "http://$PROBE_HOST:$PORT"
+    exit 0
+  fi
   log "starting opencode serve on http://$HOST:$PORT (project: $PROJECT) and launching opencode-desktop…"
   "$OPENCODE_BIN" serve --hostname "$HOST" --port "$PORT" >"$STATE_DIR/opencode-serve.log" 2>&1 &
   SERVE_PID=$!
