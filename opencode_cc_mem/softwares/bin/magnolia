@@ -1786,7 +1786,7 @@ except Exception:
             break
         fi
         attempts=$((attempts + 1))
-        if [ "$attempts" -ge 3 ] || [ ! -r /dev/tty ]; then
+        if [ "$attempts" -ge 3 ] || [ ! -t 0 ]; then
             echo "  no verified main model; stopping." >&2
             exit 1
         fi

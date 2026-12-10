@@ -221,7 +221,7 @@ runtime() {
     # `<hash>  ./<name>`. Take one line, lowercase it, and require 64 hex.
     expected="$(printf '%s\n' "$sums" \
         | awk -v a="$OPENCODE_ASSET" '{
-              n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n)
+              n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); sub(/\r$/,"",n)
               if (n == a) { print tolower($1); exit }
           }')"
     case "$expected" in
@@ -317,14 +317,28 @@ signin() {
         rc=$?
     fi
     if [ "$rc" -ne 0 ]; then
-        say "  '$bin auth list' failed (exit $rc):"
-        printf '%s\n' "$out" | sed -n '1,5s/^/    /p'
-        say "  not signing in automatically; fix the runtime and re-run."
-        exit 1
+        # An empty store may exit non-zero with a friendly message. That is
+        # not a broken runtime; treat it as "not signed in" and continue.
+        case "$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')" in
+            *"no credential"*|*"not signed"*|*"no key"*|*"none"*|*"empty"*)
+                known=""
+                ;;
+            *)
+                say "  '$bin auth list' failed (exit $rc):"
+                printf '%s\n' "$out" | sed -n '1,5s/^/    /p'
+                say "  not signing in automatically; fix the runtime and re-run."
+                exit 1
+                ;;
+        esac
+    else
+        # Rows may be aligned with spaces or tabs. Require at least three
+        # fields and a final stored/environment column; exclude the one-line
+        # empty-state messages.
+        known="$(printf '%s\n' "$out" | awk '
+            NF >= 3 && $NF ~ /^(stored|environment)$/ \
+            && tolower($0) !~ /no[[:space:]]|credentials|not signed|empty|none/ { print }
+        ')"
     fi
-    known="$(printf '%s\n' "$out" \
-        | grep -E '[^[:space:]][[:space:]]{2,}.*[[:space:]]+(stored|environment)[[:space:]]*$' \
-        || true)"
     if [ -n "$known" ]; then
         say "  already signed in:"
         printf '%s\n' "$known" | sed -n '1,8s/^/    /p'
@@ -390,20 +404,29 @@ launch() {
             if [ -x "$cand" ]; then desktop_bin="$cand"; break; fi
         done
     fi
-    local branch=""
+    local branch="" allow=""
     branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if [ "$branch" != "master" ]; then
+        allow=1
         say "  note: tree is ${branch:-not a git checkout}; launching with --allow-nonmaster."
     fi
     if [ -n "$desktop_bin" ] && [ "$DESKTOP_APP_OK" = "1" ]; then
-        run "$desktop_bin" --allow-nonmaster --repo-root "$REPO_ROOT" --project "$PROJECT"
+        if [ -n "$allow" ]; then
+            run "$desktop_bin" --allow-nonmaster --repo-root "$REPO_ROOT" --project "$PROJECT"
+        else
+            run "$desktop_bin" --repo-root "$REPO_ROOT" --project "$PROJECT"
+        fi
     else
         if [ -n "$desktop_bin" ]; then
             say "  opencode-desktop is missing; opening the terminal UI instead."
         elif [ "$WITH_DESKTOP" = "1" ]; then
             say "  magnolia-desktop not found; falling back to the terminal launcher."
         fi
-        run env MAGNOLIA_ALLOW_NONMASTER=1 "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+        if [ -n "$allow" ]; then
+            run env MAGNOLIA_ALLOW_NONMASTER=1 "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+        else
+            run "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+        fi
     fi
 }
 

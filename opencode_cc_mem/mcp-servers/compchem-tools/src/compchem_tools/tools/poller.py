@@ -211,6 +211,7 @@ def dispatch_terminal(
                                         "assessed_at": datetime.now(timezone.utc).isoformat()}},
                         )
                         remote_done = True
+                        run_record["_assessed"] = True
                     else:
                         log.warning(
                             "dispatch_terminal: remote assessment failed for %s (%s); "
@@ -237,6 +238,7 @@ def dispatch_terminal(
                 project_mgr=project_mgr,
                 run_id=run_id,
             )
+            run_record["_assessed"] = True
     elif category == "science_failure":
         if not is_local:
             ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
@@ -347,7 +349,8 @@ def poll_jobs(project_dir: str) -> dict[str, Any]:
             if category == "success":
                 if rec.get("_fetched"):
                     fetched += 1
-                assessed += 1
+                if rec.get("_assessed"):
+                    assessed += 1
             elif category == "science_failure":
                 if rec.get("_fetched"):
                     fetched += 1

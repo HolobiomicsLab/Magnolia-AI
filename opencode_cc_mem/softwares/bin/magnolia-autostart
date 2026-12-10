@@ -115,12 +115,14 @@ check_inputs() {
 clean_value() {
   local v="$1"
   v="${v%$'\r'}"
+  # Strip a trailing comment before the quotes: `KEY="abc" # note` must lose
+  # both the comment and the quotes.
+  case "$v" in
+    *" #"*) v="${v%% #*}" ;;
+  esac
   case "$v" in
     \"*\") v="${v#\"}"; v="${v%\"}" ;;
     \'*\') v="${v#\'}"; v="${v%\'}" ;;
-  esac
-  case "$v" in
-    *" #"*) v="${v%% #*}" ;;
   esac
   # systemd EnvironmentFile and launchd do no substitution. A command stored
   # literally would become a bogus key at boot, so drop it and let the user
@@ -151,12 +153,9 @@ shell_value() {
 }
 
 xml_escape() {
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  printf '%s' "$s"
+  # sed, not ${s//pat/rep}: bash 5.2 expands an unescaped & in the replacement
+  # to the match, so ${s//</&lt;} gives "<lt;".
+  printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'
 }
 
 write_env_file() {
