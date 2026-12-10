@@ -17,7 +17,7 @@ def test_script_is_executable_and_parses():
 def test_help_lists_the_steps():
     result = subprocess.run([str(SCRIPT), "--help"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    for step in ("preflight", "core", "desktop", "autostart", "model", "launch"):
+    for step in ("preflight", "core", "runtime", "signin", "model", "desktop", "autostart", "launch"):
         assert step in result.stdout
 
 

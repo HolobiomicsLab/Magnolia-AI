@@ -6,7 +6,6 @@
 #
 #   ./magnolia-install                 # print the plan
 #   ./magnolia-install --run           # execute, interactive at the model step
-#   ./magnolia-install --run --yes     # also install and scaffold without asking
 #
 # Steps:
 #   1. preflight: OS, git, curl, python3, npm, opencode
@@ -35,7 +34,6 @@ OPENCODE_ASSET=""
 ISOLATED_OPENCODE="${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
 PROJECT="my_project"
 DRY_RUN=1
-ASSUME_YES=0
 WITH_DESKTOP=1
 WITH_AUTOSTART=1
 DESKTOP_APP_OK=1
@@ -51,14 +49,13 @@ cleanup_runtime() {
 trap cleanup_runtime EXIT
 
 usage() {
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --run) DRY_RUN=0 ;;
         --dry-run) DRY_RUN=1 ;;
-        --yes|-y) ASSUME_YES=1 ;;
         --no-desktop) WITH_DESKTOP=0 ;;
         --no-autostart) WITH_AUTOSTART=0 ;;
         --project)
@@ -134,20 +131,7 @@ preflight() {
                say "           '$found' may not load the plugin until the pins agree." ;;
         esac
     else
-        say "  MISSING: opencode — install it first: npm install -g opencode-ai"
-        if [ "$DRY_RUN" = "1" ]; then
-            say "  (dry run: continuing so the plan is visible)"
-        elif [ "$ASSUME_YES" = "1" ]; then
-            if need npm; then
-                run npm install -g opencode-ai
-            else
-                say "  cannot install OpenCode automatically: npm is missing."
-                exit 1
-            fi
-        else
-            say "  re-run with --yes to let this script install it."
-            exit 1
-        fi
+        say "  opencode: not found; step 3 installs the pinned v${PINNED_OPENCODE_VERSION}."
     fi
 }
 
@@ -284,6 +268,10 @@ signin() {
         bin="$(command -v opencode || true)"
     fi
     if [ -z "$bin" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            say "  [dry-run] step 3 installs the runtime; then $ISOLATED_OPENCODE auth login (only if needed)"
+            return 0
+        fi
         say "  no opencode binary found; cannot sign in."
         exit 1
     fi
