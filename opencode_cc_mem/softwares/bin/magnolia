@@ -783,13 +783,22 @@ _save_env_key() {
 import os, pathlib
 p = pathlib.Path(os.environ["MAG_ENV_F"])
 k = os.environ["MAG_ENV_K"]
-v = os.environ["MAG_ENV_V"]
+v = os.environ["MAG_ENV_V"].strip()
+if any(c in v for c in ("\n", "\r", "\x00")):
+    raise SystemExit("refusing a key value with a newline")
 lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
 out = [ln for ln in lines if not ln.lstrip().startswith((f"{k}=", f"export {k}="))]
 safe = v.replace("\\", "\\\\").replace('"', '\\"')
 out.append(f'{k}="{safe}"')
-p.write_text("\n".join(out) + "\n", encoding="utf-8")
-os.chmod(p, 0o600)
+data = ("\n".join(out) + "\n").encode("utf-8")
+# Create with 0600 from the first byte; chmod again in case the file existed
+# with looser permissions.
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, data)
+finally:
+    os.close(fd)
 PY
 }
 
@@ -1659,26 +1668,28 @@ _browse_opencode_models() {
 # One real round-trip to prove the chosen main model works. Prints the real
 # error (token-masked) on failure and returns 1, so setup can offer a retry.
 _verify_main_model() {
-    local m="$1" out="" ok=0
+    local m="$1" out="" retry_out="" ok=0
     echo "  verifying '$m' with one real round-trip (may take ~1 min)…"
     if out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
         :
     fi
-    if printf '%s\n' "$out" | grep -q MAIN_MODEL_OK; then
-        ok=1
-    elif printf '%s\n' "$out" | grep -q -- '--standalone'; then
-        # OpenCode v1 fallback (no --standalone flag).
-        if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
-            ok=1
-        fi
-    fi
+    case "$out" in
+        *MAIN_MODEL_OK*) ok=1 ;;
+        *--standalone*)
+            # OpenCode v1 fallback (no --standalone flag).
+            retry_out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 || true)"
+            case "$retry_out" in
+                *MAIN_MODEL_OK*) ok=1 ;;
+            esac
+            ;;
+    esac
     if [ "$ok" -eq 1 ]; then
         return 0
     fi
     echo "  FAILED to verify '$m'." >&2
     if [ -n "$out" ]; then
         printf '%s\n' "$out" | tail -5 \
-            | sed -E 's/(sk-|key-)[A-Za-z0-9_-]+/<redacted>/g' \
+            | sed -E 's/(sk-|key-)[A-Za-z0-9_-]+/<redacted>/g; s/Bearer[[:space:]]+[A-Za-z0-9._-]+/Bearer <redacted>/g' \
             | sed 's/^/  | /' >&2
     fi
     echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
@@ -1775,7 +1786,7 @@ except Exception:
             break
         fi
         attempts=$((attempts + 1))
-        if [ "$attempts" -ge 3 ] || [ ! -t 0 ]; then
+        if [ "$attempts" -ge 3 ] || [ ! -r /dev/tty ]; then
             echo "  no verified main model; stopping." >&2
             exit 1
         fi
@@ -1975,6 +1986,13 @@ if [ -z "$PROJECT" ]; then
     echo "error: no project specified" >&2
     echo >&2
     usage >&2
+    exit 1
+fi
+
+# Same rule as magnolia-desktop: a project is one path component. Without
+# this, a typo like '..' or 'a/b' writes outside opencode_cc_mem/projects/.
+if ! printf '%s' "$PROJECT" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+    echo "error: invalid project name '$PROJECT' (expected [A-Za-z0-9][A-Za-z0-9._-]*)" >&2
     exit 1
 fi
 
