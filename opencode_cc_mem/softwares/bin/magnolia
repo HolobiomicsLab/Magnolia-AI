@@ -1155,15 +1155,15 @@ cmd_doctor() {
         fi
         local chk_dir imp_info
         chk_dir="$(mktemp -d)"
+        # stdout carries the version alone; stderr is kept for the failure detail.
         if imp_info="$(MAGNOLIA_PROJECT_DIR="$chk_dir" \
                        MAGNOLIA_RULES_DIR="$OPENCODE_DIR/rules" \
                        MAGNOLIA_DISABLE_BACKGROUND_POLLER=1 \
-                       "$PYTHON_CMD" -c 'import compchem_tools.server, compchem_memory.server, fastmcp; print(getattr(fastmcp, "__version__", "unknown"))' 2>&1)"; then
-            # stderr is captured for the failure detail; the version is the last line.
-            _ok "Magnolia packages import cleanly (fastmcp $(printf '%s' "$imp_info" | tail -n 1))"
+                       "$PYTHON_CMD" -c 'import compchem_tools.server, compchem_memory.server, fastmcp; print(getattr(fastmcp, "__version__", "unknown"))' 2>"$chk_dir/import.err")"; then
+            _ok "Magnolia packages import cleanly (fastmcp $imp_info)"
         else
             _fail "Magnolia Python packages failed to import — run ./install.sh"
-            echo "         detail: $(printf '%s' "$imp_info" | tail -n 1)"
+            echo "         detail: $(tail -n 1 "$chk_dir/import.err")"
         fi
         rm -rf "$chk_dir"
     else

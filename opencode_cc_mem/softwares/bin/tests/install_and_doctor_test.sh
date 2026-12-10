@@ -177,7 +177,7 @@ EOF
 
     # The import line carries the fastmcp version alone, on one line: stderr
     # chatter from the import (boot-timing) must not leak into it.
-    if printf '%s\n' "$out" | grep -qE 'Magnolia packages import cleanly \(fastmcp [0-9][0-9A-Za-z.]*\)$'; then
+    if printf '%s\n' "$out" | grep -qE 'Magnolia packages import cleanly \(fastmcp ([0-9][0-9A-Za-z.]*|unknown)\)$'; then
         pass "doctor_import_line_is_one_clean_line"
     else
         fail "doctor_import_line_is_one_clean_line" "out=$out"
