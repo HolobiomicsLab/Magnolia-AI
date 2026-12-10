@@ -305,11 +305,9 @@ model_step() {
     say "  One question: the main model. The memory model is derived from it"
     say "  (cheap class reused, else the same provider's cheap model) and"
     say "  verified with one real call. Override later: magnolia memory set."
-    local setup_args=(setup "$PROJECT" --no-launch)
-    if [ "$ASSUME_YES" = "1" ]; then
-        setup_args+=(--yes)
-    fi
-    run "$OPENCODE_DIR/softwares/bin/magnolia" "${setup_args[@]}"
+    # The first project is this installer's job (design decision 5), so create
+    # it with the template instead of asking twice. Only the model is asked.
+    run "$OPENCODE_DIR/softwares/bin/magnolia" setup "$PROJECT" --no-launch --yes
 }
 
 desktop() {
