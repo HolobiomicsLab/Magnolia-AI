@@ -8,4 +8,4 @@ Work Item lifecycle, fake campaign adapter, durable effects, evidence links.
 No LLM Eval, no proactive automation, no real job submission, no KG projection.
 """
 
-__version__ = "0.1.0"
+__version__ = "2.2.0"
