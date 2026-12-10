@@ -566,6 +566,18 @@ for name, server in mcp_skills.items():
     else:
         mcp[name] = server
 
+# A project may add its own MCP servers (for example a local Thunderbird
+# bridge). Entries use the template's pre-v2 shape and are translated below
+# with everything else.
+project_mcp = override.get("mcp")
+if isinstance(project_mcp, dict):
+    mcp = cfg.setdefault("mcp", {})
+    for name, server in project_mcp.items():
+        if isinstance(name, str) and isinstance(server, dict):
+            mcp[name] = server
+        else:
+            print(f"warning: ignoring MCP server {name!r} in {op}", file=sys.stderr)
+
 # opencode v2 shape translation (2026-10-06, gate-1 follow-up). Applied ONLY
 # in v2 mode (--opencode-v2): the template stays the single source of truth
 # and v1 renders are byte-identical to before. Mappings per
