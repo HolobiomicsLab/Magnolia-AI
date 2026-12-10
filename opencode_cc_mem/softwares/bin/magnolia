@@ -1656,6 +1656,36 @@ _browse_opencode_models() {
     done
 }
 
+# One real round-trip to prove the chosen main model works. Prints the real
+# error (token-masked) on failure and returns 1, so setup can offer a retry.
+_verify_main_model() {
+    local m="$1" out="" ok=0
+    echo "  verifying '$m' with one real round-trip (may take ~1 min)…"
+    if out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
+        :
+    fi
+    if printf '%s\n' "$out" | grep -q MAIN_MODEL_OK; then
+        ok=1
+    elif printf '%s\n' "$out" | grep -q -- '--standalone'; then
+        # OpenCode v1 fallback (no --standalone flag).
+        if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
+            ok=1
+        fi
+    fi
+    if [ "$ok" -eq 1 ]; then
+        return 0
+    fi
+    echo "  FAILED to verify '$m'." >&2
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" | tail -5 \
+            | sed -E 's/(sk-|key-)[A-Za-z0-9_-]+/<redacted>/g' \
+            | sed 's/^/  | /' >&2
+    fi
+    echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
+    echo "         id must be provider/model; check credits/network." >&2
+    return 1
+}
+
 # Interactive two-step setup (step 2 can also be done later via the agent
 # + `magnolia memory set` — see rules/memory-setup.md).
 setup_run() {
@@ -1710,16 +1740,20 @@ except Exception:
     echo "Step 1 — main model (drives the agent you talk to)."
     echo "  Recommended: press Enter to use OpenCode's default (you can switch"
     echo "  anytime inside OpenCode with /models), or pick a specific model below."
-    local cur_main chosen_main ans=""
+    local cur_main chosen_main ans="" attempts=0
     cur_main="$(setup_get main_model)"
     chosen_main="$cur_main"
-    if [ -n "$step1_catalog" ]; then
-        ans="$(_browse_opencode_models "$step1_catalog" 0 "${cur_main:-OpenCode default}" "$unauth_provs" || true)"
-    else
-        echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
-        ans="$(_read_from_tty "  main model: " || true)"
-    fi
-    if [ -n "$ans" ]; then
+    while [ "$attempts" -lt 3 ]; do
+        if [ -n "$step1_catalog" ]; then
+            ans="$(_browse_opencode_models "$step1_catalog" 0 "${cur_main:-OpenCode default}" "$unauth_provs" || true)"
+        else
+            echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
+            ans="$(_read_from_tty "  main model: " || true)"
+        fi
+        if [ -z "$ans" ]; then
+            echo "  keeping ${cur_main:-OpenCode default}."
+            break
+        fi
         case "$ans" in
             anthropic/*)
                 if [ "$has_anthropic" -eq 0 ] && [ -t 0 ]; then
@@ -1734,37 +1768,20 @@ except Exception:
                 fi
                 ;;
         esac
-        echo "  verifying '$ans' with one real round-trip (may take ~1 min)…"
-        local verify_ok=0 verify_out=""
-        if verify_out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
-            :
-        fi
-        if printf '%s\n' "$verify_out" | grep -q MAIN_MODEL_OK; then
-            verify_ok=1
-        elif printf '%s\n' "$verify_out" | grep -q -- '--standalone'; then
-            # OpenCode v1 fallback (no --standalone flag).
-            if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
-                verify_ok=1
-            fi
-        fi
-        if [ "$verify_ok" -eq 1 ]; then
+        if _verify_main_model "$ans"; then
             setup_set "main_model=$ans"
             chosen_main="$ans"
             echo "  OK — main model verified."
-        else
-            echo "  FAILED to verify '$ans'." >&2
-            if [ -n "$verify_out" ]; then
-                printf '%s\n' "$verify_out" | tail -5 \
-                    | sed -E 's/(sk-|key-)[A-Za-z0-9_-]+/<redacted>/g' \
-                    | sed 's/^/  | /' >&2
-            fi
-            echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
-            echo "         id must be provider/model; check credits/network." >&2
+            break
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 3 ] || [ ! -t 0 ]; then
+            echo "  no verified main model; stopping." >&2
             exit 1
         fi
-    else
-        echo "  keeping ${cur_main:-OpenCode default}."
-    fi
+        echo "  Choose another model, or press Ctrl+C to stop." >&2
+        echo
+    done
 
     echo
     echo "Step 2 — memory model (derived from the main model)."
@@ -1865,6 +1882,11 @@ PY
     fi
 
     render_active_project
+    # Render THIS project as well. On a fresh tree .active-project is empty,
+    # so render_active_project returns early and --no-launch would leave no
+    # opencode.json for the first launch.
+    CONFIG="$PROJECT_WORKSPACE/opencode.json"
+    render_config "$PROJECT" >/dev/null
     echo
     if [ "$(setup_get memory_enabled)" = "true" ]; then
         echo "Setup complete: main model + memory model configured."
@@ -2021,8 +2043,10 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
     elif command -v opencode >/dev/null 2>&1; then
         _path_oc="$(command -v opencode)"
         _path_ver="$("$_path_oc" --version 2>/dev/null | head -1 || true)"
-        case "$_path_ver" in
-            *2.*|2.*) V2_BIN="$_path_oc" ;;
+        # Match the major number only: '*2.*' also matched 1.2.x.
+        _path_major="$(printf '%s' "$_path_ver" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+        case "$_path_major" in
+            2.*) V2_BIN="$_path_oc" ;;
             *)
                 echo "error: MAGNOLIA_OPENCODE_V2=1 requires OpenCode v2, but '$_path_oc' is '${_path_ver:-unknown}'." >&2
                 echo "  install OpenCode v2, set MAGNOLIA_OPENCODE_V2_BIN, or pass MAGNOLIA_OPENCODE_V2=0 for v1." >&2

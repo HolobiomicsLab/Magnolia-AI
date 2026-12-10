@@ -22,6 +22,15 @@
 # No key is asked for here. The boot service may copy an existing
 # OPENCODE_GO_API_KEY / OPENCODE_API_KEY / DEEPSEEK_API_KEY from your
 # environment or ~/.bashrc into a mode-600 file, so it can run at boot.
+#
+# Options:
+#   --run            execute (default: print the plan)
+#   --dry-run        print the plan (default)
+#   --project NAME   first project name (default: my_project)
+#   --no-desktop     skip the plugin build
+#   --no-autostart   skip the boot service
+#   --yes            accepted for compatibility; only the model is asked
+#   -h, --help       show this text
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -49,7 +58,7 @@ cleanup_runtime() {
 trap cleanup_runtime EXIT
 
 usage() {
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -58,6 +67,7 @@ while [ "$#" -gt 0 ]; do
         --dry-run) DRY_RUN=1 ;;
         --no-desktop) WITH_DESKTOP=0 ;;
         --no-autostart) WITH_AUTOSTART=0 ;;
+        --yes|-y) : ;;  # accepted; only the model is asked
         --project)
             if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ] || [ "${2#/}" != "$2" ]; then
                 echo "error: --project needs a name (no leading '-' or '/')" >&2
@@ -204,21 +214,28 @@ runtime() {
         exit 1
     fi
 
-    local expected actual
-    expected="$(curl -fsSL --max-time 30 "$OPENCODE_RELEASE/SHA256SUMS" 2>/dev/null \
-        | awk -v a="$OPENCODE_ASSET" '$2 == a {print $1}')"
-    if [ -n "$expected" ]; then
-        actual="$(sha256_file "$RUNTIME_TMP/$OPENCODE_ASSET" || true)"
-        if [ "$actual" != "$expected" ]; then
-            say "  checksum mismatch for $OPENCODE_ASSET"
-            say "    expected: $expected"
-            say "    actual:   ${actual:-unavailable}"
-            exit 1
-        fi
-        say "  checksum OK"
-    else
-        say "  warning: no checksum published for $OPENCODE_ASSET; continuing"
+    local expected actual sums=""
+    # Fail closed: a missing checksum line must stop the install, not pass it.
+    sums="$(curl -fsSL --max-time 30 "$OPENCODE_RELEASE/SHA256SUMS" 2>/dev/null)" || sums=""
+    expected="$(printf '%s\n' "$sums" | awk -v a="$OPENCODE_ASSET" '$2 == a {print $1}')"
+    if [ -z "$expected" ]; then
+        say "  cannot read a SHA256 for $OPENCODE_ASSET from:"
+        say "  $OPENCODE_RELEASE/SHA256SUMS"
+        say "  refusing to install an unverified binary."
+        exit 1
     fi
+    actual="$(sha256_file "$RUNTIME_TMP/$OPENCODE_ASSET" || true)"
+    if [ -z "$actual" ]; then
+        say "  no sha256sum or shasum available; cannot verify the download."
+        exit 1
+    fi
+    if [ "$actual" != "$expected" ]; then
+        say "  checksum mismatch for $OPENCODE_ASSET"
+        say "    expected: $expected"
+        say "    actual:   $actual"
+        exit 1
+    fi
+    say "  checksum OK"
 
     case "$OPENCODE_ASSET" in
         *.tar.gz)
@@ -322,7 +339,8 @@ desktop() {
         return 0
     fi
     step "6. Desktop plugin (build + install)"
-    run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh"
+    run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh" \
+        --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
 
 autostart() {
@@ -381,10 +399,16 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 say
-say "Install complete: main model, memory, plugin and boot service are ready."
+say "Install complete: main model configured, plugin built, boot service installed."
+if grep -q '"memory_enabled"[[:space:]]*:[[:space:]]*true' "$OPENCODE_DIR/.magnolia/llm-setup.json" 2>/dev/null; then
+    say "  memory:  ON and verified"
+else
+    say "  memory:  OFF — set it later with 'magnolia memory set <model>' or the Settings tab"
+fi
 say "  runtime: $ISOLATED_OPENCODE"
 say "  project: $OPENCODE_DIR/projects/$PROJECT"
 say "  undo:    $OPENCODE_DIR/softwares/bin/magnolia-autostart uninstall"
-say "           then remove the project directory and the runtime above."
+say "           then remove the project directory, the runtime above, and"
+say "           ${XDG_CONFIG_HOME:-$HOME/.config}/magnolia/magnolia-desktop.env"
 say
 launch
