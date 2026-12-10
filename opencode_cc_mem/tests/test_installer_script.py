@@ -43,7 +43,8 @@ def test_unknown_option_fails():
 
 
 def test_project_needs_a_valid_value():
-    for args in (["--project"], ["--project", ""], ["--project", "-x"], ["--project", "/abs"]):
+    for args in (["--project"], ["--project", ""], ["--project", "-x"], ["--project", "/abs"],
+                 ["--project", ".."], ["--project", "a/b"], ["--project", "a b"]):
         result = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True)
         assert result.returncode == 1, args
-        assert "--project needs a name" in result.stderr
+        assert "--project must match" in result.stderr

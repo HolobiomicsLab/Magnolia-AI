@@ -69,8 +69,8 @@ while [ "$#" -gt 0 ]; do
         --no-autostart) WITH_AUTOSTART=0 ;;
         --yes|-y) : ;;  # accepted; only the model is asked
         --project)
-            if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ] || [ "${2#/}" != "$2" ]; then
-                echo "error: --project needs a name (no leading '-' or '/')" >&2
+            if [ "$#" -lt 2 ] || ! printf '%s' "${2:-}" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+                echo "error: --project must match [A-Za-z0-9][A-Za-z0-9._-]*" >&2
                 exit 1
             fi
             PROJECT="$2"
@@ -217,14 +217,23 @@ runtime() {
     local expected actual sums=""
     # Fail closed: a missing checksum line must stop the install, not pass it.
     sums="$(curl -fsSL --max-time 30 "$OPENCODE_RELEASE/SHA256SUMS" 2>/dev/null)" || sums=""
-    expected="$(printf '%s\n' "$sums" | awk -v a="$OPENCODE_ASSET" '$2 == a {print $1}')"
-    if [ -z "$expected" ]; then
-        say "  cannot read a SHA256 for $OPENCODE_ASSET from:"
+    # Accept the common forms: `<hash>  <name>`, `<hash> *<name>`, and
+    # `<hash>  ./<name>`. Take one line, lowercase it, and require 64 hex.
+    expected="$(printf '%s\n' "$sums" \
+        | awk -v a="$OPENCODE_ASSET" '{
+              n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n)
+              if (n == a) { print tolower($1); exit }
+          }')"
+    case "$expected" in
+        ""|*[!0-9a-f]*) expected="" ;;
+    esac
+    if [ "${#expected}" -ne 64 ]; then
+        say "  cannot read a valid SHA256 for $OPENCODE_ASSET from:"
         say "  $OPENCODE_RELEASE/SHA256SUMS"
         say "  refusing to install an unverified binary."
         exit 1
     fi
-    actual="$(sha256_file "$RUNTIME_TMP/$OPENCODE_ASSET" || true)"
+    actual="$(sha256_file "$RUNTIME_TMP/$OPENCODE_ASSET" 2>/dev/null | tr 'A-F' 'a-f' || true)"
     if [ -z "$actual" ]; then
         say "  no sha256sum or shasum available; cannot verify the download."
         exit 1
@@ -239,6 +248,10 @@ runtime() {
 
     case "$OPENCODE_ASSET" in
         *.tar.gz)
+            if ! need tar; then
+                say "  tar is missing; cannot extract $OPENCODE_ASSET"
+                exit 1
+            fi
             tar -xzf "$RUNTIME_TMP/$OPENCODE_ASSET" -C "$RUNTIME_TMP"
             ;;
         *.zip)
@@ -259,8 +272,12 @@ runtime() {
         exit 1
     fi
 
+    # Stage in the target directory: replacing a running binary in place can
+    # fail with ETXTBSY on Linux. mv is atomic within one filesystem.
     mkdir -p "$(dirname "$ISOLATED_OPENCODE")"
-    install -m 0755 "$found_bin" "$ISOLATED_OPENCODE"
+    local staged="$ISOLATED_OPENCODE.new.$$"
+    install -m 0755 "$found_bin" "$staged"
+    mv -f "$staged" "$ISOLATED_OPENCODE"
     local installed
     installed="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1 || true)"
     case "$installed" in
@@ -275,9 +292,10 @@ runtime() {
 }
 
 # --- sign-in ----------------------------------------------------------------
-# `opencode auth list` prints provider names and where each credential comes
-# from; it never prints secret values. Any line means at least one provider
-# is usable. With none, open the provider flow once.
+# `opencode auth list` prints one row per credential:
+#   <provider>   <credential name>   <stored|environment>
+# It never prints secret values. A one-line empty-state message has single
+# spaces, so the two-or-more-space gap keeps it from counting as signed in.
 signin() {
     step "4. Sign in"
     local bin="$ISOLATED_OPENCODE"
@@ -292,14 +310,24 @@ signin() {
         say "  no opencode binary found; cannot sign in."
         exit 1
     fi
-    local known=""
-    # Each row is `<provider> <credential name> <stored|environment>`. A
-    # friendly "no credentials" message has no such last column, so match on
-    # the last word instead of counting rows.
-    known="$("$bin" auth list 2>/dev/null | grep -E '(stored|environment)[[:space:]]*$' || true)"
+    local out rc known=""
+    if out="$("$bin" auth list 2>&1)"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        say "  '$bin auth list' failed (exit $rc):"
+        printf '%s\n' "$out" | sed -n '1,5s/^/    /p'
+        say "  not signing in automatically; fix the runtime and re-run."
+        exit 1
+    fi
+    known="$(printf '%s\n' "$out" \
+        | grep -E '[^[:space:]][[:space:]]{2,}.*[[:space:]]+(stored|environment)[[:space:]]*$' \
+        || true)"
     if [ -n "$known" ]; then
         say "  already signed in:"
-        printf '%s\n' "$known" | sed 's/^/    /' | head -8
+        printf '%s\n' "$known" | sed -n '1,8s/^/    /p'
         return 0
     fi
     if [ "$DRY_RUN" = "1" ]; then
@@ -362,15 +390,20 @@ launch() {
             if [ -x "$cand" ]; then desktop_bin="$cand"; break; fi
         done
     fi
+    local branch=""
+    branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [ "$branch" != "master" ]; then
+        say "  note: tree is ${branch:-not a git checkout}; launching with --allow-nonmaster."
+    fi
     if [ -n "$desktop_bin" ] && [ "$DESKTOP_APP_OK" = "1" ]; then
-        run "$desktop_bin" --repo-root "$REPO_ROOT" --project "$PROJECT"
+        run "$desktop_bin" --allow-nonmaster --repo-root "$REPO_ROOT" --project "$PROJECT"
     else
         if [ -n "$desktop_bin" ]; then
             say "  opencode-desktop is missing; opening the terminal UI instead."
         elif [ "$WITH_DESKTOP" = "1" ]; then
             say "  magnolia-desktop not found; falling back to the terminal launcher."
         fi
-        run "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+        run env MAGNOLIA_ALLOW_NONMASTER=1 "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
     fi
 }
 
@@ -399,7 +432,17 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 say
-say "Install complete: main model configured, plugin built, boot service installed."
+say "Install complete: main model configured."
+if [ "$WITH_DESKTOP" = "1" ]; then
+    say "  plugin:  built and installed"
+else
+    say "  plugin:  skipped"
+fi
+if [ "$WITH_AUTOSTART" = "1" ]; then
+    say "  service: installed"
+else
+    say "  service: skipped"
+fi
 if grep -q '"memory_enabled"[[:space:]]*:[[:space:]]*true' "$OPENCODE_DIR/.magnolia/llm-setup.json" 2>/dev/null; then
     say "  memory:  ON and verified"
 else
