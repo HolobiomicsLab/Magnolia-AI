@@ -14,9 +14,10 @@ PYPROJECTS = [
     Path("opencode_cc_mem/mcp-servers") / name / "pyproject.toml"
     for name in ("compchem-tools", "compchem-memory", "magnolia-skills")
 ]
+ROUTER = Path("opencode_cc_mem/router_runner/__init__.py")
 PACKAGE = Path("opencode_cc_mem/desktop_plugin/package.json")
 LOCK = PACKAGE.with_name("package-lock.json")
-FILES = [Path("VERSION"), *PYPROJECTS, PACKAGE, LOCK, Path("CITATION.cff"), Path("CHANGELOG.md")]
+FILES = [Path("VERSION"), *PYPROJECTS, ROUTER, PACKAGE, LOCK, Path("CITATION.cff"), Path("CHANGELOG.md")]
 RELEASE_ENTRY = "- Add an example command."
 
 
@@ -90,6 +91,7 @@ def test_bump(tree, first_release):
     assert (tree / "VERSION").read_text(encoding="utf-8") == "3.4.5\n"
     for relative in PYPROJECTS:
         assert tomllib.loads((tree / relative).read_text(encoding="utf-8"))["project"]["version"] == "3.4.5"
+    assert '__version__ = "3.4.5"\n' in (tree / ROUTER).read_text(encoding="utf-8")
     assert json.loads((tree / PACKAGE).read_text(encoding="utf-8"))["version"] == "3.4.5"
     new_lock = (tree / LOCK).read_text(encoding="utf-8")
     assert new_lock == old_lock.replace(f'"version": "{old_version}"', '"version": "3.4.5"', 2)
@@ -116,6 +118,28 @@ def test_check_reports_all_mismatches(tree):
     output = result.stdout + result.stderr
     assert str(PYPROJECTS[0]) in output
     assert str(LOCK) in output
+
+
+def test_check_requires_one_changelog_section(tree):
+    changelog = tree / "CHANGELOG.md"
+    version = (tree / "VERSION").read_text(encoding="utf-8").strip()
+    text = changelog.read_text(encoding="utf-8")
+    heading = next(line for line in text.splitlines() if line.startswith(f"## {version} - "))
+    changelog.write_text(text.replace(heading + "\n", "", 1), encoding="utf-8")
+
+    result = run_version("--check", "--root", tree)
+
+    assert result.returncode == 1, result.stderr
+    assert "CHANGELOG.md" in result.stdout + result.stderr
+
+
+def test_check_accepts_crlf_version_file(tree):
+    version = (tree / "VERSION").read_text(encoding="utf-8").strip()
+    (tree / "VERSION").write_bytes(f"{version}\r\n".encode())
+
+    result = run_version("--check", "--root", tree)
+
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
