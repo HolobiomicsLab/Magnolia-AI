@@ -62,3 +62,26 @@ if clean_value '$(cat ~/.key)' >/dev/null 2>&1; then exit 1; fi
 '''
     result = _bash(body)
     assert result.returncode == 0, result.stderr
+
+
+def test_help_prints_only_the_comment_header():
+    """A growing header must not spill shell code into --help."""
+    install = ROOT / "softwares" / "bin" / "magnolia-install"
+    for script in (AUTOSTART, install):
+        result = subprocess.run([str(script), "--help"], capture_output=True, text=True)
+        assert result.returncode == 0, script
+        assert "Magnolia" in result.stdout, script
+        assert "set -euo pipefail" not in result.stdout, script
+        assert ";;" not in result.stdout, script
+
+
+def test_autostart_rejects_values_that_reach_the_boot_service():
+    """--project and --repo-root are written into ExecStart/plist verbatim."""
+    for args, needle in (
+        (["install", "--project", "..", "--dry-run"], "--project must match"),
+        (["install", "--project", "a\nb", "--dry-run"], "--project must match"),
+        (["install", "--repo-root", "", "--dry-run"], "--repo-root must not be empty"),
+    ):
+        result = subprocess.run([str(AUTOSTART), *args], capture_output=True, text=True)
+        assert result.returncode == 1, args
+        assert needle in result.stderr, (args, result.stderr)

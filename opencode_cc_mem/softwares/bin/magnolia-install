@@ -58,7 +58,9 @@ cleanup_runtime() {
 trap cleanup_runtime EXIT
 
 usage() {
-    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+    # Print the comment block only: stop at the first line that is not a
+    # comment, so a growing header can never spill shell code into --help.
+    awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$0"
 }
 
 while [ "$#" -gt 0 ]; do
