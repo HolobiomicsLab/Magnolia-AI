@@ -21,12 +21,28 @@
 #
 # The service reads ~/.config/magnolia/magnolia-desktop.env (mode 600). The
 # installer creates it with PATH, OPENCODE_BIN and any API keys it can read
-# from the current environment or ~/.bashrc. Edit that file when keys rotate.
+# from the current environment, ~/.config/magnolia/env, ~/.bashrc, or (macOS)
+# ~/.zshrc. Edit that file when keys rotate.
 
 set -euo pipefail
 
-SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
-BIN_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+# Follow symlinks with readlink + cd -P: realpath and readlink -f are not on
+# older macOS. This script is often linked into ~/.local/bin.
+resolve_self() {
+  local src="${BASH_SOURCE[0]}" dir target
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    target="$(readlink "$src")"
+    case "$target" in
+      /*) src="$target" ;;
+      *)  src="$dir/$target" ;;
+    esac
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$src")" && pwd)" "$(basename "$src")"
+}
+
+SELF="$(resolve_self)"
+BIN_DIR="$(dirname "$SELF")"
 REPO_ROOT="$(cd "$BIN_DIR/../../.." && pwd)"
 
 DATA_REPO="${MAGNOLIA_DATA_REPO:-$HOME/repos/project_magnolia-front}"
@@ -39,10 +55,21 @@ TASK_NAME="Magnolia Desktop WSL"
 INSTALL_WINDOWS_TASK=1
 DRY_RUN=0
 CMD=""
+KEY_NAMES="OPENCODE_GO_API_KEY OPENCODE_API_KEY DEEPSEEK_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY KIMI_API_KEY MISTRAL_API_KEY ZHIPU_API_KEY"
 
 log()  { printf '[magnolia-autostart] %s\n' "$*"; }
 warn() { printf '[magnolia-autostart] warning: %s\n' "$*" >&2; }
 die()  { printf '[magnolia-autostart] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Temp file for the env file; the trap must not change the exit status.
+ENV_TMP=""
+cleanup_env_tmp() {
+  if [ -n "$ENV_TMP" ]; then
+    rm -f "$ENV_TMP"
+  fi
+  return 0
+}
+trap cleanup_env_tmp EXIT
 
 usage() {
   sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'
@@ -85,14 +112,51 @@ check_inputs() {
   fi
 }
 
-bashrc_value() {
-  local name="$1" line value
-  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${name}=" "$HOME/.bashrc" 2>/dev/null | tail -1 || true)"
+clean_value() {
+  local v="$1"
+  v="${v%$'\r'}"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  case "$v" in
+    *" #"*) v="${v%% #*}" ;;
+  esac
+  # systemd EnvironmentFile and launchd do no substitution. A command stored
+  # literally would become a bogus key at boot, so drop it and let the user
+  # edit the env file.
+  case "$v" in
+    *'$('*|*'`'*) return 1 ;;
+  esac
+  [ -n "$v" ] || return 1
+  printf '%s' "$v"
+}
+
+value_from_file() {
+  local name="$1" file="$2" line
+  [ -f "$file" ] || return 1
+  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${name}=" "$file" 2>/dev/null | tail -1 || true)"
   [ -n "$line" ] || return 1
-  value="${line#*=}"
-  value="${value%\"}"; value="${value#\"}"
-  value="${value%\'}"; value="${value#\'}"
-  printf '%s' "$value"
+  clean_value "${line#*=}"
+}
+
+shell_value() {
+  local name="$1"
+  value_from_file "$name" "${MAGNOLIA_ENV_FILE:-$HOME/.config/magnolia/env}" && return 0
+  value_from_file "$name" "$HOME/.bashrc" && return 0
+  if [ "$OS" = "Darwin" ]; then
+    value_from_file "$name" "$HOME/.zshrc" && return 0
+  fi
+  return 1
+}
+
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  printf '%s' "$s"
 }
 
 write_env_file() {
@@ -102,27 +166,29 @@ write_env_file() {
     return
   fi
   local tmp name value
-  tmp="$(mktemp)"
+  ENV_TMP="$(umask 077; mktemp "${TMPDIR:-/tmp}/magnolia-env.XXXXXX")" \
+    || die "mktemp failed; cannot write $ENV_FILE"
+  tmp="$ENV_TMP"
   {
     echo "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
     echo "LANG=C.UTF-8"
     echo "OPENCODE_BIN=${OPENCODE_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}"
-    for name in OPENCODE_GO_API_KEY OPENCODE_API_KEY DEEPSEEK_API_KEY; do
+    for name in $KEY_NAMES; do
       value="$(printenv "$name" 2>/dev/null || true)"
-      [ -n "$value" ] || value="$(bashrc_value "$name" || true)"
+      [ -n "$value" ] || value="$(shell_value "$name" || true)"
       [ -n "$value" ] && printf '%s=%s\n' "$name" "$value"
     done
   } > "$tmp"
   if [ "$DRY_RUN" = 1 ]; then
     log "DRY RUN: would write $ENV_FILE:"
     sed 's/=.*/=<redacted>/' "$tmp"
-    rm -f "$tmp"
+    rm -f "$ENV_TMP"; ENV_TMP=""
     return
   fi
   mkdir -p "$dir"
   chmod 700 "$dir" 2>/dev/null || true
   install -m 600 "$tmp" "$ENV_FILE"
-  rm -f "$tmp"
+  rm -f "$ENV_TMP"; ENV_TMP=""
   log "wrote $ENV_FILE (mode 600; edit it when API keys rotate)"
 }
 
@@ -165,43 +231,46 @@ install_launchd() {
   command -v launchctl >/dev/null 2>&1 || die "launchctl not found; this is not macOS"
   local plist="$HOME/Library/LaunchAgents/org.magnolia.desktop.plist"
   local env_xml="" name value
-  for name in OPENCODE_GO_API_KEY OPENCODE_API_KEY DEEPSEEK_API_KEY; do
+  for name in $KEY_NAMES; do
     value="$(printenv "$name" 2>/dev/null || true)"
-    [ -n "$value" ] || value="$(bashrc_value "$name" || true)"
-    [ -n "$value" ] && env_xml="$env_xml<key>$name</key><string>$value</string>"
+    [ -n "$value" ] || value="$(shell_value "$name" || true)"
+    [ -n "$value" ] && env_xml="$env_xml<key>$(xml_escape "$name")</key><string>$(xml_escape "$value")</string>"
   done
   if [ "$DRY_RUN" = 1 ]; then
     log "DRY RUN: would write $plist"
     return
   fi
   mkdir -p "$(dirname "$plist")"
-  cat > "$plist" <<EOF
+  (
+    umask 077
+    cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>org.magnolia.desktop</string>
   <key>ProgramArguments</key><array>
-    <string>$LAUNCHER</string>
+    <string>$(xml_escape "$LAUNCHER")</string>
     <string>--serve</string>
     <string>--replace</string>
-    <string>--repo-root</string><string>$DATA_REPO</string>
-    <string>--project</string><string>$PROJECT</string>
-    <string>--plugin-dir</string><string>$PLUGIN_DIR</string>
-    <string>--python</string><string>$PYTHON_BIN</string>
+    <string>--repo-root</string><string>$(xml_escape "$DATA_REPO")</string>
+    <string>--project</string><string>$(xml_escape "$PROJECT")</string>
+    <string>--plugin-dir</string><string>$(xml_escape "$PLUGIN_DIR")</string>
+    <string>--python</string><string>$(xml_escape "$PYTHON_BIN")</string>
     <string>--allow-nonmaster</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/magnolia-desktop.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/magnolia-desktop.log</string>
+  <key>StandardOutPath</key><string>$(xml_escape "$HOME/Library/Logs/magnolia-desktop.log")</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "$HOME/Library/Logs/magnolia-desktop.log")</string>
   <key>EnvironmentVariables</key><dict>
-    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>OPENCODE_BIN</key><string>${OPENCODE_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}</string>
+    <key>PATH</key><string>$(xml_escape "$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")</string>
+    <key>OPENCODE_BIN</key><string>$(xml_escape "${OPENCODE_BIN:-$HOME/.local/share/magnolia-v2/bin/opencode}")</string>
     $env_xml
   </dict>
 </dict></plist>
 EOF
+  )
   chmod 600 "$plist"
   plutil -lint "$plist" >/dev/null 2>&1 || die "plist validation failed: $plist"
   launchctl bootout "gui/$(id -u)/org.magnolia.desktop" 2>/dev/null || true
