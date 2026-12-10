@@ -43,9 +43,11 @@ CLUSTER_DEFAULTS: dict[str, Any] = {
     "ssh_host": "",
     "scratch_root": "/scratch/{user}/magnolia",
     # Optional durable home for results (Jean Zay storedir, an archive FS).
-    # Empty means the site has none; results stay on scratch.
+    # Empty means the site has none; results stay on scratch. Informational
+    # for now: nothing copies a run there automatically.
     "store_root": "",
     # Days before scratch is purged, when the site documents it. 0 = unknown.
+    # Informational: the poller does not migrate or fetch on its own.
     "purge_days": 0,
     # Where a post-run analysis may run: batch | login | ask. batch is the
     # least intrusive action on a Slurm site; login is set only where the

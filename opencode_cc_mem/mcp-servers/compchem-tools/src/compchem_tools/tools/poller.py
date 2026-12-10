@@ -156,42 +156,69 @@ def dispatch_terminal(
 
     if category == "success":
         exit_code = _parse_exit_code(check_result.get("exit_code", "0:0"))
-        remote_assessed = False
+        remote_done = False
         if not is_local and tool:
             cluster = str(remote.get("cluster") or "")
             remote_run_dir = str(remote.get("remote_run_dir") or "")
             if cluster and remote_run_dir:
-                result = _REMOTE_ASSESS(
-                    cluster=cluster,
-                    remote_run_dir=remote_run_dir,
-                    tool=tool,
-                    exit_code=exit_code,
-                )
-                if result.get("ok"):
-                    assessment = result["assessment"]
-                    project_mgr.upsert_run(
-                        project_dir,
-                        run_id=run_id,
-                        tool=tool,
-                        status=assessment.get("overall", "pass"),
-                        metrics=assessment.get("metrics", {}),
-                        quality_flags=assessment.get("quality_flags", []),
-                        exit_code=exit_code,
-                    )
+                mode = "batch"
+                try:
+                    mode = remote_assessment.assessment_mode_for(cluster)
+                except Exception as exc:
+                    log.warning(
+                        "dispatch_terminal: could not read assessment_mode for %s "
+                        "(%s); assuming batch", cluster, exc)
+                if mode == "ask":
+                    # Documented policy: ask stops and leaves the run for a
+                    # human. Do not fetch the directory.
                     project_mgr.update_run(
                         project_dir, run_id,
                         {"lifecycle": "completed",
-                         "remote": {"assessment_source": "remote",
-                                    "assessed_at": datetime.now(timezone.utc).isoformat()}},
+                         "remote": {"assessment_source": "none",
+                                    "assessment_pending": "human"}},
                     )
-                    remote_assessed = True
-                else:
                     log.warning(
-                        "dispatch_terminal: remote assessment failed for %s (%s); "
-                        "falling back to fetch", run_id, result.get("message"))
-        if not remote_assessed:
+                        "dispatch_terminal: %s is terminal; assessment_mode is ask, "
+                        "so the run is left for a human. Nothing was fetched.",
+                        run_id)
+                    remote_done = True
+                else:
+                    try:
+                        result = _REMOTE_ASSESS(
+                            cluster=cluster,
+                            remote_run_dir=remote_run_dir,
+                            tool=tool,
+                            exit_code=exit_code,
+                        )
+                    except Exception as exc:
+                        result = {"ok": False,
+                                  "message": f"remote assessment raised: {exc}"}
+                    if result.get("ok"):
+                        assessment = result["assessment"]
+                        project_mgr.upsert_run(
+                            project_dir,
+                            run_id=run_id,
+                            tool=tool,
+                            status=assessment.get("overall", "pass"),
+                            metrics=assessment.get("metrics", {}),
+                            quality_flags=assessment.get("quality_flags", []),
+                            exit_code=exit_code,
+                        )
+                        project_mgr.update_run(
+                            project_dir, run_id,
+                            {"lifecycle": "completed",
+                             "remote": {"assessment_source": "remote",
+                                        "assessed_at": datetime.now(timezone.utc).isoformat()}},
+                        )
+                        remote_done = True
+                    else:
+                        log.warning(
+                            "dispatch_terminal: remote assessment failed for %s (%s); "
+                            "falling back to fetch", run_id, result.get("message"))
+        if not remote_done:
             if not is_local:
                 ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
+                run_record["_fetched"] = True
                 project_mgr.update_run(
                     project_dir, run_id,
                     {"remote": {"assessment_source": "local"}},
@@ -213,6 +240,7 @@ def dispatch_terminal(
     elif category == "science_failure":
         if not is_local:
             ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
+            run_record["_fetched"] = True
         capture_failure(
             project_dir=project_dir, run_id=run_id, tool=tool,
             local_run_dir=local_run_dir,
@@ -317,10 +345,12 @@ def poll_jobs(project_dir: str) -> dict[str, Any]:
                 errors += 1
                 continue
             if category == "success":
-                fetched += 1
+                if rec.get("_fetched"):
+                    fetched += 1
                 assessed += 1
             elif category == "science_failure":
-                fetched += 1
+                if rec.get("_fetched"):
+                    fetched += 1
                 failures_captured += 1
         return {
             "polled": polled,

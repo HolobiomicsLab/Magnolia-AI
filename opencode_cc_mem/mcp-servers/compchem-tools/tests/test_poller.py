@@ -91,6 +91,9 @@ def _no_real_remote_assessment(monkeypatch):
     """Never ssh to a cluster from a unit test."""
     monkeypatch.setattr(poller, "_REMOTE_ASSESS",
                         lambda **kw: {"ok": False, "message": "test stub"})
+    # Keep the user's clusters.yaml out of the test: batch is the default.
+    monkeypatch.setattr(poller.remote_assessment, "assessment_mode_for",
+                        lambda cluster: "batch")
 
 
 def test_capture_failure_writes_run_record_not_staging(tmp_path):
@@ -777,3 +780,49 @@ def test_dispatch_completed_uses_remote_assessment(tmp_path, monkeypatch):
     assert any(u["patch"].get("remote", {}).get("assessment_source") == "remote"
                for u in mgr.updates)
     assert any(u["patch"].get("status") == "pass" for u in mgr.updates)
+
+
+def test_dispatch_completed_ask_leaves_for_human(tmp_path, monkeypatch):
+    """assessment_mode=ask: no fetch, no assess, marked pending for a human."""
+    mgr = _RecordingMgr()
+    ssh = _StubSshSlurm()
+    monkeypatch.setattr(poller, "ssh_slurm", ssh)
+    monkeypatch.setattr(poller.remote_assessment, "assessment_mode_for",
+                        lambda cluster: "ask")
+    monkeypatch.setattr(poller, "_REMOTE_ASSESS",
+                        lambda **kw: pytest.fail("must not assess"))
+    monkeypatch.setattr(poller, "assess_and_record",
+                        lambda **kw: pytest.fail("must not assess locally"))
+    rec = _record_running()
+    rec["remote"]["local_run_dir"] = str(tmp_path)
+    category = poller.dispatch_terminal(
+        rec, {"state": "COMPLETED", "exit_code": "0:0",
+              "terminal": True, "lifecycle": "completed"},
+        project_dir=str(tmp_path / "proj"), project_mgr=mgr)
+    assert category == "success"
+    assert ssh.fetch_calls == []
+    assert any(u["patch"].get("remote", {}).get("assessment_pending") == "human"
+               for u in mgr.updates)
+    assert any(u["patch"].get("lifecycle") == "completed" for u in mgr.updates)
+
+
+def test_dispatch_remote_exception_falls_back_to_fetch(tmp_path, monkeypatch):
+    """A remote assessment that raises must not escape dispatch_terminal."""
+    mgr = _RecordingMgr()
+    ssh = _StubSshSlurm()
+    monkeypatch.setattr(poller, "ssh_slurm", ssh)
+    def boom(**kw):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(poller, "_REMOTE_ASSESS", boom)
+    assessed = []
+    monkeypatch.setattr(poller, "assess_and_record",
+                        lambda **kw: assessed.append(kw) or {"overall": "pass"})
+    rec = _record_running()
+    rec["remote"]["local_run_dir"] = str(tmp_path)
+    category = poller.dispatch_terminal(
+        rec, {"state": "COMPLETED", "exit_code": "0:0",
+              "terminal": True, "lifecycle": "completed"},
+        project_dir=str(tmp_path / "proj"), project_mgr=mgr)
+    assert category == "success"
+    assert ssh.fetch_calls == ["777"]
+    assert assessed

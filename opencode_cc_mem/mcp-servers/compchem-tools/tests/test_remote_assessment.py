@@ -43,14 +43,89 @@ def test_remote_command_uses_srun(monkeypatch):
     monkeypatch.setattr(
         remote.ssh_slurm,
         "_cfg",
-        lambda c: {"default_account": "acct", "default_partition": "cpucourt"},
+        lambda c: {"default_account": "acct", "default_qos": "qos1",
+                   "default_partition": "cpucourt"},
     )
     cmd = remote.remote_command("site", "batch")
     assert cmd.startswith("srun ")
     assert "--account=acct" in cmd
+    assert "--qos=qos1" in cmd
     assert "--partition=cpucourt" in cmd
     assert cmd.endswith("python3 -")
     assert remote.remote_command("site", "login") == "python3 -"
+
+
+def test_remote_command_omits_empty_qos(monkeypatch):
+    monkeypatch.setattr(
+        remote.ssh_slurm,
+        "_cfg",
+        lambda c: {"default_account": "acct", "default_qos": ""},
+    )
+    assert "--qos=" not in remote.remote_command("site", "batch")
+
+
+def test_remote_ssh_puts_double_dash_before_host(monkeypatch):
+    monkeypatch.setattr(
+        remote.ssh_slurm,
+        "_cfg",
+        lambda c: {"ssh_host": "host", "assessment_mode": "batch"},
+    )
+    calls = []
+
+    class Proc:
+        returncode = 0
+        stdout = '{"overall": "pass", "metrics": {}, "quality_flags": []}\n'
+        stderr = ""
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return Proc()
+
+    monkeypatch.setattr(remote.subprocess, "run", fake_run)
+    remote.run_remote_assessment(
+        cluster="site", remote_run_dir="/r", tool="haddock3", exit_code=0
+    )
+    argv = calls[0]
+    assert "--" in argv
+    assert argv.index("--") < argv.index("host")
+
+
+def test_run_remote_assessment_unknown_cluster(monkeypatch):
+    def raise_cfg(cluster):
+        raise RuntimeError("unknown cluster")
+
+    monkeypatch.setattr(remote.ssh_slurm, "_cfg", raise_cfg)
+    result = remote.run_remote_assessment(
+        cluster="missing", remote_run_dir="/r", tool="haddock3", exit_code=0
+    )
+    assert result["ok"] is False
+    assert "cluster config error" in result["message"]
+
+
+def test_run_remote_assessment_scans_past_trailing_noise(monkeypatch):
+    monkeypatch.setattr(
+        remote.ssh_slurm,
+        "_cfg",
+        lambda c: {"ssh_host": "host", "assessment_mode": "batch"},
+    )
+
+    class Proc:
+        returncode = 0
+        stdout = '{"overall": "pass", "metrics": {}, "quality_flags": []}\nsrun: warning\n'
+        stderr = ""
+
+    monkeypatch.setattr(remote.subprocess, "run", lambda *a, **k: Proc())
+    result = remote.run_remote_assessment(
+        cluster="site", remote_run_dir="/r", tool="haddock3", exit_code=0
+    )
+    assert result["ok"] is True
+    assert result["assessment"]["overall"] == "pass"
+
+
+def test_bundle_compiles():
+    bundle = remote.build_bundle()
+    assert "analyze_haddock3 = analyze" in bundle
+    compile(bundle, "<test>", "exec")
 
 
 def test_assessment_mode_for(monkeypatch):

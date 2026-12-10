@@ -58,7 +58,7 @@ def build_bundle() -> str:
         "        raise SystemExit('usage: analyzer RUN_DIR TOOL EXIT_CODE')\n"
         "    print(json.dumps(assess_run(sys.argv[1], sys.argv[2], int(sys.argv[3]))))\n"
     )
-    return (
+    bundle = (
         header
         + "\n"
         + haddock3
@@ -66,6 +66,10 @@ def build_bundle() -> str:
         + assessor
         + main
     )
+    # Fail here, locally, if textual import stripping corrupted the bundle.
+    # On the cluster the same error would be one opaque stderr line.
+    compile(bundle, "<magnolia-analyzer-bundle>", "exec")
+    return bundle
 
 
 def remote_command(cluster: str, mode: str) -> str:
@@ -75,9 +79,12 @@ def remote_command(cluster: str, mode: str) -> str:
         return "python3 -"
     parts = ["srun"]
     account = str(cfg.get("default_account") or "").strip()
+    qos = str(cfg.get("default_qos") or "").strip()
     partition = str(cfg.get("default_partition") or "").strip()
     if account:
         parts.append(f"--account={shlex.quote(account)}")
+    if qos:
+        parts.append(f"--qos={shlex.quote(qos)}")
     if partition:
         parts.append(f"--partition={shlex.quote(partition)}")
     parts += ["--time=00:05:00", "--ntasks=1", "--cpus-per-task=1", "--mem=1G", "python3", "-"]
@@ -98,10 +105,13 @@ def run_remote_assessment(
     timeout: int = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Assess one finished run on the cluster. Returns ok + assessment/message."""
-    mode = assessment_mode_for(cluster)
+    try:
+        cfg = ssh_slurm._cfg(cluster)
+    except Exception as exc:  # config error: unknown cluster, bad YAML
+        return {"ok": False, "message": f"cluster config error: {exc}"}
+    mode = clusters.assessment_mode(cfg)
     if mode == "ask":
         return {"ok": False, "message": "assessment_mode is ask; not run"}
-    cfg = ssh_slurm._cfg(cluster)
     host = cfg.get("ssh_host")
     if not host:
         return {"ok": False, "message": f"cluster {cluster!r} has no ssh_host"}
@@ -110,6 +120,7 @@ def run_remote_assessment(
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=15",
+        "--",
         host,
         f"{command} {shlex.quote(remote_run_dir)} {shlex.quote(tool)} {int(exit_code)}",
     ]
@@ -131,10 +142,17 @@ def run_remote_assessment(
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
         return {"ok": False, "message": "remote assessment returned no output"}
-    try:
-        data = json.loads(lines[-1])
-    except json.JSONDecodeError as exc:
-        return {"ok": False, "message": f"remote assessment returned no JSON: {exc}"}
-    if not isinstance(data, dict) or data.get("overall") not in ("pass", "warning", "fail"):
-        return {"ok": False, "message": "remote assessment returned an invalid result"}
+    # Take the last line that looks like a valid assessment: srun may print a
+    # warning after the JSON.
+    data: Any = None
+    for line in reversed(lines):
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict) and candidate.get("overall") in ("pass", "warning", "fail"):
+            data = candidate
+            break
+    if data is None:
+        return {"ok": False, "message": "remote assessment returned no valid JSON"}
     return {"ok": True, "assessment": data}
