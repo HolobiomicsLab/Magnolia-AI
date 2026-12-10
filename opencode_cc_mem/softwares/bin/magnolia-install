@@ -47,11 +47,16 @@ WITH_DESKTOP=1
 WITH_AUTOSTART=1
 DESKTOP_APP_OK=1
 
-# Scratch directory for the pinned OpenCode download; removed on any exit.
+# Scratch directory for the pinned OpenCode download, and the staged binary
+# beside the installed one; both are removed on any exit.
 RUNTIME_TMP=""
+STAGED_RUNTIME=""
 cleanup_runtime() {
     if [ -n "$RUNTIME_TMP" ]; then
         rm -rf "$RUNTIME_TMP"
+    fi
+    if [ -n "$STAGED_RUNTIME" ]; then
+        rm -f "$STAGED_RUNTIME"
     fi
     return 0
 }
@@ -278,8 +283,10 @@ runtime() {
     # fail with ETXTBSY on Linux. mv is atomic within one filesystem.
     mkdir -p "$(dirname "$ISOLATED_OPENCODE")"
     local staged="$ISOLATED_OPENCODE.new.$$"
+    STAGED_RUNTIME="$staged"
     install -m 0755 "$found_bin" "$staged"
     mv -f "$staged" "$ISOLATED_OPENCODE"
+    STAGED_RUNTIME=""
     local installed
     installed="$("$ISOLATED_OPENCODE" --version 2>/dev/null | head -1 || true)"
     case "$installed" in
