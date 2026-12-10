@@ -372,11 +372,19 @@ signin
 model_step
 desktop
 autostart
-launch
+
+if [ "$DRY_RUN" = "1" ]; then
+    launch
+    say
+    say "Dry run complete. Nothing changed."
+    exit 0
+fi
 
 say
-if [ "$DRY_RUN" = "1" ]; then
-    say "Dry run complete. Nothing changed."
-else
-    say "Install complete. Start with: magnolia $PROJECT"
-fi
+say "Install complete: main model, memory, plugin and boot service are ready."
+say "  runtime: $ISOLATED_OPENCODE"
+say "  project: $OPENCODE_DIR/projects/$PROJECT"
+say "  undo:    $OPENCODE_DIR/softwares/bin/magnolia-autostart uninstall"
+say "           then remove the project directory and the runtime above."
+say
+launch
