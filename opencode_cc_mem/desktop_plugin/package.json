@@ -6,6 +6,12 @@
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",
+  "files": [
+    "dist/",
+    "assets/*.LICENSE.txt",
+    "LICENSE",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
