@@ -83,6 +83,11 @@ behaviour regresses.
 - In the pull request, say what you verified and how. A statement that the suites pass is worth more
   when it names the platform and the Python version — several past defects were platform-specific.
 
+## Linux new-user check
+
+CI checks installation, the launcher, local capture and doctor before and after OpenCode 2.3.0, without a model login.
+From the repository root, run `docker run --rm -v "$PWD":/src:ro ubuntu:24.04 bash /src/.github/scripts/new-user-path.sh`.
+
 ## Licence
 
 The project is distributed under the **MIT Licence** ([`LICENSE`](LICENSE)). By submitting a
