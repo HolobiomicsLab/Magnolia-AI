@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gallery · Magnolia</title>
-  <meta name="description" content="Figures from projects the research team ran with Magnolia, as published in the preprint.">
+  <meta name="description" content="A first session in a terminal, and figures from projects the research team ran with Magnolia.">
   <link rel="canonical" href="https://holobiomicslab.github.io/Magnolia-AI/docs/gallery/">
 
 
   <meta property="og:title" content="Gallery · Magnolia">
-  <meta property="og:description" content="Figures from projects the research team ran with Magnolia, as published in the preprint.">
+  <meta property="og:description" content="A first session in a terminal, and figures from projects the research team ran with Magnolia.">
   <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
@@ -44,9 +44,16 @@
 </aside>
   <article class="article">
     <header class="article-head"><p class="kicker">Start here</p>
-    <h1>Gallery</h1><p class="lead">Figures from projects the research team ran with Magnolia, as published in the preprint.</p></header>
-    <nav class="toc" aria-label="On this page"><p>On this page</p><ul><li><a href="#aromatics">Screening aromatic compounds</a></li><li><a href="#butane">Comparing two kinds of dynamics for butane</a></li><li><a href="#dna">Setting up simulations of modified DNA</a></li><li><a href="#docking">A docking campaign and its correction</a></li><li><a href="#memory">What the notebook accumulated</a></li><li><a href="#beyond">Beyond these cases</a></li></ul></nav>
-    <p>These figures come from the <a href="https://arxiv.org/abs/2610.27230">Magnolia preprint</a> and are reproduced under its CC BY 4.0 licence. Each belongs to a project the research team ran with Magnolia. The paper gives the methods, the baselines and the limits of each case.</p>
+    <h1>Gallery</h1><p class="lead">A first session in a terminal, and figures from projects the research team ran with Magnolia.</p></header>
+    <nav class="toc" aria-label="On this page"><p>On this page</p><ul><li><a href="#first-session">A first session, as recorded</a></li><li><a href="#aromatics">Screening aromatic compounds</a></li><li><a href="#butane">Comparing two kinds of dynamics for butane</a></li><li><a href="#dna">Setting up simulations of modified DNA</a></li><li><a href="#docking">A docking campaign and its correction</a></li><li><a href="#memory">What the notebook accumulated</a></li><li><a href="#beyond">Beyond these cases</a></li></ul></nav>
+    <p>The first section shows a real first session in a terminal. The figures that follow come from the <a href="https://arxiv.org/abs/2610.27230">Magnolia preprint</a> and are reproduced under its CC BY 4.0 licence. Each belongs to a project the research team ran with Magnolia. The paper gives the methods, the baselines and the limits of each case.</p>
+
+<h2 id="first-session">A first session, as recorded</h2>
+<p class="facts">Clean Ubuntu 24.04 container · OpenCode 2.3.0 · 10 December 2026</p>
+<p>These are terminal captures of one run on a freshly installed Magnolia, with a hosted model. The requests follow the first-session check of the <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/master/docs/getting-started.md">installation guide</a>. The optional literature server was switched off, as the guide advises when it is not running.</p>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/session-recorded-command.png" width="1500" height="796" loading="lazy" alt="Terminal capture: the agent reports a recorded shell command, its exit status and the session file that holds the event."><figcaption>The agent runs a harmless command through the recorded shell, then shows the exit status and the session file that holds the event.</figcaption></figure>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/session-staged-note.png" width="1500" height="796" loading="lazy" alt="Terminal capture: a note in staging with its tags and identifier, and the agent asking whether to confirm it."><figcaption>A note is written to staging and shown with its identifier. The agent asks before confirming it.</figcaption></figure>
+<figure class="plate"><img src="/Magnolia-AI/assets/gallery/session-new-session.png" width="1500" height="796" loading="lazy" alt="Terminal capture: in a new session the agent answers from the confirmed note and names the file it comes from."><figcaption>After a restart, a new session answers from the confirmed note and names the file it comes from.</figcaption></figure>
 
 <h2 id="aromatics">Screening aromatic compounds</h2>
 <p class="facts">Quantum chemistry · GFN2-xTB and B3LYP/def2-SVP · 179 compounds</p>
@@ -74,7 +81,7 @@
 <figure class="plate"><img src="/Magnolia-AI/assets/gallery/fig7_entrymix.png" width="1500" height="1140" loading="lazy" alt="Two panels: the share of each learning type per bin of entries, and cumulative entries by learning type."><figcaption>Learning-type mix and cumulative entries by learning type in the docking campaign’s store. Figure 7 of the preprint.</figcaption></figure>
 
 <h2 id="beyond">Beyond these cases</h2>
-<p>The gallery holds published cases only, and they are all chemistry. For a first exercise in another field, the <a href="/Magnolia-AI/docs/case-studies/#preprocessing">worked examples</a> include a preprocessing comparison on a metabolomics feature table, and the <a href="/Magnolia-AI/docs/integrations/#domain">integration guide</a> says how to adapt Magnolia to a domain.</p>
+<p>The published cases are all chemistry. For a first exercise in another field, the <a href="/Magnolia-AI/docs/case-studies/#preprocessing">worked examples</a> include a preprocessing comparison on a metabolomics feature table, and the <a href="/Magnolia-AI/docs/integrations/#domain">integration guide</a> says how to adapt Magnolia to a domain.</p>
 <p class="note">Figures by the authors of the preprint (Jiang, Navet, Taghzouti, Gandon, Nothias and Dumont, <a href="https://arxiv.org/abs/2610.27230">arXiv:2610.27230</a>), CC BY 4.0, resized for the web.</p>
 
   </article>
