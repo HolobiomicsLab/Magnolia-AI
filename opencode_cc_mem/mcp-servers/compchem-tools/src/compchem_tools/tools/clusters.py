@@ -51,7 +51,8 @@ CLUSTER_DEFAULTS: dict[str, Any] = {
     "purge_days": 0,
     # Where a post-run analysis may run: batch | login | ask. batch is the
     # least intrusive action on a Slurm site; login is set only where the
-    # site's own documentation allows short scripts there.
+    # site's own documentation allows short scripts there. ask runs nothing on
+    # the site: the poller fetches the results and assesses them locally.
     "assessment_mode": "batch",
     "default_user": "",
     "default_account": "",
@@ -174,9 +175,10 @@ def assessment_mode(settings: dict[str, Any]) -> str:
     """Where a post-run analysis may run for this site.
 
     ``batch`` is a tiny Slurm job; ``login`` is the login node, only where the
-    site's own documentation allows short scripts there; ``ask`` stops and
-    asks the human. An unset or invalid value is ``batch``: an unknown site is
-    never assumed to allow login-node code.
+    site's own documentation allows short scripts there; ``ask`` runs nothing
+    on the site and the poller fetches the results and assesses them locally.
+    An unset or invalid value is ``batch``: an unknown site is never assumed to
+    allow login-node code.
     """
     value = str(settings.get("assessment_mode") or "").strip().lower()
     return value if value in ASSESSMENT_MODES else "batch"

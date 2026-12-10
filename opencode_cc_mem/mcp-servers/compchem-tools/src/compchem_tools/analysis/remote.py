@@ -8,7 +8,8 @@ runs it as a tiny job:
   minutes, the script on stdin;
 - ``assessment_mode: login``: the login node, only for a site whose own
   documentation allows short scripts there;
-- ``assessment_mode: ask``: do not run.
+- ``assessment_mode: ask``: do not run; the poller fetches the results and
+  assesses them locally.
 
 The run directory stays on the cluster. Only the JSON assessment comes back.
 """
