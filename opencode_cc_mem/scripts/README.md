@@ -36,6 +36,7 @@ python3 opencode_cc_mem/scripts/release_version.py --check
 python3 opencode_cc_mem/scripts/release_version.py X.Y.Z
 ```
 
-The first command compares the package and citation versions with `VERSION`.
+The first command compares the package, `router_runner` and citation versions with `VERSION`,
+and checks that `CHANGELOG.md` has one section for that version.
 Replace `X.Y.Z` with the release number to update those files and date the
 Unreleased entries. Use `--date YYYY-MM-DD` to override today's date.
