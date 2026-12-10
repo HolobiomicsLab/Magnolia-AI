@@ -36,6 +36,7 @@ opencode_cc_mem/softwares/bin/*
 !opencode_cc_mem/softwares/bin/magnolia-autostart
 !opencode_cc_mem/softwares/bin/magnolia-install
 !opencode_cc_mem/softwares/bin/mailctl
+!opencode_cc_mem/softwares/bin/thunderbird-bridge
 !opencode_cc_mem/softwares/bin/tests/
 !opencode_cc_mem/softwares/bin/tests/**
 # caches / logs
