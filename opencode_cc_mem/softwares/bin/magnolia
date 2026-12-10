@@ -510,7 +510,28 @@ if sp.exists():
         setup = json.loads(sp.read_text())
     except (OSError, json.JSONDecodeError):
         setup = {}
-mem_on = bool(setup.get("memory_enabled")) and bool(setup.get("memory_model"))
+
+# Per-project override: projects/<name>/.magnolia/model-overrides.json wins
+# over the tree-wide llm-setup.json. It also carries memory_env for a local
+# OpenAI-compatible model server (Strata, Ollama, vLLM).
+override = {}
+op = (pathlib.Path(os.environ["MAG_ROOT"]) / "opencode_cc_mem" / "projects"
+      / os.environ["MAG_PROJ"] / ".magnolia" / "model-overrides.json")
+if op.exists():
+    try:
+        loaded = json.loads(op.read_text())
+        if isinstance(loaded, dict):
+            override = loaded
+        else:
+            print(f"warning: {op} is not a JSON object; ignored", file=sys.stderr)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"warning: {op} ignored: {exc}", file=sys.stderr)
+
+effective = dict(setup)
+for key in ("main_model", "memory_model", "memory_provider", "memory_enabled"):
+    if key in override:
+        effective[key] = override[key]
+mem_on = bool(effective.get("memory_enabled")) and bool(effective.get("memory_model"))
 cfg = pathlib.Path(os.environ["MAG_TPL"]).read_text()
 cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
           .replace("@@MAGNOLIA_ROOT@@", os.environ["MAG_ROOT"])
@@ -519,15 +540,20 @@ cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
           .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"])
           .replace("@@PROJECT_PIN@@", os.environ["MAG_PIN"]))
 cfg = json.loads(cfg)
-if setup.get("main_model"):
-    cfg["model"] = setup["main_model"]
+if effective.get("main_model"):
+    cfg["model"] = effective["main_model"]
 if mem_on:
     env = cfg["mcp"]["compchem-memory"]["environment"]
-    env["MAGNOLIA_MEMORY_MODEL"] = setup["memory_model"]
-    if setup.get("memory_provider"):
-        env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
-    if (setup.get("memory_provider") == "opencode"
-            or str(setup["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
+    env["MAGNOLIA_MEMORY_MODEL"] = effective["memory_model"]
+    if effective.get("memory_provider"):
+        env["MAGNOLIA_MEMORY_PROVIDER"] = effective["memory_provider"]
+    memory_env = override.get("memory_env")
+    if isinstance(memory_env, dict):
+        for name, value in memory_env.items():
+            if isinstance(name, str) and isinstance(value, str):
+                env[name] = value
+    if (effective.get("memory_provider") == "opencode"
+            or str(effective["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
         if os.environ.get("MAG_OC_BIN"):
             env["MAGNOLIA_OPENCODE_BIN"] = os.environ["MAG_OC_BIN"]
 
