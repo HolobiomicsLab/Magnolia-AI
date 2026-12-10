@@ -15,6 +15,7 @@ CITATION = "CITATION.cff"
 CHANGELOG = "CHANGELOG.md"
 VERSION_NUMBER = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 TOML_VERSION = r'^version[ \t]*=[ \t]*"(?P<value>[^"\r\n]*)"[ \t]*(?:#.*)?\r?$'
+PY_VERSION = r'^__version__[ \t]*=[ \t]*"(?P<value>[^"\r\n]*)"[ \t]*(?:#.*)?\r?$'
 JSON_VERSION = r'"version"[ \t]*:[ \t]*"(?P<value>[^"\r\n]*)"[ \t]*,?[ \t]*\r?$'
 LOCK_PACKAGE_VERSION = (
     r'^  "packages"[ \t]*:[ \t]*\{[ \t]*\r?\n'
@@ -31,6 +32,7 @@ MANIFESTS = {
     for name in ("compchem-tools", "compchem-memory", "magnolia-skills")
 }
 MANIFESTS.update({
+    "opencode_cc_mem/router_runner/__init__.py": [("__version__", PY_VERSION)],
     "opencode_cc_mem/desktop_plugin/package.json": [("version", r"^  " + JSON_VERSION)],
     "opencode_cc_mem/desktop_plugin/package-lock.json": [
         ("version", r"^  " + JSON_VERSION),
@@ -89,6 +91,10 @@ def manifest_updates(root: Path, version: str, release_date: str | None) -> tupl
     return updates, errors
 
 
+def version_headings(content: str, version: str) -> list[re.Match]:
+    return list(re.finditer(rf"^## {re.escape(version)} - \d{{4}}-\d{{2}}-\d{{2}}[ \t]*\r?$", content, re.MULTILINE))
+
+
 def release_changelog(content: str, version: str, release_date: str) -> str:
     headings = list(re.finditer(r"^## Unreleased[ \t]*(\r?\n|\Z)", content, re.MULTILINE))
     if len(headings) != 1:
@@ -131,7 +137,7 @@ def main() -> int:
 
     try:
         if args.check:
-            version = (root / "VERSION").read_text(encoding="utf-8").removesuffix("\n")
+            version = (root / "VERSION").read_text(encoding="utf-8").strip()
             if not re.fullmatch(VERSION_NUMBER, version):
                 raise ValueError("VERSION must contain one X.Y.Z version")
             release_date = None
@@ -145,6 +151,10 @@ def main() -> int:
             changelog = release_changelog((root / CHANGELOG).read_bytes().decode("utf-8"), version, release_date)
 
         updates, errors = manifest_updates(root, version, release_date)
+        if args.check:
+            sections = version_headings((root / CHANGELOG).read_text(encoding="utf-8"), version)
+            if len(sections) != 1:
+                errors.append(f"{CHANGELOG}: expected one '## {version} - YYYY-MM-DD' section, found {len(sections)}")
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1
