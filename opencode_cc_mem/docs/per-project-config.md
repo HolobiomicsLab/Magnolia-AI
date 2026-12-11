@@ -56,10 +56,38 @@ Measured on port 4098 with two locations:
 
 ```
 bots -> MAGNOLIA_PROJECT_DIR=.../projects/bots   tools :8278
-gui  -> MAGNOLIA_PROJECT_DIR=.../projects/gui    tools :8246
+gui  -> MAGNOLIA_PROJECT_DIR=.../projects/gui    tools :8249
 ```
 
-One server, two projects, correct isolation.
+The project and the memory server follow the location. The tools port is the
+project's own derived port, after the fix described below.
+
+### The tools port used to leak between projects
+
+The first version of this experiment reported `gui -> :8246`. That was wrong.
+`magnolia` rendered the port as `${COMPCHEM_TOOLS_PORT:-<derived>}`, and
+`COMPCHEM_TOOLS_PORT` is an **output** the launcher exports into a session.
+Rendering gui's configuration from a shell that was already running xiulian
+therefore baked xiulian's port (8246) into gui's file. The derived value for
+gui is 8249.
+
+The consequence was not cosmetic: `compchem-tools-daemon.sh` keyed its pidfile
+by port only, so a gui session would have attached to xiulian's daemon and
+written into xiulian's store.
+
+Two fixes are in this branch:
+
+- `magnolia` now always derives the port from the project. An inherited
+  `COMPCHEM_TOOLS_PORT` is ignored. Explicit overrides are `MAGNOLIA_TOOLS_PORT`
+  (any runtime) and `MAGNOLIA_V2_PORT` (v2).
+- the daemon writes a `*.project` sidecar next to its pidfile. If the port is
+  held by a different project, `start` fails with a clear message instead of
+  attaching.
+
+Note that this also makes a *port collision* between two project names
+harmless: the second project refuses to attach rather than silently sharing a
+daemon.
+
 
 ## Open issues before this can be the default
 
@@ -68,9 +96,11 @@ One server, two projects, correct isolation.
    With many locations, something must start the daemon for each project that
    is opened (a supervisor, or a lazy start from the plugin). Until then a
    location without a daemon shows a failed MCP.
-2. **Port collisions.** `tools_port_for_project` uses `cksum % 90`, so two
-   projects can share a port. `gui` and `xiulian` both hash to 8246 today.
-   Widen the range or keep an explicit registry.
+2. **Port ownership, not collisions.** `tools_port_for_project` uses
+   `cksum % 90`, so two project names can map to one port. With the sidecar
+   check above the second project now fails loudly instead of sharing a daemon,
+   but it still cannot start. A wider range, or an explicit `MAGNOLIA_TOOLS_PORT`
+   per colliding project, is the remaining choice.
 3. **Plugin project resolution.** The desktop plugin must read the project from
    the session's location, not from `MAGNOLIA_PROJECT_DIR`. `health.ts` still
    reads the variable.

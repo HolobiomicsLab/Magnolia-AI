@@ -2100,23 +2100,31 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
             echo "         Your Magnolia sessions live in $OPENCODE_DB — run: magnolia service restart" >&2
         fi
     fi
-    # Per-project v2 daemon port (base 8201). The old fixed 8012 let every v2
-    # project reuse the first project's daemon env (2026-11-10 cross-project
-    # shell telemetry + session mix). MAGNOLIA_V2_PORT stays an explicit
-    # override; COMPCHEM_TOOLS_PORT from the caller is the lower-level one.
-    if [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
+    # Per-project v2 daemon port (base 8201). COMPCHEM_TOOLS_PORT is an OUTPUT
+    # of this launcher, exported into the session; an inherited value belongs to
+    # whichever project started that shell and must never be reused here
+    # (2026-12-11: rendering gui from a xiulian shell baked xiulian's port into
+    # gui's config). Explicit overrides: MAGNOLIA_TOOLS_PORT (any runtime) or
+    # MAGNOLIA_V2_PORT (v2).
+    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+    elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
         export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
-    elif [ -z "${COMPCHEM_TOOLS_PORT:-}" ]; then
+    else
         export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
     fi
 fi
 # v1: same per-project rule, with the tree-level base (master 8001,
-# non-master 8101). Keeps two projects in one tree from sharing a daemon.
-if [ -z "${COMPCHEM_TOOLS_PORT:-}" ]; then
-    _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
-    _base=8001
-    [ "$_branch" = "master" ] || _base=8101
-    export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+# non-master 8101). An inherited COMPCHEM_TOOLS_PORT is an output, not an input.
+if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+    else
+        _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
+        _base=8001
+        [ "$_branch" = "master" ] || _base=8101
+        export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+    fi
 fi
 if ! command -v "$OPENCODE_BIN" >/dev/null 2>&1 && [ ! -x "$OPENCODE_BIN" ]; then
     echo "error: opencode binary not found: $OPENCODE_BIN" >&2

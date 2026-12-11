@@ -60,6 +60,14 @@ HOST="127.0.0.1"
 LOG_DIR="$ROOT/opencode_cc_mem/logs"
 OUT_LOG="$LOG_DIR/compchem-tools-http.log"
 PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/compchem-tools-daemon-${PORT}.pid"
+# The daemon bakes MAGNOLIA_PROJECT_DIR into a long-lived process. The pidfile
+# alone says only "a supervisor is alive on this port"; the sidecar records
+# which project owns it, so a second project cannot silently attach.
+OWNERFILE="${PIDFILE%.pid}.project"
+
+owner() {
+  cat "$OWNERFILE" 2>/dev/null || true
+}
 
 is_up() {
   # Proxy-proof liveness: OUR supervisor process must be alive. HTTP port
@@ -96,11 +104,16 @@ status() {
 
 start() {
   if is_up; then
+    held="$(owner)"
+    if [ -n "$held" ] && [ "$held" != "$PROJECT_NAME" ]; then
+      echo "error: port $PORT is held by project '$held' (supervisor pid $(cat "$PIDFILE")); refusing to attach '$PROJECT_NAME'. Give this project its own port with MAGNOLIA_TOOLS_PORT." >&2
+      return 1
+    fi
     echo "already running (supervisor pid $(cat "$PIDFILE")) on http://$HOST:$PORT/mcp"
     return 0
   fi
-  # Clear stale pidfile from a dead supervisor.
-  rm -f "$PIDFILE"
+  # Clear stale pidfile/owner from a dead supervisor.
+  rm -f "$PIDFILE" "$OWNERFILE"
   if [ -z "$PY" ] || [ ! -x "$PY" ]; then
     echo "error: python interpreter not found or not executable: ${PY:-<unset>} (set MAGNOLIA_PYTHON or create $ROOT/.venv)" >&2
     return 1
@@ -155,6 +168,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' bash -c "$LOOP" </dev/null >/dev/null 2>&1
   fi
   sup_pid=$!
   echo "$sup_pid" > "$PIDFILE"
+  printf '%s\n' "$PROJECT_NAME" > "$OWNERFILE"
   # Give a broken launcher a moment to exit before probing, so a transparent
   # proxy answering port_up() cannot race ahead of a dying supervisor.
   sleep 0.2
@@ -196,7 +210,7 @@ stop() {
       # the live daemon's server on 8001 when stopping this instance).
       kill -- "-$sup" 2>/dev/null || true
     fi
-    rm -f "$PIDFILE"
+    rm -f "$PIDFILE" "$OWNERFILE"
   fi
   sleep 1
   if is_up; then echo "still up?"; return 1; fi
