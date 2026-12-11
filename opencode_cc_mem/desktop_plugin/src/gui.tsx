@@ -1589,7 +1589,7 @@ export default Plugin.define({
           serverName={props.session.server.name}
           sessionKey={props.session.key}
           sessionDirectory={props.session.directory}
-          project={() => classifyWorkspace(repoRoot, props.session.directory).project}
+          project={() => workspaceFor(props.session.directory).project}
           workspace={() => workspaceFor(props.session.directory)}
           modeBadgeStyle={modeBadgeStyle}
           health={health}

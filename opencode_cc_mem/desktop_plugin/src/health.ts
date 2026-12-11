@@ -365,8 +365,8 @@ export function projectFromWorkspaceLabel(
   workspaceLabel: string,
 ): string {
   if (workspaceMode === "front") return "front";
-  if (workspaceMode === "lane") {
-    return workspaceLabel.replace(/^Dev:\s*/, "").trim();
+  if (workspaceMode === "lane" && workspaceLabel.startsWith("Dev: ")) {
+    return workspaceLabel.slice(5).trim();
   }
   return "";
 }

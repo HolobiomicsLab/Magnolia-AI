@@ -59,6 +59,7 @@ import type {
   WatchLaneInfo,
   WatchPendingGoalApproval,
 } from "./watch.js";
+import { resolveSessionScope } from "./watch.js";
 
 const WATCH_POLL_MS = 5_000;
 
@@ -554,14 +555,6 @@ export function WatchPanel(props: WatchPanelProps) {
   const [ackingInboxId, setAckingInboxId] = createSignal("");
   const [inboxNotice, setInboxNotice] = createSignal("");
 
-  createEffect(() => {
-    props.molViewerActive?.set(props.sessionKey, {
-      viewTab: viewTab(),
-      artifactLane: artifactLane(),
-      selectedArtifactPath: selectedArtifactPath(),
-    });
-  });
-
   const pollInFlight = new Set<AbortController>();
   const actionInFlight = new Set<AbortController>();
   const probeInFlight = new Set<AbortController>();
@@ -655,6 +648,7 @@ export function WatchPanel(props: WatchPanelProps) {
     abortControllers(artifactReadInFlight);
     const mySeq = ++artifactReadSeq;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     artifactReadInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -672,10 +666,10 @@ export function WatchPanel(props: WatchPanelProps) {
           ? ensureMolScriptLoaded(combined.signal)
           : Promise.resolve(""),
       ]);
-      if (!isCurrentRun(controller, serverId) || mySeq !== artifactReadSeq) return;
+      if (!isCurrentRun(controller, sessionKey) || mySeq !== artifactReadSeq) return;
       setArtifactContent(doc);
     } catch (err) {
-      if (isCurrentRun(controller, serverId) && mySeq === artifactReadSeq) {
+      if (isCurrentRun(controller, sessionKey) && mySeq === artifactReadSeq) {
         setArtifactContent({
           ok: false,
           lane,
@@ -694,7 +688,7 @@ export function WatchPanel(props: WatchPanelProps) {
     } finally {
       combined.cleanup();
       artifactReadInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setArtifactReading(artifactReadInFlight.size > 0);
       }
     }
@@ -709,22 +703,26 @@ export function WatchPanel(props: WatchPanelProps) {
     }
     const mySeq = ++artifactListSeq;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     artifactListInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setArtifactsLoading(true);
     setArtifactsError("");
     try {
+      // Only use the snapshot's active goal when the snapshot belongs to this
+      // project; after a project override it still holds the old project.
+      const snapshotGoalId = snap()?.selectedLane === lane ? snap()?.activeGoal?.goalId : undefined;
       const res = await props.bridge.listArtifacts(
         {
           serverId,
           lane,
-          goalId: selectedGoalId() || snap()?.activeGoal?.goalId || undefined,
+          goalId: selectedGoalId() || snapshotGoalId || undefined,
           workItemId: (opts.workItemId ?? artifactWorkItem()) || undefined,
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId) || mySeq !== artifactListSeq) return;
+      if (!isCurrentRun(controller, sessionKey) || mySeq !== artifactListSeq) return;
       setArtifactsList(res);
       if (!res.ok) {
         setArtifactsError(res.message || "Failed to list artifacts");
@@ -749,13 +747,13 @@ export function WatchPanel(props: WatchPanelProps) {
         setArtifactReading(false);
       }
     } catch (err) {
-      if (isCurrentRun(controller, serverId) && mySeq === artifactListSeq) {
+      if (isCurrentRun(controller, sessionKey) && mySeq === artifactListSeq) {
         setArtifactsError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       combined.cleanup();
       artifactListInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setArtifactsLoading(artifactListInFlight.size > 0);
       }
     }
@@ -766,6 +764,7 @@ export function WatchPanel(props: WatchPanelProps) {
     abortControllers(notebookReadInFlight);
     const mySeq = ++notebookReadSeq;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     notebookReadInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -782,10 +781,10 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId) || mySeq !== notebookReadSeq) return;
+      if (!isCurrentRun(controller, sessionKey) || mySeq !== notebookReadSeq) return;
       setNotebookDetail(doc);
     } catch (err) {
-      if (isCurrentRun(controller, serverId) && mySeq === notebookReadSeq) {
+      if (isCurrentRun(controller, sessionKey) && mySeq === notebookReadSeq) {
         setNotebookError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -908,6 +907,7 @@ export function WatchPanel(props: WatchPanelProps) {
     }
     const mySeq = ++notebookListSeq;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     notebookListInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -923,7 +923,7 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId) || mySeq !== notebookListSeq) return;
+      if (!isCurrentRun(controller, sessionKey) || mySeq !== notebookListSeq) return;
       setNotebookList(res);
       if (!res.ok) {
         setNotebookError(res.message || "Failed to load notebook tier");
@@ -943,13 +943,13 @@ export function WatchPanel(props: WatchPanelProps) {
         setNotebookDetail(null);
       }
     } catch (err) {
-      if (isCurrentRun(controller, serverId) && mySeq === notebookListSeq) {
+      if (isCurrentRun(controller, sessionKey) && mySeq === notebookListSeq) {
         setNotebookError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       combined.cleanup();
       notebookListInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setNotebookLoading(notebookListInFlight.size > 0);
       }
     }
@@ -960,6 +960,7 @@ export function WatchPanel(props: WatchPanelProps) {
     abortControllers(collegiumStatusInFlight);
     const mySeq = ++collegiumStatusSeq;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     collegiumStatusInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -971,7 +972,7 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId) || mySeq !== collegiumStatusSeq) return;
+      if (!isCurrentRun(controller, sessionKey) || mySeq !== collegiumStatusSeq) return;
       setCollegiumStatus(res);
       if (!collegiumProfile() && res.profile) {
         setCollegiumProfile(res.profile);
@@ -987,6 +988,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const runStagingAction = async (entryId: string, action: StagingEntryAction) => {
     if (!notebookLane() || stagingBusy() || typeof props.bridge.actStagingEntry !== "function") return;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     stagingInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -1001,7 +1003,7 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, sessionKey)) return;
       setStagingNotice(res);
       if (res.ok) {
         if (action === "confirm" || action === "confirm_acknowledge" || action === "reject") {
@@ -1011,7 +1013,7 @@ export function WatchPanel(props: WatchPanelProps) {
         await refreshNotebook({ force: true });
       }
     } catch (err) {
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setStagingNotice({
           ok: false,
           status: "error",
@@ -1025,7 +1027,7 @@ export function WatchPanel(props: WatchPanelProps) {
     } finally {
       combined.cleanup();
       stagingInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setStagingBusy(stagingInFlight.size > 0);
       }
     }
@@ -1034,6 +1036,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const triggerObservePage = async (page: CollegiumObservePage) => {
     if (collegiumBusy() || typeof props.bridge.openCollegiumObserve !== "function") return;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     collegiumActionInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -1047,7 +1050,7 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, sessionKey)) return;
       if (res.ok && res.url) {
         if (typeof props.openExternalUrl === "function") {
           props.openExternalUrl(res.url);
@@ -1060,13 +1063,13 @@ export function WatchPanel(props: WatchPanelProps) {
         setCollegiumNotice({ ok: false, text: res.message || "Failed to open Observatory" });
       }
     } catch (err) {
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setCollegiumNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
       }
     } finally {
       combined.cleanup();
       collegiumActionInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setCollegiumBusy(collegiumActionInFlight.size > 0);
       }
     }
@@ -1075,6 +1078,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const runPreviewDraft = async (draftId: string) => {
     if (collegiumBusy() || typeof props.bridge.previewCollegiumDraft !== "function") return;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     collegiumActionInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -1088,20 +1092,20 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, sessionKey)) return;
       setPreviewDraft(res);
       setCollegiumNotice({
         ok: res.ok,
         text: res.ok ? `Loaded preview for ${res.draftId}` : res.message,
       });
     } catch (err) {
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setCollegiumNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
       }
     } finally {
       combined.cleanup();
       collegiumActionInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setCollegiumBusy(collegiumActionInFlight.size > 0);
       }
     }
@@ -1160,10 +1164,10 @@ export function WatchPanel(props: WatchPanelProps) {
     props.insertChatText(artifactInsertText(info));
   };
 
-  const isCurrentRun = (controller: AbortController, serverId: string): boolean =>
+  const isCurrentRun = (controller: AbortController, sessionKey: string): boolean =>
     !props.rootSignal.aborted &&
     !controller.signal.aborted &&
-    props.serverId === serverId;
+    props.sessionKey === sessionKey;
 
   const refreshWatch = async (opts: { readonly force?: boolean } = {}) => {
     const lane = selectedLane();
@@ -1178,6 +1182,7 @@ export function WatchPanel(props: WatchPanelProps) {
     }
     const mySeq = ++watchSeq;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     pollInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -1192,20 +1197,20 @@ export function WatchPanel(props: WatchPanelProps) {
         },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId) || mySeq !== watchSeq) return;
+      if (!isCurrentRun(controller, sessionKey) || mySeq !== watchSeq) return;
       setSnapshot(res);
       setWatchError("");
       if (res.activeGoal && !selectedGoalId()) {
         setSelectedGoalId(res.activeGoal.goalId);
       }
     } catch (err) {
-      if (isCurrentRun(controller, serverId) && mySeq === watchSeq) {
+      if (isCurrentRun(controller, sessionKey) && mySeq === watchSeq) {
         setWatchError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       combined.cleanup();
       pollInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setPollingWatch(pollInFlight.size > 0);
       }
     }
@@ -1214,25 +1219,51 @@ export function WatchPanel(props: WatchPanelProps) {
   const ackInboxEntry = async (entryId: string) => {
     if (!entryId || ackingInboxId()) return;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
+    const controller = new AbortController();
+    actionInFlight.add(controller);
+    const combined = props.combineSignals(controller.signal, props.rootSignal);
     setAckingInboxId(entryId);
     setInboxNotice("");
     try {
-      const res = await props.bridge.ackFrontInbox({ serverId, ids: [entryId] });
-      if (props.serverId !== serverId) return; // server switched mid-request
+      const res = await props.bridge.ackFrontInbox(
+        { serverId, ids: [entryId] },
+        { signal: combined.signal },
+      );
+      if (props.sessionKey !== sessionKey) return; // session switched mid-request
       setInboxNotice(res.ok ? `Acked ${entryId}` : res.message);
       if (res.ok) await refreshWatch({ force: true });
     } catch (err) {
-      if (props.serverId === serverId) {
+      if (props.sessionKey === sessionKey) {
         setInboxNotice(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (props.serverId === serverId) setAckingInboxId("");
+      combined.cleanup();
+      actionInFlight.delete(controller);
+      if (props.sessionKey === sessionKey) setAckingInboxId("");
     }
   };
 
+  // Rebind when the session changes. `project()` may resolve from the health
+  // probe (repo-root sessions), so guard against resetting on every health
+  // refresh: only a session or project change is a rebind.
+  let boundSessionKey: string | null = null;
+  let boundProject: string | null = null;
+  let boundServerId: string | null = null;
   createEffect(() => {
+    const sessionKey = props.sessionKey;
     const project = props.project();
-    void props.sessionKey;
+    const serverId = props.serverId;
+    if (
+      sessionKey === boundSessionKey &&
+      project === boundProject &&
+      serverId === boundServerId
+    ) {
+      return;
+    }
+    boundSessionKey = sessionKey;
+    boundProject = project;
+    boundServerId = serverId;
     untrack(() => {
       watchSeq += 1;
       artifactListSeq += 1;
@@ -1247,6 +1278,11 @@ export function WatchPanel(props: WatchPanelProps) {
       setActionBusy(false);
       setActionNotice(null);
       setFetchedDetail(null);
+      // Per-session view state survives a tab switch; restore it only when it
+      // belongs to this session's project. `notebookLane` is always the
+      // project, because the notebook includes the write path.
+      const scope = resolveSessionScope(props.molViewerActive?.get(sessionKey), project);
+      if (scope.viewTab) setViewTab(scope.viewTab as WatchViewTab);
       // The active project is the session's project. Never fall back to the
       // server's "best lane" or to "front" when the session names a project.
       setSelectedLane(project);
@@ -1255,14 +1291,15 @@ export function WatchPanel(props: WatchPanelProps) {
       setGate("Not tested yet");
       setProbing(false);
       setTesting(false);
-      setArtifactLane(project);
+      setArtifactLane(scope.artifactLane);
       setArtifactsList(null);
       setArtifactsError("");
       setArtifactsLoading(false);
       setArtifactWorkItem("");
-      setSelectedArtifactPath("");
+      setSelectedArtifactPath(scope.selectedArtifactPath);
       setArtifactContent(null);
       setArtifactReading(false);
+      setNotebookLane(scope.notebookLane);
       setSelectedNotebookId("");
       setNotebookDetail(null);
       setNotebookList(null);
@@ -1279,7 +1316,24 @@ export function WatchPanel(props: WatchPanelProps) {
       setInboxNotice("");
       if (project) {
         void refreshWatch({ force: true });
+        if (viewTab() === "artifacts") {
+          void refreshArtifacts({ lane: project, workItemId: "", force: true });
+        }
+        if (viewTab() === "notebook") {
+          void refreshNotebook({ lane: project, force: true });
+        }
       }
+    });
+  });
+
+  // Persist after the rebind effect above. In Solid, effects run in
+  // registration order, so this must not write the previous session's view
+  // state under the new session key.
+  createEffect(() => {
+    props.molViewerActive?.set(props.sessionKey, {
+      viewTab: viewTab(),
+      artifactLane: artifactLane(),
+      selectedArtifactPath: selectedArtifactPath(),
     });
   });
 
@@ -1373,13 +1427,14 @@ export function WatchPanel(props: WatchPanelProps) {
   ) => {
     if (actionBusy()) return;
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     actionInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
     setActionBusy(true);
     try {
       const res = await fn(combined.signal);
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, sessionKey)) return;
       setActionNotice({
         ok: res.ok,
         text: res.ok
@@ -1391,7 +1446,7 @@ export function WatchPanel(props: WatchPanelProps) {
       }
       await refreshWatch({ force: true });
     } catch (err) {
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setActionNotice({
           ok: false,
           text: `${label} error: ${err instanceof Error ? err.message : String(err)}`,
@@ -1400,7 +1455,7 @@ export function WatchPanel(props: WatchPanelProps) {
     } finally {
       combined.cleanup();
       actionInFlight.delete(controller);
-      if (!props.rootSignal.aborted && props.serverId === serverId) {
+      if (!props.rootSignal.aborted && props.sessionKey === sessionKey) {
         setActionBusy(actionInFlight.size > 0);
       }
     }
@@ -1408,6 +1463,7 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const runProbe = async () => {
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     probeInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -1417,20 +1473,20 @@ export function WatchPanel(props: WatchPanelProps) {
         { serverId },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, sessionKey)) return;
       setProbe(
         res.ok
           ? `os=${res.os} mode=${res.mode} sameMachine=${res.sameMachine} front=${res.frontAvailable} (${res.message})`
           : `Probe failed: ${res.message}`,
       );
     } catch (err) {
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setProbe(`Probe error: ${String(err)}`);
       }
     } finally {
       combined.cleanup();
       probeInFlight.delete(controller);
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setProbing(probeInFlight.size > 0);
       }
     }
@@ -1438,6 +1494,7 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const runGate = async () => {
     const serverId = props.serverId;
+    const sessionKey = props.sessionKey;
     const controller = new AbortController();
     gateInFlight.add(controller);
     const combined = props.combineSignals(controller.signal, props.rootSignal);
@@ -1447,16 +1504,16 @@ export function WatchPanel(props: WatchPanelProps) {
         { serverId },
         { signal: combined.signal },
       );
-      if (!isCurrentRun(controller, serverId)) return;
+      if (!isCurrentRun(controller, sessionKey)) return;
       setGate(res.ok ? `PASS (${res.detail})` : `FAIL (${res.detail})`);
     } catch (err) {
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setGate(`Gate error: ${String(err)}`);
       }
     } finally {
       combined.cleanup();
       gateInFlight.delete(controller);
-      if (isCurrentRun(controller, serverId)) {
+      if (isCurrentRun(controller, sessionKey)) {
         setTesting(gateInFlight.size > 0);
       }
     }
@@ -1914,6 +1971,7 @@ export function WatchPanel(props: WatchPanelProps) {
               setNotebookDetail(null);
               setNotebookList(null);
               setStagingNotice(null);
+              setSnapshot(null);
               void refreshWatch({ force: true });
               if (viewTab() === "artifacts") {
                 void refreshArtifacts({ lane: nextLane, workItemId: "", force: true });
@@ -2171,8 +2229,11 @@ export function WatchPanel(props: WatchPanelProps) {
                           variant="neutral"
                           onClick={() => {
                             abortArtifactsInFlight();
+                            abortNotebookInFlight();
                             artifactListSeq += 1;
                             artifactReadSeq += 1;
+                            notebookListSeq += 1;
+                            notebookReadSeq += 1;
                             setSelectedLane(gl.name);
                             setSelectedGoalId("");
                             setFetchedDetail(null);
@@ -2187,6 +2248,7 @@ export function WatchPanel(props: WatchPanelProps) {
                             setNotebookDetail(null);
                             setNotebookList(null);
                             setStagingNotice(null);
+                            setSnapshot(null);
                             void refreshWatch({ force: true });
                           }}
                         >

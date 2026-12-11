@@ -395,3 +395,19 @@ test("D4 Notebook 3-tier list/read and staging confirm/park/reject + Collegium n
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("D4 notebook builders reject an empty project instead of defaulting to front", () => {
+  const target = { mode: "local", repoRoot: "/tmp/repo", pythonBin: "python3" };
+  assert.throws(
+    () => notebook.buildListNotebookSpec(target, { lane: "", tier: "entries" }),
+    /Invalid lane/,
+  );
+  assert.throws(
+    () => notebook.buildReadNotebookEntrySpec(target, { lane: "", tier: "entries", entryId: "x" }),
+    /Invalid lane/,
+  );
+  assert.throws(
+    () => notebook.buildActStagingEntrySpec(target, { lane: "", entryId: "x", action: "park" }),
+    /Invalid lane/,
+  );
+});

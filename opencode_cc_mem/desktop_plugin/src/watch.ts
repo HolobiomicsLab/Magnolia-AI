@@ -13,6 +13,37 @@ export type WorkItemApprovalKind = "talk" | "change";
 export type WorkItemControlAction = "stop" | "run" | "fetch";
 export type JobStatusFilter = "all" | "pending" | "active" | "completed" | "ended_error";
 
+/**
+ * View state for one session. `notebookLane` is always the session's project:
+ * it is the write path, so it must never follow a stale artifact lane.
+ */
+export interface SessionScopeState {
+  /** Saved tab for this session, or null to keep the current tab. */
+  readonly viewTab: string | null;
+  readonly artifactLane: string;
+  readonly selectedArtifactPath: string;
+  readonly notebookLane: string;
+}
+
+export function resolveSessionScope(
+  saved:
+    | {
+        readonly viewTab?: string;
+        readonly artifactLane: string;
+        readonly selectedArtifactPath: string;
+      }
+    | undefined,
+  project: string,
+): SessionScopeState {
+  const sameProject = Boolean(saved && saved.artifactLane === project);
+  return {
+    viewTab: saved?.viewTab ?? null,
+    artifactLane: sameProject && saved ? saved.artifactLane : project,
+    selectedArtifactPath: sameProject && saved ? saved.selectedArtifactPath : "",
+    notebookLane: project,
+  };
+}
+
 export interface WatchLaneInfo {
   readonly name: string;
   readonly alwaysOn: boolean;

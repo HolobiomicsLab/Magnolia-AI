@@ -34,6 +34,7 @@ import {
   parseFrontInboxAckStdout,
   parseWatchActionResult,
   parseWatchPollStdout,
+  resolveSessionScope,
   WATCH_POLL_PY,
 } from "../dist/watch.js";
 
@@ -762,4 +763,89 @@ test("D2 pollWatch never falls back to another project when the requested projec
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("D2 pendingCount belongs to the selected project, not the sum across projects", async () => {
+  const root = mkdtempSync(join(tmpdir(), "magnolia-watch-pending-"));
+  try {
+    const code = join(root, "opencode_cc_mem");
+    const rr = join(code, "router_runner");
+    mkdirSync(rr, { recursive: true });
+    for (const name of ["alpha", "beta"]) {
+      mkdirSync(join(code, "projects", name, ".magnolia"), { recursive: true });
+    }
+    writeFileSync(join(rr, "__init__.py"), "", "utf8");
+    writeFileSync(
+      join(rr, "front.py"),
+      [
+        "from pathlib import Path",
+        "ROOT = Path(__file__).resolve().parents[1]",
+        "def lanes(root=None):",
+        "    return [{'name': 'alpha', 'always_on': False, 'auto_execute': False},",
+        "            {'name': 'beta', 'always_on': True, 'auto_execute': False}]",
+        "def lane_project(root, lane):",
+        "    p = ROOT / 'projects' / lane",
+        "    if not p.is_dir(): raise FileNotFoundError(lane)",
+        "    return p",
+        "def inbox(): return {'entries': []}",
+        "def digest_path(): return ROOT / 'digest.txt'",
+        "def status(lane):",
+        "    return {'pending_approvals': [{'id': 'appr_beta'}] if lane == 'beta' else []}",
+      ].join("\n"),
+      "utf8",
+    );
+    const target = { mode: "local", repoRoot: root, pythonBin: PYTHON_BIN };
+
+    const alpha = parseWatchPollStdout(
+      (await runCommandSpec(buildWatchPollSpec(target, { lane: "alpha" }))).stdout,
+      "local",
+    );
+    assert.equal(alpha.selectedLane, "alpha");
+    assert.equal(alpha.pendingCount, 0);
+    assert.equal(alpha.lanes.find((l) => l.name === "alpha")?.pendingCount, 0);
+    assert.equal(alpha.lanes.find((l) => l.name === "beta")?.pendingCount, 1);
+
+    const beta = parseWatchPollStdout(
+      (await runCommandSpec(buildWatchPollSpec(target, { lane: "beta" }))).stdout,
+      "local",
+    );
+    assert.equal(beta.selectedLane, "beta");
+    assert.equal(beta.pendingCount, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("D2 resolveSessionScope always binds notebookLane to the active project", () => {
+  const fresh = resolveSessionScope(undefined, "xiulian");
+  assert.equal(fresh.viewTab, null);
+  assert.equal(fresh.artifactLane, "xiulian");
+  assert.equal(fresh.selectedArtifactPath, "");
+  assert.equal(fresh.notebookLane, "xiulian");
+
+  const stale = resolveSessionScope(
+    { viewTab: "notebook", artifactLane: "front", selectedArtifactPath: "runs/a.pdb" },
+    "xiulian",
+  );
+  assert.equal(stale.viewTab, "notebook");
+  assert.equal(stale.artifactLane, "xiulian");
+  assert.equal(stale.selectedArtifactPath, "");
+  assert.equal(stale.notebookLane, "xiulian");
+
+  const same = resolveSessionScope(
+    { viewTab: "artifacts", artifactLane: "xiulian", selectedArtifactPath: "runs/x.pdb" },
+    "xiulian",
+  );
+  assert.equal(same.viewTab, "artifacts");
+  assert.equal(same.artifactLane, "xiulian");
+  assert.equal(same.selectedArtifactPath, "runs/x.pdb");
+  assert.equal(same.notebookLane, "xiulian");
+
+  const outside = resolveSessionScope(
+    { viewTab: "notebook", artifactLane: "front", selectedArtifactPath: "runs/a.pdb" },
+    "",
+  );
+  assert.equal(outside.artifactLane, "");
+  assert.equal(outside.selectedArtifactPath, "");
+  assert.equal(outside.notebookLane, "");
 });
