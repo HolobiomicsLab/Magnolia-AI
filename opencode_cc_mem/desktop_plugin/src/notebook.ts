@@ -169,7 +169,7 @@ const NOTEBOOK_COMMON_HEAD = [
   "        return False",
   "",
   "def _resolve_proj(lane_arg):",
-  "    lane_name = (lane_arg or 'front').strip()",
+  "    lane_name = (lane_arg or '').strip()",
   "    if not lane_name or '/' in lane_name or '\\\\' in lane_name or '..' in lane_name:",
   "        raise ValueError(f'invalid lane identifier: {lane_arg}')",
   "    try:",
@@ -755,7 +755,7 @@ export function buildListNotebookSpec(
     readonly query?: string;
   },
 ): CommandSpec {
-  const lane = params.lane ? assertIdentifier(params.lane, "lane") : "front";
+  const lane = assertIdentifier(params.lane || "", "lane");
   const tier: MemoryTier = params.tier || "entries";
   const query = (params.query || "").replace(/[\0\r\n]+/g, " ").trim().slice(0, 200);
   return buildTargetCommand(
@@ -773,7 +773,7 @@ export function buildReadNotebookEntrySpec(
     readonly entryId: string;
   },
 ): CommandSpec {
-  const lane = params.lane ? assertIdentifier(params.lane, "lane") : "front";
+  const lane = assertIdentifier(params.lane || "", "lane");
   const entryId = assertEntryId(params.entryId);
   return buildTargetCommand(
     target,
@@ -790,7 +790,7 @@ export function buildActStagingEntrySpec(
     readonly action: StagingEntryAction;
   },
 ): CommandSpec {
-  const lane = params.lane ? assertIdentifier(params.lane, "lane") : "front";
+  const lane = assertIdentifier(params.lane || "", "lane");
   const entryId = assertEntryId(params.entryId);
   return buildTargetCommand(
     target,

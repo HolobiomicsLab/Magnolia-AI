@@ -713,3 +713,53 @@ test("Phase 2 watch poll survives a repoRoot without router_runner.front", () =>
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("D2 pollWatch never falls back to another project when the requested project is unknown", async () => {
+  const root = mkdtempSync(join(tmpdir(), "magnolia-watch-unknown-"));
+  try {
+    const code = join(root, "opencode_cc_mem");
+    const rr = join(code, "router_runner");
+    mkdirSync(rr, { recursive: true });
+    mkdirSync(join(code, "projects", "alpha", ".magnolia"), { recursive: true });
+    mkdirSync(join(code, "projects", "beta", ".magnolia"), { recursive: true });
+    writeFileSync(join(rr, "__init__.py"), "", "utf8");
+    writeFileSync(
+      join(rr, "front.py"),
+      [
+        "from pathlib import Path",
+        "ROOT = Path(__file__).resolve().parents[1]",
+        "def lanes(root=None):",
+        "    return [{'name': 'alpha', 'always_on': False, 'auto_execute': False},",
+        "            {'name': 'beta', 'always_on': False, 'auto_execute': False}]",
+        "def lane_project(root, lane):",
+        "    p = ROOT / 'projects' / lane",
+        "    if not p.is_dir(): raise FileNotFoundError(lane)",
+        "    return p",
+        "def inbox(): return {'entries': []}",
+        "def digest_path(): return ROOT / 'digest.txt'",
+        "def status(lane): return {'pending_approvals': []}",
+      ].join("\n"),
+      "utf8",
+    );
+    const target = { mode: "local", repoRoot: root, pythonBin: PYTHON_BIN };
+
+    const unknown = await runCommandSpec(buildWatchPollSpec(target, { lane: "gamma" }));
+    assert.equal(unknown.exitCode, 0, unknown.stderr);
+    const parsedUnknown = parseWatchPollStdout(unknown.stdout, "local");
+    assert.equal(parsedUnknown.ok, true);
+    assert.equal(parsedUnknown.selectedLane, "");
+    assert.deepEqual(parsedUnknown.lanes.map((l) => l.name), ["alpha", "beta"]);
+    assert.match(parsedUnknown.message, /not registered for the front desk/);
+    assert.equal(parsedUnknown.pendingCount, 0);
+    assert.equal(parsedUnknown.goals.length, 0);
+    assert.equal(parsedUnknown.jobs.length, 0);
+
+    const known = await runCommandSpec(buildWatchPollSpec(target, { lane: "alpha" }));
+    assert.equal(known.exitCode, 0, known.stderr);
+    const parsedKnown = parseWatchPollStdout(known.stdout, "local");
+    assert.equal(parsedKnown.selectedLane, "alpha");
+    assert.equal(parsedKnown.pendingCount, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

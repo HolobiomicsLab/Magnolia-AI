@@ -634,9 +634,10 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   assert.equal(healthRes.mode, "local");
   assert.equal(healthRes.workspaceMode, "front");
   assert.equal(healthRes.workspaceLabel, "Front Desk");
-  assert.ok(["up", "down", "disabled"].includes(healthRes.tools.state));
-  assert.ok(["up", "down", "disabled"].includes(healthRes.memory.state));
-  assert.ok(["up", "down", "disabled"].includes(healthRes.perspicacite.state));
+  // `na` is valid when the active serve config does not list the server.
+  assert.ok(["up", "down", "disabled", "na"].includes(healthRes.tools.state));
+  assert.ok(["up", "down", "disabled", "na"].includes(healthRes.memory.state));
+  assert.ok(["up", "down", "disabled", "na"].includes(healthRes.perspicacite.state));
   assert.ok(["up", "down", "na"].includes(healthRes.cluster.state));
 
   const molAsset = await providedImpl.loadViewerAsset(
@@ -691,6 +692,7 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   const healthAborted = [];
   const watchResolvers = [];
   const watchAborted = [];
+  const watchInputs = [];
   const fakeBridge = {
     probeEnvironment(_input, opts) {
       opts?.signal?.addEventListener("abort", () => abortedSignals.push(true), {
@@ -708,6 +710,7 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
       });
     },
     pollWatch(_input, opts) {
+      watchInputs.push(_input);
       opts?.signal?.addEventListener("abort", () => watchAborted.push(true), {
         once: true,
       });
@@ -851,13 +854,15 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   assert.equal(healthSig.get()?.tools.detail, "newer");
 
   const serverObj = { id: "server-a", name: "Server A", connected: true, compatible: true };
+  const panelSession = {
+    key: "server-a\nses-front",
+    server: serverObj,
+    directory: `${REPO_ROOT}/opencode_cc_mem/projects/front`,
+  };
   const panel = added[3][1];
   const beforePanelSigLen = signals.length;
   const view = panel.render({
-    session: {
-      server: serverObj,
-      directory: `${REPO_ROOT}/opencode_cc_mem/projects/front`,
-    },
+    session: panelSession,
     tab: {},
     screen: {},
   });
@@ -867,6 +872,8 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   const pollingSig = panelSignals.find((s) => s.initial === false);
   assert.ok(snapshotSig && pollingSig);
   assert.equal(watchResolvers.length, 1);
+  // The first poll uses the session's project, not a server-picked "best" lane.
+  assert.equal(watchInputs.at(-1)?.lane, "front");
 
   // B4: forced Watch refresh aborts prior poll and keeps pollingWatch true until newest finishes.
   const refreshWatchBtn = capturedButtons.find((b) => b["aria-label"] === "Refresh Watch now");
@@ -939,6 +946,15 @@ test("server & strict renderer-only gui-experimental bundles + main/setup IPC be
   await forcedPromise2;
   // Panel remains clean after server switch (stale server-a response discarded).
   assert.equal(snapshotSig.get(), null);
+
+  // Same-server tab switch: the panel follows the new session's project.
+  const pollsBeforeTabSwitch = watchInputs.length;
+  panelSession.key = "server-a\nses-xiulian";
+  panelSession.directory = `${REPO_ROOT}/opencode_cc_mem/projects/xiulian`;
+  rerunEffects();
+  assert.equal(watchInputs.length, pollsBeforeTabSwitch + 1);
+  assert.equal(watchInputs.at(-1)?.lane, "xiulian");
+
   ac.abort();
   runCleanups();
   void view;

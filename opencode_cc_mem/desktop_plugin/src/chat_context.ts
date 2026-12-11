@@ -110,7 +110,7 @@ export function buildArtifactChatNote(
   const size = formatArtifactBytes(info.sizeBytes);
   let subject =
     `the Magnolia artifact file '${abs}' ` +
-    `(lane '${lane}', path '${rel}' inside the lane, ${category}, ${size})`;
+    `(project '${lane}', path '${rel}' inside the project, ${category}, ${size})`;
   if (category === "structure") {
     subject +=
       `; to inspect or measure it with the magnolia_view_structure tool use ` +
@@ -122,7 +122,7 @@ export function buildArtifactChatNote(
     commentID: artifactChipId(info.lane, info.relPath),
     label: name,
     title: rel,
-    subtitle: `lane ${lane} | ${category} | ${size}`,
+    subtitle: `project ${lane} | ${category} | ${size}`,
     icon: ICONS[category] ?? "code",
     subject,
     comment: "",

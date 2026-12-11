@@ -22,37 +22,40 @@ test("classifyWorkspace handles Front Desk, lanes, .. traversal, /, symlinks, an
   const root = "/home/user/project_magnolia";
   assert.deepEqual(
     classifyWorkspace(root, "/home/user/project_magnolia/opencode_cc_mem/projects/front"),
-    { workspaceMode: "front", workspaceLabel: "Front Desk" },
+    { workspaceMode: "front", workspaceLabel: "Front Desk", project: "front" },
   );
   assert.deepEqual(
     classifyWorkspace(
       root,
       "//wsl.localhost/Ubuntu/home/user/project_magnolia/opencode_cc_mem/projects/front/sub",
     ),
-    { workspaceMode: "front", workspaceLabel: "Front Desk" },
+    { workspaceMode: "front", workspaceLabel: "Front Desk", project: "front" },
   );
   assert.deepEqual(
     classifyWorkspace(
       root,
       "/home/user/project_magnolia/opencode_cc_mem/projects/front/../xiulian",
     ),
-    { workspaceMode: "lane", workspaceLabel: "Dev: xiulian" },
+    { workspaceMode: "lane", workspaceLabel: "Dev: xiulian", project: "xiulian" },
   );
   assert.deepEqual(
     classifyWorkspace("", "/home/user/project_magnolia-data/projects/xiulian/sub"),
-    { workspaceMode: "lane", workspaceLabel: "Dev: xiulian" },
+    { workspaceMode: "lane", workspaceLabel: "Dev: xiulian", project: "xiulian" },
   );
   assert.deepEqual(classifyWorkspace(root, "/"), {
     workspaceMode: "outside",
     workspaceLabel: "Dev Mode",
+    project: "",
   });
   assert.deepEqual(classifyWorkspace(root, "/tmp/scratch"), {
     workspaceMode: "outside",
     workspaceLabel: "Dev Mode",
+    project: "",
   });
   assert.deepEqual(classifyWorkspace(root, ""), {
     workspaceMode: "outside",
     workspaceLabel: "No Session",
+    project: "",
   });
 });
 

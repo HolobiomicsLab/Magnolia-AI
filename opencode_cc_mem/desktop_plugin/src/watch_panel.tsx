@@ -256,7 +256,12 @@ export interface WatchPanelProps {
   readonly bridge: WatchBridgeClient;
   readonly serverId: string;
   readonly serverName: string;
-  readonly workspace: () => { readonly workspaceMode: WorkspaceMode; readonly workspaceLabel: string };
+  /** Stable per-session key (`MountedSession.key`). Use it for per-project state. */
+  readonly sessionKey: string;
+  readonly sessionDirectory: string;
+  /** Magnolia project resolved from the session directory; "" when outside. */
+  readonly project: () => string;
+  readonly workspace: () => { readonly workspaceMode: WorkspaceMode; readonly workspaceLabel: string; readonly project: string };
   readonly modeBadgeStyle: (mode: WorkspaceMode) => Record<string, string | number>;
   readonly health: () => HealthProbeResult | null;
   readonly refreshingHealth: () => boolean;
@@ -278,7 +283,7 @@ export interface WatchPanelProps {
   ) => { readonly signal: AbortSignal; cleanup(): void };
   /** Window-lifetime per-artifact viewer state (D6 follow-up). */
   readonly molViewerStates?: Map<string, MolViewerState>;
-  /** Window-lifetime active tab/lane/artifact per server (survives unmounts). */
+  /** Window-lifetime active tab/artifact per session (survives unmounts). */
   readonly molViewerActive?: Map<
     string,
     {
@@ -461,9 +466,10 @@ function RefreshIconButton(props: {
 }
 
 export function WatchPanel(props: WatchPanelProps) {
-  const savedActive = props.molViewerActive?.get(props.serverId);
+  const initialProject = props.project();
+  const savedActive = props.molViewerActive?.get(props.sessionKey);
   const [viewTab, setViewTab] = createSignal<WatchViewTab>(savedActive?.viewTab ?? "watch");
-  const [selectedLane, setSelectedLane] = createSignal<string>("");
+  const [selectedLane, setSelectedLane] = createSignal<string>(initialProject);
   const [selectedGoalId, setSelectedGoalId] = createSignal<string>("");
   const [statusFilter, setStatusFilter] = createSignal<JobStatusFilter>("all");
   const [autoPoll, setAutoPoll] = createSignal(true);
@@ -483,7 +489,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const [probing, setProbing] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
 
-  const [artifactLane, setArtifactLane] = createSignal(savedActive?.artifactLane ?? "front");
+  const [artifactLane, setArtifactLane] = createSignal(savedActive?.artifactLane ?? initialProject);
   const [artifactsList, setArtifactsList] = createSignal<ListArtifactsResult | null>(null);
   const [artifactsLoading, setArtifactsLoading] = createSignal(false);
   const [artifactsError, setArtifactsError] = createSignal("");
@@ -498,7 +504,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const [molScript, setMolScript] = createSignal("");
   const [molScriptError, setMolScriptError] = createSignal("");
   const selectedArtifactKey = (): string =>
-    `${props.serverId}\n${artifactLane()}\n${selectedArtifactPath()}`;
+    `${props.sessionKey}\n${artifactLane()}\n${selectedArtifactPath()}`;
   const savedViewerState = (): MolViewerState | undefined =>
     selectedArtifactPath() ? props.molViewerStates?.get(selectedArtifactKey()) : undefined;
   const initialViewerState = savedViewerState();
@@ -515,7 +521,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const [draggingResize, setDraggingResize] = createSignal(false);
   let activeDragCleanup: (() => void) | null = null;
 
-  const [notebookLane, setNotebookLane] = createSignal("front");
+  const [notebookLane, setNotebookLane] = createSignal(initialProject);
   const [notebookTier, setNotebookTier] = createSignal<MemoryTier>("staging");
   // P0: group filter for the Knowledge tier. "all" shows every delivery group.
   const [notebookGroupFilter, setNotebookGroupFilter] = createSignal("all");
@@ -549,7 +555,7 @@ export function WatchPanel(props: WatchPanelProps) {
   const [inboxNotice, setInboxNotice] = createSignal("");
 
   createEffect(() => {
-    props.molViewerActive?.set(props.serverId, {
+    props.molViewerActive?.set(props.sessionKey, {
       viewTab: viewTab(),
       artifactLane: artifactLane(),
       selectedArtifactPath: selectedArtifactPath(),
@@ -644,7 +650,7 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   const openArtifact = async (entry: ArtifactEntry, laneOverride?: string) => {
-    const lane = laneOverride ?? artifactsList()?.lane ?? (artifactLane() || "front");
+    const lane = laneOverride ?? artifactsList()?.lane ?? artifactLane();
     if (!lane || typeof props.bridge.readArtifact !== "function") return;
     abortControllers(artifactReadInFlight);
     const mySeq = ++artifactReadSeq;
@@ -695,7 +701,7 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   const refreshArtifacts = async (opts: { readonly lane?: string; readonly workItemId?: string; readonly force?: boolean } = {}) => {
-    const lane = opts.lane ?? (artifactLane() || "front");
+    const lane = opts.lane ?? artifactLane();
     if (!lane || typeof props.bridge.listArtifacts !== "function") return;
     if (!opts.force && artifactListInFlight.size > 0) return;
     if (opts.force) {
@@ -756,7 +762,7 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   const openNotebookEntry = async (entry: NotebookEntrySummary) => {
-    if (typeof props.bridge.readNotebookEntry !== "function") return;
+    if (!notebookLane() || typeof props.bridge.readNotebookEntry !== "function") return;
     abortControllers(notebookReadInFlight);
     const mySeq = ++notebookReadSeq;
     const serverId = props.serverId;
@@ -770,7 +776,7 @@ export function WatchPanel(props: WatchPanelProps) {
       const doc = await props.bridge.readNotebookEntry(
         {
           serverId,
-          lane: notebookLane() || "front",
+          lane: notebookLane(),
           tier: entry.tier,
           entryId: entry.id,
         },
@@ -893,7 +899,8 @@ export function WatchPanel(props: WatchPanelProps) {
 
   const refreshNotebook = async (opts: { readonly tier?: MemoryTier; readonly lane?: string; readonly force?: boolean } = {}) => {
     if (typeof props.bridge.listNotebook !== "function") return;
-    const targetLane = opts.lane ?? (notebookLane() || "front");
+    const targetLane = opts.lane ?? notebookLane();
+    if (!targetLane) return;
     const targetTier = opts.tier ?? notebookTier();
     if (!opts.force && notebookListInFlight.size > 0) return;
     if (opts.force) {
@@ -978,7 +985,7 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   const runStagingAction = async (entryId: string, action: StagingEntryAction) => {
-    if (stagingBusy() || typeof props.bridge.actStagingEntry !== "function") return;
+    if (!notebookLane() || stagingBusy() || typeof props.bridge.actStagingEntry !== "function") return;
     const serverId = props.serverId;
     const controller = new AbortController();
     stagingInFlight.add(controller);
@@ -988,7 +995,7 @@ export function WatchPanel(props: WatchPanelProps) {
       const res = await props.bridge.actStagingEntry(
         {
           serverId,
-          lane: notebookLane() || "front",
+          lane: notebookLane(),
           entryId,
           action,
         },
@@ -1121,7 +1128,7 @@ export function WatchPanel(props: WatchPanelProps) {
       : "Toggle OpenCode's terminal pane";
   };
 
-  // Selected artifact as chat context. Lane and size come from the list entry
+  // Selected artifact as chat context. Project and size come from the list entry
   // when present, else from the loaded document.
   const selectedArtifactChatInfo = (): ArtifactChatInfo | null => {
     const relPath = selectedArtifactPath();
@@ -1129,8 +1136,10 @@ export function WatchPanel(props: WatchPanelProps) {
     const entry = artifactsList()?.artifacts.find((a) => a.relPath === relPath);
     const loaded = artifactContent();
     const loadedMatch = loaded && loaded.relPath === relPath ? loaded : null;
+    const lane = loadedMatch?.lane || artifactsList()?.lane || artifactLane();
+    if (!lane) return null;
     return {
-      lane: loadedMatch?.lane || artifactsList()?.lane || artifactLane() || "front",
+      lane,
       laneRoot: artifactsList()?.laneRoot ?? "",
       relPath,
       name: entry?.name || loadedMatch?.name || relPath.split("/").pop() || relPath,
@@ -1157,6 +1166,12 @@ export function WatchPanel(props: WatchPanelProps) {
     props.serverId === serverId;
 
   const refreshWatch = async (opts: { readonly force?: boolean } = {}) => {
+    const lane = selectedLane();
+    if (!lane) {
+      setSnapshot(null);
+      setWatchError("");
+      return;
+    }
     if (!opts.force && pollInFlight.size > 0) return;
     if (opts.force) {
       abortPolls();
@@ -1171,7 +1186,7 @@ export function WatchPanel(props: WatchPanelProps) {
       const res = await props.bridge.pollWatch(
         {
           serverId,
-          lane: selectedLane() || undefined,
+          lane,
           goalId: selectedGoalId() || undefined,
           statusFilter: statusFilter(),
         },
@@ -1180,9 +1195,6 @@ export function WatchPanel(props: WatchPanelProps) {
       if (!isCurrentRun(controller, serverId) || mySeq !== watchSeq) return;
       setSnapshot(res);
       setWatchError("");
-      if (!selectedLane() && res.selectedLane) {
-        setSelectedLane(res.selectedLane);
-      }
       if (res.activeGoal && !selectedGoalId()) {
         setSelectedGoalId(res.activeGoal.goalId);
       }
@@ -1219,7 +1231,8 @@ export function WatchPanel(props: WatchPanelProps) {
   };
 
   createEffect(() => {
-    void props.serverId;
+    const project = props.project();
+    void props.sessionKey;
     untrack(() => {
       watchSeq += 1;
       artifactListSeq += 1;
@@ -1234,13 +1247,15 @@ export function WatchPanel(props: WatchPanelProps) {
       setActionBusy(false);
       setActionNotice(null);
       setFetchedDetail(null);
-      setSelectedLane("");
+      // The active project is the session's project. Never fall back to the
+      // server's "best lane" or to "front" when the session names a project.
+      setSelectedLane(project);
       setSelectedGoalId("");
       setProbe("Not probed yet");
       setGate("Not tested yet");
       setProbing(false);
       setTesting(false);
-      setArtifactLane("front");
+      setArtifactLane(project);
       setArtifactsList(null);
       setArtifactsError("");
       setArtifactsLoading(false);
@@ -1262,13 +1277,16 @@ export function WatchPanel(props: WatchPanelProps) {
       setPreviewDraft(null);
       setAckingInboxId("");
       setInboxNotice("");
-      void refreshWatch({ force: true });
+      if (project) {
+        void refreshWatch({ force: true });
+      }
     });
   });
 
   const pollTimer = setInterval(() => {
     if (!autoPoll() || props.rootSignal.aborted) return;
     if (typeof document !== "undefined" && document.hidden) return;
+    if (!selectedLane()) return;
     void refreshWatch();
   }, WATCH_POLL_MS);
   if (typeof pollTimer === "object" && "unref" in pollTimer) {
@@ -1461,7 +1479,13 @@ export function WatchPanel(props: WatchPanelProps) {
     }
     return map;
   });
-  const currentLane = () => selectedLane() || snap()?.selectedLane || "";
+  // The session's project leads the list even when `front.lanes()` does not
+  // know it yet (unregistered projects are still real projects for the panel).
+  const projectChoices = createMemo(() => {
+    const list = [props.project(), ...laneNames()].filter((name) => Boolean(name));
+    return [...new Set(list)];
+  });
+  const currentLane = () => selectedLane() || props.project() || snap()?.selectedLane || "";
 
   const goalIds = createMemo(
     () => (snap()?.goals ?? []).map((g) => g.goalId),
@@ -1481,7 +1505,7 @@ export function WatchPanel(props: WatchPanelProps) {
   let goalSelectEl: HTMLSelectElement | undefined;
 
   createEffect(() => {
-    const lanes = laneNames();
+    const lanes = projectChoices();
     const target = currentLane();
     queueMicrotask(() => {
       if (props.rootSignal.aborted || !laneSelectEl) return;
@@ -1550,7 +1574,7 @@ export function WatchPanel(props: WatchPanelProps) {
         </div>
         <div style={{ "font-size": "11px", display: "flex", "flex-direction": "column", gap: "2px" }}>
           <div>
-            <strong>Lane:</strong> {p.lane} · <strong>Hash:</strong>{" "}
+            <strong>Project:</strong> {p.lane} · <strong>Hash:</strong>{" "}
             <span title={p.contentHash} style={{ "font-family": "monospace" }}>
               {p.contentHash.slice(0, 16)}…
             </span>
@@ -1665,7 +1689,7 @@ export function WatchPanel(props: WatchPanelProps) {
         <span style={{ "font-family": "monospace", "font-size": "11px" }}>{j.workItemId}</span>
       </div>
       <div style={{ "font-size": "11px" }}>
-        <strong>Lane:</strong> {lane} · <strong>Hash:</strong>{" "}
+        <strong>Project:</strong> {lane} · <strong>Hash:</strong>{" "}
         <span title={j.contentHash} style={{ "font-family": "monospace" }}>
           {j.contentHash.slice(0, 16)}…
         </span>
@@ -1741,7 +1765,7 @@ export function WatchPanel(props: WatchPanelProps) {
         <div style={{ display: "flex", "align-items": "center", gap: "6px", "min-width": 0 }}>
           <strong>{props.t("panel.title")}</strong>
           <span style={props.modeBadgeStyle(ws().workspaceMode)}>
-            {ws().workspaceLabel}
+            {ws().project || ws().workspaceLabel}
           </span>
         </div>
         <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
@@ -1788,6 +1812,17 @@ export function WatchPanel(props: WatchPanelProps) {
           />
         </div>
       </div>
+
+      <Show when={!props.project()}>
+        <div style={cardStyle}>
+          <strong>Not a Magnolia project</strong>
+          <div style={{ "font-size": "11px" }}>
+            This session is not inside a Magnolia project
+            {props.sessionDirectory ? ` (${props.sessionDirectory})` : ""}. Open a
+            project directory, or create one with <code>magnolia &lt;name&gt;</code>.
+          </div>
+        </div>
+      </Show>
 
       {/* View tabs */}
       <div style={{ display: "flex", gap: "4px", "border-bottom": "1px solid var(--border-weak-base, rgba(128,128,128,0.22))", "padding-bottom": "6px" }}>
@@ -1847,20 +1882,24 @@ export function WatchPanel(props: WatchPanelProps) {
         </button>
       </div>
 
-      {/* Lane & Goal selectors (when front is available) */}
-      <Show when={snap()?.frontAvailable && laneNames().length > 0}>
+      {/* Project & Goal selectors. The project is the active session's
+          project; choosing another one is an explicit override for this tab. */}
+      <Show when={projectChoices().length > 0}>
         <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
           <select
             ref={(el) => {
               laneSelectEl = el;
             }}
-            aria-label="Magnolia lane"
+            aria-label="Magnolia project"
             value={currentLane()}
             onChange={(e: Event) => {
               const nextLane = (e.target as HTMLSelectElement).value;
               abortArtifactsInFlight();
+              abortNotebookInFlight();
               artifactListSeq += 1;
               artifactReadSeq += 1;
+              notebookListSeq += 1;
+              notebookReadSeq += 1;
               setSelectedLane(nextLane);
               setSelectedGoalId("");
               setFetchedDetail(null);
@@ -1869,10 +1908,18 @@ export function WatchPanel(props: WatchPanelProps) {
               setSelectedArtifactPath("");
               setArtifactContent(null);
               setArtifactReading(false);
+              setArtifactLane(nextLane);
+              setNotebookLane(nextLane);
+              setSelectedNotebookId("");
+              setNotebookDetail(null);
+              setNotebookList(null);
+              setStagingNotice(null);
               void refreshWatch({ force: true });
               if (viewTab() === "artifacts") {
-                setArtifactLane(nextLane);
                 void refreshArtifacts({ lane: nextLane, workItemId: "", force: true });
+              }
+              if (viewTab() === "notebook") {
+                void refreshNotebook({ lane: nextLane, force: true });
               }
             }}
             style={{
@@ -1885,14 +1932,15 @@ export function WatchPanel(props: WatchPanelProps) {
               color: "inherit",
             }}
           >
-            <For each={laneNames()}>
+            <For each={projectChoices()}>
               {(laneName) => {
                 const info = () => laneByName().get(laneName);
                 return (
                   <option value={laneName} selected={laneName === currentLane()}>
-                    lane: {laneName}
+                    {laneName}
                     {(info()?.goalCount ?? 0) > 0 ? ` (${info()!.goalCount} goals)` : ""}
                     {(info()?.pendingCount ?? 0) > 0 ? ` (${info()!.pendingCount} pending)` : ""}
+                    {info()?.alwaysOn ? " [always-on]" : ""}
                     {info()?.loopRunning ? " [live]" : ""}
                   </option>
                 );
@@ -2072,7 +2120,7 @@ export function WatchPanel(props: WatchPanelProps) {
           <Show
             when={goal()}
             fallback={(() => {
-              const activeLaneName = () => snap()?.selectedLane || currentLane() || "lane";
+              const activeLaneName = () => currentLane() || props.project() || "project";
               const activeLaneInfo = () => laneByName().get(activeLaneName());
               const otherGoalLanes = () => (snap()?.lanes ?? []).filter((l) => l.goalCount > 0);
               const totalJobs = () => snap()?.totalJobs ?? 0;
@@ -2086,13 +2134,13 @@ export function WatchPanel(props: WatchPanelProps) {
                 <div style={cardStyle}>
                   <strong>
                     {totalJobs() > 0 || lanePending() > 0
-                      ? `Always-On / Change Lane (${activeLaneName()})`
-                      : "No Goal Stores in Lane"}
+                      ? `Always-On · ${activeLaneName()}`
+                      : "No Goal Stores in Project"}
                   </strong>
                   <span style={{ "font-size": "11px", opacity: 0.85 }}>
                     {totalJobs() > 0 || lanePending() > 0
                       ? `${lanePending()} pending approval(s)${standalonePendingJobs().length > 0 ? " shown above" : ""} · ${totalJobs()} tracked job(s) · no front goal stores in ${activeLaneName()}.`
-                      : snap()?.message || "Select a lane with goal runs or start one via front goal start."}
+                      : snap()?.message || "Select a project with goal runs or start one via front goal start."}
                   </span>
                   <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "margin-top": "2px" }}>
                     <Show when={filteredOutPending()}>
@@ -2133,10 +2181,16 @@ export function WatchPanel(props: WatchPanelProps) {
                             setSelectedArtifactPath("");
                             setArtifactContent(null);
                             setArtifactReading(false);
+                            setArtifactLane(gl.name);
+                            setNotebookLane(gl.name);
+                            setSelectedNotebookId("");
+                            setNotebookDetail(null);
+                            setNotebookList(null);
+                            setStagingNotice(null);
                             void refreshWatch({ force: true });
                           }}
                         >
-                          Switch to {gl.name} ({gl.goalCount} goals)
+                          Open project {gl.name} ({gl.goalCount} goals)
                         </props.ui.Button>
                       )}
                     </For>
@@ -2896,10 +2950,7 @@ export function WatchPanel(props: WatchPanelProps) {
             { id: "log", label: "Logs" },
           ];
 
-          const artifactScopeChoices = createMemo(() => {
-            const list = ["front", ...laneNames()];
-            return [...new Set(list)];
-          });
+          const artifactScopeChoices = createMemo(() => projectChoices());
 
           return (
             <>
@@ -2937,7 +2988,7 @@ export function WatchPanel(props: WatchPanelProps) {
                       <For each={artifactScopeChoices()}>
                         {(sc) => (
                           <option value={sc} selected={sc === artifactLane()}>
-                            {sc === "front" ? "Front Desk (front)" : `lane: ${sc}`}
+                            {sc}
                           </option>
                         )}
                       </For>
@@ -3051,8 +3102,8 @@ export function WatchPanel(props: WatchPanelProps) {
                     fallback={
                       <div style={{ "font-size": "11px", opacity: 0.75 }}>
                         {artifactsLoading()
-                          ? "Scanning lane artifacts…"
-                          : "No artifacts matching the current lane / filter."}
+                          ? "Scanning project artifacts…"
+                          : "No artifacts matching the current project / filter."}
                       </div>
                     }
                   >
@@ -3552,10 +3603,7 @@ export function WatchPanel(props: WatchPanelProps) {
                 : group === "adopted"
                   ? "Adopted from the lab · agent runs"
                   : "";
-          const scopeChoices = createMemo(() => {
-            const list = ["front", ...laneNames()];
-            return [...new Set(list)];
-          });
+          const scopeChoices = createMemo(() => projectChoices());
           const curDoc = () => notebookDetail();
 
           return (
@@ -3796,7 +3844,7 @@ export function WatchPanel(props: WatchPanelProps) {
                       <For each={scopeChoices()}>
                         {(sc) => (
                           <option value={sc} selected={sc === notebookLane()}>
-                            {sc === "front" ? "Front Desk (front)" : `lane: ${sc}`}
+                            {sc}
                           </option>
                         )}
                       </For>

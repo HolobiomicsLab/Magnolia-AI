@@ -21,6 +21,7 @@ import {
   classifyWorkspace,
   HEALTH_PROBE_PY,
   parseHealthProbeStdout,
+  projectFromWorkspaceLabel,
   type HealthProbeResult,
   type HealthState,
   type WorkspaceMode,
@@ -800,7 +801,7 @@ export default Plugin.define({
       async listNotebook(input, caller): Promise<ListNotebookResult> {
         const combined = combineSignals(caller.signal, ctx.signal);
         const tier = input.tier || "entries";
-        const lane = input.lane || "front";
+        const lane = (input.lane || "").trim();
         try {
           const { target } = resolveTargetForMain(ctx, input.serverId);
           const spec = buildListNotebookSpec(target, {
@@ -857,7 +858,7 @@ export default Plugin.define({
 
       async readNotebookEntry(input, caller): Promise<ReadNotebookEntryResult> {
         const combined = combineSignals(caller.signal, ctx.signal);
-        const lane = input.lane || "front";
+        const lane = (input.lane || "").trim();
         try {
           const { target } = resolveTargetForMain(ctx, input.serverId);
           const spec = buildReadNotebookEntrySpec(target, {
@@ -931,10 +932,11 @@ export default Plugin.define({
 
       async actStagingEntry(input, caller): Promise<ActStagingEntryResult> {
         const combined = combineSignals(caller.signal, ctx.signal);
+        const lane = (input.lane || "").trim();
         try {
           const { target } = resolveTargetForMain(ctx, input.serverId);
           const spec = buildActStagingEntrySpec(target, {
-            lane: input.lane,
+            lane,
             entryId: input.entryId,
             action: input.action,
           });
@@ -1216,7 +1218,8 @@ export default Plugin.define({
     );
 
     // D6 follow-up: window-lifetime viewer state. WatchPanel can unmount when
-    // the Terminal pane or a side panel opens; these maps outlive it.
+    // the Terminal pane or a side panel opens; these maps outlive it. Keyed by
+    // session, so a tab switch cannot restore another project's artifact.
     const molViewerStates = new Map<string, MolViewerState>();
     const molViewerActive = new Map<
       string,
@@ -1251,6 +1254,7 @@ export default Plugin.define({
         return {
           workspaceMode: probed.workspaceMode,
           workspaceLabel: probed.workspaceLabel,
+          project: projectFromWorkspaceLabel(probed.workspaceMode, probed.workspaceLabel),
         };
       }
       return lexical;
@@ -1421,9 +1425,9 @@ export default Plugin.define({
                 <span
                   style={modeBadgeStyle(ws().workspaceMode)}
                   title={
-                    ws().workspaceMode === "front"
-                      ? "Front Desk workspace (projects/front)"
-                      : `Developer mode: ${input.session.directory}`
+                    ws().project
+                      ? `Magnolia project: ${ws().project}`
+                      : `Not a Magnolia project: ${input.session.directory}`
                   }
                 >
                   <span
@@ -1435,16 +1439,16 @@ export default Plugin.define({
                         ws().workspaceMode === "front" ? "#16a34a" : "#d97706",
                     }}
                   />
-                  {ws().workspaceMode === "front" ? "Front" : "Dev"}
+                  {ws().project || "No project"}
                 </span>
               }
             >
               <span
                 style={modeBadgeStyle(ws().workspaceMode)}
                 title={
-                  ws().workspaceMode === "front"
-                    ? "Front Desk workspace (projects/front)"
-                    : `Developer mode — outside projects/front (${input.session.directory})`
+                  ws().project
+                    ? `Magnolia project: ${ws().project}`
+                    : `Not a Magnolia project: ${input.session.directory}`
                 }
               >
                 <span
@@ -1456,7 +1460,7 @@ export default Plugin.define({
                       ws().workspaceMode === "front" ? "#16a34a" : "#d97706",
                   }}
                 />
-                {ws().workspaceLabel}
+                {ws().project || "No project"}
               </span>
             </Show>
             <Show
@@ -1519,12 +1523,12 @@ export default Plugin.define({
               <span
                 style={modeBadgeStyle(ws().workspaceMode)}
                 title={
-                  ws().workspaceMode === "front"
-                    ? "Front Desk workspace (projects/front)"
-                    : "Developer mode — outside projects/front"
+                  ws().project
+                    ? `Magnolia project: ${ws().project}`
+                    : "This session is not inside a Magnolia project"
                 }
               >
-                {ws().workspaceLabel}
+                {ws().project || "No project"}
               </span>
               <HealthDot label="v2" state={v2().state} detail={v2().detail} />
               <HealthDot
@@ -1583,6 +1587,9 @@ export default Plugin.define({
           bridge={bridge}
           serverId={props.session.server.id}
           serverName={props.session.server.name}
+          sessionKey={props.session.key}
+          sessionDirectory={props.session.directory}
+          project={() => classifyWorkspace(repoRoot, props.session.directory).project}
           workspace={() => workspaceFor(props.session.directory)}
           modeBadgeStyle={modeBadgeStyle}
           health={health}

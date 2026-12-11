@@ -305,13 +305,20 @@ function resolveLexicalPosix(raw: string): string {
   return stack.join("/") || ".";
 }
 
+export interface WorkspaceInfo {
+  readonly workspaceMode: WorkspaceMode;
+  readonly workspaceLabel: string;
+  /** Magnolia project name, "" when the session is outside any project. */
+  readonly project: string;
+}
+
 export function classifyWorkspace(
   repoRoot: string,
   sessionDirectory?: string,
-): { readonly workspaceMode: WorkspaceMode; readonly workspaceLabel: string } {
+): WorkspaceInfo {
   const rawDir = (sessionDirectory || "").trim();
   if (!rawDir) {
-    return { workspaceMode: "outside", workspaceLabel: "No Session" };
+    return { workspaceMode: "outside", workspaceLabel: "No Session", project: "" };
   }
   const dir = resolveLexicalPosix(rawDir);
   const root = repoRoot.trim() ? resolveLexicalPosix(repoRoot) : "";
@@ -319,13 +326,15 @@ export function classifyWorkspace(
   if (root && root !== "/") {
     const frontDir = `${root}/opencode_cc_mem/projects/front`;
     if (dir === frontDir || dir.startsWith(`${frontDir}/`)) {
-      return { workspaceMode: "front", workspaceLabel: "Front Desk" };
+      return { workspaceMode: "front", workspaceLabel: "Front Desk", project: "front" };
     }
     const projectsDir = `${root}/opencode_cc_mem/projects`;
     if (dir.startsWith(`${projectsDir}/`)) {
       const rest = dir.slice(projectsDir.length + 1);
-      const lane = rest.split("/")[0] || "lane";
-      return { workspaceMode: "lane", workspaceLabel: `Dev: ${lane}` };
+      const lane = rest.split("/")[0] || "";
+      if (lane) {
+        return { workspaceMode: "lane", workspaceLabel: `Dev: ${lane}`, project: lane };
+      }
     }
   }
 
@@ -334,16 +343,32 @@ export function classifyWorkspace(
     /(?:^|\/)(?:opencode_cc_mem|project_magnolia-data)\/projects\/front(?:\/|$)/,
   );
   if (frontMatch) {
-    return { workspaceMode: "front", workspaceLabel: "Front Desk" };
+    return { workspaceMode: "front", workspaceLabel: "Front Desk", project: "front" };
   }
   const laneMatch = dir.match(
     /(?:^|\/)(?:opencode_cc_mem|project_magnolia-data)\/projects\/([^/]+)(?:\/|$)/,
   );
   if (laneMatch && laneMatch[1]) {
-    return { workspaceMode: "lane", workspaceLabel: `Dev: ${laneMatch[1]}` };
+    return {
+      workspaceMode: "lane",
+      workspaceLabel: `Dev: ${laneMatch[1]}`,
+      project: laneMatch[1],
+    };
   }
 
-  return { workspaceMode: "outside", workspaceLabel: "Dev Mode" };
+  return { workspaceMode: "outside", workspaceLabel: "Dev Mode", project: "" };
+}
+
+/** Project name from a probe result that predates the `project` field. */
+export function projectFromWorkspaceLabel(
+  workspaceMode: WorkspaceMode,
+  workspaceLabel: string,
+): string {
+  if (workspaceMode === "front") return "front";
+  if (workspaceMode === "lane") {
+    return workspaceLabel.replace(/^Dev:\s*/, "").trim();
+  }
+  return "";
 }
 
 function asSubsystem(raw: unknown, fallbackLabel: string): SubsystemHealth {
@@ -389,6 +414,7 @@ export function parseHealthProbeStdout(
       workspace = {
         workspaceMode: ws.workspaceMode,
         workspaceLabel: ws.workspaceLabel,
+        project: projectFromWorkspaceLabel(ws.workspaceMode, ws.workspaceLabel),
       };
     }
   }
