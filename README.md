@@ -449,6 +449,9 @@ fails on a module-name collision. Run them separately, as above.
 
 ## Documentation
 
+- [Magnolia documentation](https://holobiomicslab.github.io/Magnolia-AI/docs/)
+- [MCP tool catalogue](https://holobiomicslab.github.io/Magnolia-AI/docs/tool-reference/)
+
 | Document | Subject |
 |---|---|
 | [`WORKFLOW_GUIDE.md`](WORKFLOW_GUIDE.md) | Supervising a session: a worked example, common mistakes, prompting templates |
