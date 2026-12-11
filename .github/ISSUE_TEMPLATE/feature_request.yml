@@ -1,5 +1,6 @@
 name: Feature request
 description: Propose a new instrument, skill, cluster or domain.
+labels: ["enhancement"]
 body:
   - type: markdown
     attributes:

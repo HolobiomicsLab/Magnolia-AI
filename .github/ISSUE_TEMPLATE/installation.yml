@@ -1,5 +1,6 @@
 name: Installation problem
 description: Report a failed Magnolia installation.
+labels: ["bug"]
 body:
   - type: markdown
     attributes:
@@ -40,3 +41,10 @@ body:
       description: Give the install method, or say if OpenCode was unavailable.
     validations:
       required: true
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction
+      options:
+        - label: I removed usernames, account names, home and cluster paths, and keys or tokens from the installer and diagnostics output.
+          required: true
