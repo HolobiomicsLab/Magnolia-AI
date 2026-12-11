@@ -40,6 +40,7 @@ DB_PATH="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode-v2.db}"
 STATE_DIR="${MAGNOLIA_DESKTOP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/magnolia-desktop}"
 ALLOW_NONMASTER="${MAGNOLIA_ALLOW_NONMASTER:-0}"
 SKIP_DAEMONS="${MAGNOLIA_DESKTOP_SKIP_DAEMONS:-0}"
+PER_PROJECT_CONFIG="${MAGNOLIA_PER_PROJECT_CONFIG:-0}"
 START_AGENTS="${MAGNOLIA_AGENTS:-0}"
 SYNC_WIN_CONFIG=0
 REPLACE_PORT=0
@@ -69,6 +70,9 @@ Options:
   --sync-win-config     On WSL2, merge `magnolia.desktop` (file://wsl.localhost/...) into Windows opencode.json
   --allow-nonmaster     Allow launching from a non-master git branch
   --skip-daemons        Do not start compchem-tools-daemon.sh or magnolia-agents-daemon
+  --per-project-config  Experimental: one server, many projects. Each project
+                        directory's opencode.json supplies its own Magnolia MCP
+                        servers; the server itself pins no project.
   --status              Check serve, compchem-tools, compchem-memory, perspicacite, cluster tunnel, and DB status
   --stop                Stop tracked `opencode serve` on --port and compchem-tools daemon
   --configure-only      Render isolated serve config (and sync Windows config if --sync-win-config) without starting processes
@@ -100,6 +104,7 @@ while [ $# -gt 0 ]; do
     --sync-win-config) SYNC_WIN_CONFIG=1 ;;
     --allow-nonmaster) ALLOW_NONMASTER=1 ;;
     --skip-daemons)   SKIP_DAEMONS=1 ;;
+    --per-project-config) PER_PROJECT_CONFIG=1 ;;
     --status)         ACTION="status" ;;
     --stop)           ACTION="stop" ;;
     --configure-only) ACTION="configure" ;;
@@ -457,12 +462,12 @@ ensure_password() {
 
 render_serve_config_json() {
   local serve_cfg_path="$1"
-  "$PYTHON_BIN" - "$serve_cfg_path" "$PROJECT" "$PROJECT_WORKSPACE" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$COMPCHEM_TOOLS_PORT" "${WSL_DISTRO_NAME:-}" <<'PY'
+  "$PYTHON_BIN" - "$serve_cfg_path" "$PROJECT" "$PROJECT_WORKSPACE" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$COMPCHEM_TOOLS_PORT" "${WSL_DISTRO_NAME:-}" "$PER_PROJECT_CONFIG" <<'PY'
 import json
 import pathlib
 import sys
 
-serve_cfg_path, project, project_ws_s, repo_root, plugin_dir_s, python_bin, tools_port, wsl_distro = sys.argv[1:9]
+serve_cfg_path, project, project_ws_s, repo_root, plugin_dir_s, python_bin, tools_port, wsl_distro, per_project = sys.argv[1:10]
 project_ws = pathlib.Path(project_ws_s)
 repo_path = pathlib.Path(repo_root)
 plugin_dir = pathlib.Path(plugin_dir_s)
@@ -546,6 +551,13 @@ if perms:
 
 cfg.pop("plugin", None)
 cfg.pop("instructions", None)
+
+# --per-project-config: the location's own opencode.json supplies the two
+# Magnolia MCP servers, so the server-wide config must not pin one project.
+if per_project == "1":
+    for name in ("compchem-tools", "compchem-memory"):
+        servers.pop(name, None)
+    cfg["mcp"] = {"servers": servers}
 
 # Normalize active project & runtime paths so fallback templates never leak another project.
 if "compchem-tools" in servers and servers["compchem-tools"].get("type") == "remote":
@@ -819,7 +831,10 @@ trap cleanup INT TERM EXIT
 
 export OPENCODE_CONFIG="$SERVE_CFG"
 export OPENCODE_DB="$DB_PATH"
-export OPENCODE_DISABLE_PROJECT_CONFIG=1
+# With --per-project-config the project comes from each location's
+# opencode.json, so OpenCode must keep its project-config discovery on.
+export OPENCODE_DISABLE_PROJECT_CONFIG="$([ "$PER_PROJECT_CONFIG" = "1" ] && echo 0 || echo 1)"
+export MAGNOLIA_PER_PROJECT_CONFIG="$PER_PROJECT_CONFIG"
 export OPENCODE_DISABLE_AUTOUPDATE=1
 export OPENCODE_SERVER_USERNAME="$USERNAME"
 export OPENCODE_SERVER_PASSWORD="$PASSWORD"
