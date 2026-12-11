@@ -69,6 +69,20 @@ owner() {
   cat "$OWNERFILE" 2>/dev/null || true
 }
 
+# Owner of a live supervisor: the sidecar when present, otherwise the
+# MAGNOLIA_PROJECT_DIR in its environment (daemons started before the sidecar).
+owner_of_pid() {
+  local pid="$1" proj=""
+  if [ -r "/proc/$pid/environ" ]; then
+    proj="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^MAGNOLIA_PROJECT_DIR=//p' | head -1)"
+  fi
+  if [ -n "$proj" ]; then
+    basename "$proj"
+    return 0
+  fi
+  owner
+}
+
 is_up() {
   # Proxy-proof liveness: OUR supervisor process must be alive. HTTP port
   # checks are unreliable here — a transparent proxy (Clash TUN) can answer
@@ -104,13 +118,19 @@ status() {
 
 start() {
   if is_up; then
-    held="$(owner)"
+    held="$(owner_of_pid "$(cat "$PIDFILE")")"
     if [ -n "$held" ] && [ "$held" != "$PROJECT_NAME" ]; then
       echo "error: port $PORT is held by project '$held' (supervisor pid $(cat "$PIDFILE")); refusing to attach '$PROJECT_NAME'. Give this project its own port with MAGNOLIA_TOOLS_PORT." >&2
       return 1
     fi
     echo "already running (supervisor pid $(cat "$PIDFILE")) on http://$HOST:$PORT/mcp"
     return 0
+  fi
+  # No live Magnolia supervisor. If something still answers on the port, it is
+  # not ours: starting here would attach to a foreign server and report success.
+  if port_up; then
+    echo "error: port $PORT answers but no Magnolia supervisor owns it; refusing to start '$PROJECT_NAME'." >&2
+    return 1
   fi
   # Clear stale pidfile/owner from a dead supervisor.
   rm -f "$PIDFILE" "$OWNERFILE"
@@ -203,6 +223,11 @@ stop() {
   if [ -f "$PIDFILE" ]; then
     sup="$(cat "$PIDFILE" 2>/dev/null || true)"
     if [ -n "${sup:-}" ]; then
+      held="$(owner_of_pid "$sup")"
+      if [ -n "$held" ] && [ "$held" != "$PROJECT_NAME" ]; then
+        echo "error: refusing to stop the daemon for '$held' (supervisor pid $sup) from '$PROJECT_NAME'." >&2
+        return 1
+      fi
       kill "$sup" 2>/dev/null || true
       # The supervisor is a session leader (setsid): killing its process
       # group takes the `env ... compchem_tools.server` child with it.
