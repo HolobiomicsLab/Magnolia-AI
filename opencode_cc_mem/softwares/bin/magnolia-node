@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Ensure a Node.js (>= 18) with npm is available for the Magnolia plugin build.
+#
+# If the system already has node >= 18 and npm, use it. Otherwise download a
+# pinned Node into ~/.local/share/magnolia-v2/node and print the bin directory
+# that callers should prepend to PATH.
+#
+# Usage:
+#   magnolia-node check            # print the bin dir, fail if none
+#   magnolia-node install          # print the plan (dry run)
+#   magnolia-node install --run    # download and extract if needed
+# Options:
+#   --version X.Y.Z   Node version to provision (default: 20.19.3)
+#   -h, --help
+
+set -euo pipefail
+
+NODE_VERSION="20.19.3"
+NODE_ROOT="${MAGNOLIA_NODE_DIR:-$HOME/.local/share/magnolia-v2/node}"
+ACTION="check"
+DRY_RUN=1
+
+log() { printf '[magnolia-node] %s\n' "$*" >&2; }
+die() { printf '[magnolia-node] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    check)   ACTION="check" ;;
+    install) ACTION="install" ;;
+    --run)   DRY_RUN=0 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --version) shift; [ $# -gt 0 ] || die "--version needs a value"; NODE_VERSION="$1" ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+node_major() {
+  local v
+  v="$("$1" --version 2>/dev/null | head -1 | sed 's/^v//')" || return 1
+  printf '%s\n' "${v%%.*}"
+}
+
+system_ok() {
+  command -v node >/dev/null 2>&1 || return 1
+  command -v npm >/dev/null 2>&1 || return 1
+  local major
+  major="$(node_major "$(command -v node)" || echo 0)"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -ge 18 ] || return 1
+  dirname "$(command -v node)"
+}
+
+is_wsl() {
+  [ "$(uname -s)" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null
+}
+
+node_platform() {
+  local os arch
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "$os/$arch" in
+    Linux/x86_64)              echo "linux-x64" ;;
+    Linux/aarch64|Linux/arm64) echo "linux-arm64" ;;
+    Darwin/x86_64)             echo "darwin-x64" ;;
+    Darwin/arm64)              echo "darwin-arm64" ;;
+    *) return 1 ;;
+  esac
+}
+
+provision() {
+  local platform tarball dir url sum_url tmp sums expected actual
+  platform="$(node_platform)" || die "no Node build for $(uname -s)/$(uname -m)"
+  tarball="node-v${NODE_VERSION}-${platform}.tar.gz"
+  url="https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"
+  sum_url="https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[dry-run] download $tarball from nodejs.org, verify SHASUMS256.txt, extract under $NODE_ROOT"
+    return 0
+  fi
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-node.XXXXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+  log "downloading $tarball ($url)"
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
+    -o "$tmp/$tarball" "$url" || die "download failed: $url"
+  sums="$(curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 "$sum_url" 2>/dev/null)" || sums=""
+  expected="$(printf '%s\n' "$sums" | awk -v a="$tarball" '{
+      n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); sub(/\r$/,"",n)
+      if (n == a) { print tolower($1); exit }
+    }')"
+  case "$expected" in ""|*[!0-9a-f]*) expected="" ;; esac
+  [ "${#expected}" -eq 64 ] || die "cannot read a valid SHA256 for $tarball from $sum_url"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$tmp/$tarball" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$tmp/$tarball" | awk '{print $1}')"
+  fi
+  actual="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
+  [ "$actual" = "$expected" ] || die "checksum mismatch for $tarball"
+  log "checksum OK"
+  mkdir -p "$NODE_ROOT"
+  tar -xzf "$tmp/$tarball" -C "$NODE_ROOT" || die "tar extraction failed"
+  dir="$NODE_ROOT/node-v${NODE_VERSION}-${platform}"
+  [ -x "$dir/bin/node" ] || die "extracted Node has no bin/node"
+  ln -sfn "$dir" "$NODE_ROOT/current"
+  log "installed Node $( "$dir/bin/node" --version ) at $dir"
+}
+
+case "$ACTION" in
+  check)
+    if bin="$(system_ok)"; then printf '%s\n' "$bin"; exit 0; fi
+    if [ -x "$NODE_ROOT/current/bin/node" ]; then printf '%s\n' "$NODE_ROOT/current/bin"; exit 0; fi
+    exit 1
+    ;;
+  install)
+    if bin="$(system_ok)"; then printf '%s\n' "$bin"; exit 0; fi
+    if [ -x "$NODE_ROOT/current/bin/node" ] && [ -x "$NODE_ROOT/current/bin/npm" ]; then
+      printf '%s\n' "$NODE_ROOT/current/bin"; exit 0
+    fi
+    provision
+    if [ "$DRY_RUN" = "1" ]; then printf '%s\n' "$NODE_ROOT/current/bin"; exit 0; fi
+    [ -x "$NODE_ROOT/current/bin/node" ] || die "provisioned node not found"
+    printf '%s\n' "$NODE_ROOT/current/bin"
+    ;;
+esac

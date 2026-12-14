@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Install or check the OpenCode Desktop app (the GUI window) for Magnolia.
+#
+# Linux : downloads the pinned AppImage, verifies its SHA-256, extracts it
+#         (no FUSE needed) under ~/.local/share/magnolia-v2/desktop/app and
+#         writes a ~/.local/bin/opencode-desktop wrapper.
+# macOS : downloads the pinned .app.tar.gz, verifies it, installs the .app in
+#         ~/Applications, clears the quarantine flag, writes the same wrapper.
+# WSL   : the GUI runs on Windows. The script checks for it there and prints
+#         the exact installer link when it is missing; it does not fail.
+#
+# Usage:
+#   magnolia-desktop-app check                 # is the app installed?
+#   magnolia-desktop-app install               # print the plan (dry run)
+#   magnolia-desktop-app install --run         # execute
+# Options:
+#   --version X.Y.Z   OpenCode version to install (default: 2.3.0)
+#   --asset NAME      override the release asset name (testing)
+#   -h, --help
+
+set -euo pipefail
+
+PINNED_OPENCODE_VERSION="2.3.0"
+APP_ROOT="${MAGNOLIA_DESKTOP_APP_DIR:-$HOME/.local/share/magnolia-v2/desktop}"
+BIN_DIR="${HOME}/.local/bin"
+WRAPPER="$BIN_DIR/opencode-desktop"
+ASSET=""
+ACTION="check"
+DRY_RUN=1
+
+log() { printf '[magnolia-desktop-app] %s\n' "$*"; }
+die() { printf '[magnolia-desktop-app] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    check)   ACTION="check" ;;
+    install) ACTION="install" ;;
+    --run)   DRY_RUN=0 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --version) shift; [ $# -gt 0 ] || die "--version needs a value"; PINNED_OPENCODE_VERSION="$1" ;;
+    --asset) shift; [ $# -gt 0 ] || die "--asset needs a value"; ASSET="$1" ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+is_wsl() {
+  [ "$(uname -s)" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null
+}
+
+pick_asset() {
+  local os arch
+  os="$(uname -s)"; arch="$(uname -m)"
+  [ -n "$ASSET" ] && return 0
+  case "$os/$arch" in
+    Linux/x86_64)              ASSET="opencode-desktop-linux-x86_64.AppImage" ;;
+    Linux/aarch64|Linux/arm64) ASSET="opencode-desktop-linux-arm64.AppImage" ;;
+    Darwin/arm64)              ASSET="opencode-desktop-mac-arm64.app.tar.gz" ;;
+    Darwin/x86_64)             ASSET="opencode-desktop-mac-x64.app.tar.gz" ;;
+    *) return 1 ;;
+  esac
+}
+
+have_app() {
+  command -v opencode-desktop >/dev/null 2>&1 && return 0
+  [ -x "$WRAPPER" ] && return 0
+  return 1
+}
+
+windows_app() {
+  command -v cmd.exe >/dev/null 2>&1 || return 1
+  cmd.exe /c where opencode-desktop.exe >/dev/null 2>&1 && return 0
+  local up d
+  up="$(cmd.exe /c "echo %LOCALAPPDATA%" 2>/dev/null | tr -d '\r' || true)"
+  if [ -n "$up" ] && command -v wslpath >/dev/null 2>&1; then
+    d="$(wslpath -u "$up" 2>/dev/null || true)"
+    if [ -n "$d" ]; then
+      ls -d "$d"/Programs/*[Oo]pen[Cc]ode* "$d"/Programs/*opencode* >/dev/null 2>&1 && return 0
+    fi
+  fi
+  return 1
+}
+
+check() {
+  if is_wsl; then
+    if windows_app; then
+      log "OpenCode Desktop app found on Windows (WSL setup: the server runs here, the window on Windows)"
+      return 0
+    fi
+    log "OpenCode Desktop app not found on Windows (WSL)"
+    log "  install v${PINNED_OPENCODE_VERSION} on Windows:"
+    log "  https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/opencode-desktop-win-x64.exe"
+    return 1
+  fi
+  local os arch
+  os="$(uname -s)"; arch="$(uname -m)"
+  if [ "$os" = Darwin ] && [ -d "$HOME/Applications/OpenCode Desktop.app" ]; then
+    log "OpenCode Desktop app: $HOME/Applications/OpenCode Desktop.app"
+    return 0
+  fi
+  if [ -x "$APP_ROOT/app/AppRun" ] && [ -x "$WRAPPER" ]; then
+    log "OpenCode Desktop app: $APP_ROOT/app ($WRAPPER)"
+    return 0
+  fi
+  pick_asset || die "no OpenCode Desktop app build for $os/$arch"
+  log "OpenCode Desktop app: not installed (asset: $ASSET)"
+  return 1
+}
+
+download_and_verify() {
+  local url="$1" out="$2" name="$3" sum_url="$4"
+  local sums expected actual
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1800 \
+    -o "$out" "$url" || return 1
+  sums="$(curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 "$sum_url" 2>/dev/null)" || sums=""
+  expected="$(printf '%s\n' "$sums" | awk -v a="$name" '{
+      n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); sub(/\r$/,"",n)
+      if (n == a) { print tolower($1); exit }
+    }')"
+  case "$expected" in ""|*[!0-9a-f]*) expected="" ;; esac
+  if [ "${#expected}" -ne 64 ]; then
+    log "cannot read a valid SHA256 for $name from $sum_url"
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$out" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$out" | awk '{print $1}')"
+  else
+    log "no sha256sum or shasum; cannot verify the download"
+    return 1
+  fi
+  actual="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
+  if [ "$actual" != "$expected" ]; then
+    log "checksum mismatch for $name (expected $expected, got $actual)"
+    return 1
+  fi
+  log "checksum OK"
+}
+
+write_wrapper() {
+  local target="$1"
+  mkdir -p "$BIN_DIR"
+  cat > "$WRAPPER" <<EOF
+#!/bin/sh
+exec "$target" "\$@"
+EOF
+  chmod 0755 "$WRAPPER"
+  log "wrapper: $WRAPPER -> $target"
+}
+
+install_linux() {
+  local tmp url sum_url
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-desktop-app.XXXXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+  url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/${ASSET}"
+  sum_url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/SHA256SUMS"
+  log "downloading $ASSET ($url)"
+  download_and_verify "$url" "$tmp/$ASSET" "$ASSET" "$sum_url" || return 1
+  chmod +x "$tmp/$ASSET"
+  ( cd "$tmp" && "./$ASSET" --appimage-extract >/dev/null 2>&1 ) || {
+    log "AppImage extraction failed"
+    return 1
+  }
+  [ -x "$tmp/squashfs-root/AppRun" ] || { log "extracted AppImage has no AppRun"; return 1; }
+  mkdir -p "$APP_ROOT"
+  rm -rf "$APP_ROOT/app"
+  mv "$tmp/squashfs-root" "$APP_ROOT/app"
+  write_wrapper "$APP_ROOT/app/AppRun"
+  log "installed OpenCode Desktop $PINNED_OPENCODE_VERSION at $APP_ROOT/app"
+}
+
+install_macos() {
+  local tmp url sum_url app bin
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-desktop-app.XXXXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+  url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/${ASSET}"
+  sum_url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/SHA256SUMS"
+  log "downloading $ASSET ($url)"
+  download_and_verify "$url" "$tmp/$ASSET" "$ASSET" "$sum_url" || return 1
+  tar -xzf "$tmp/$ASSET" -C "$tmp" || { log "tar extraction failed"; return 1; }
+  app="$(find "$tmp" -maxdepth 2 -name '*.app' -type d | head -1)"
+  [ -n "$app" ] || { log "no .app bundle inside $ASSET"; return 1; }
+  mkdir -p "$HOME/Applications"
+  rm -rf "$HOME/Applications/$(basename "$app")"
+  mv "$app" "$HOME/Applications/$(basename "$app")"
+  xattr -dr com.apple.quarantine "$HOME/Applications/$(basename "$app")" 2>/dev/null || true
+  bin="$(find "$HOME/Applications/$(basename "$app")/Contents/MacOS" -maxdepth 1 -type f -perm -u+x | head -1)"
+  [ -n "$bin" ] || { log "no executable in the .app bundle"; return 1; }
+  write_wrapper "$bin"
+  log "installed OpenCode Desktop $PINNED_OPENCODE_VERSION at $HOME/Applications/$(basename "$app")"
+}
+
+case "$ACTION" in
+  check)
+    check && exit 0 || exit 1
+    ;;
+  install)
+    if is_wsl; then
+      check && log "nothing to install here (WSL uses the Windows app)" && exit 0
+      log "WSL: install OpenCode Desktop on Windows:"
+      log "  https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/opencode-desktop-win-x64.exe"
+      log "the WSL side has nothing to install."
+      exit 0
+    fi
+    pick_asset || die "no OpenCode Desktop app build for $(uname -s)/$(uname -m)"
+    if [ "$DRY_RUN" = "1" ]; then
+      log "[dry-run] download $ASSET for v${PINNED_OPENCODE_VERSION}, verify SHA256SUMS, install under $APP_ROOT, write $WRAPPER"
+      exit 0
+    fi
+    if [ "$(uname -s)" = "Darwin" ]; then install_macos; else install_linux; fi
+    ;;
+esac

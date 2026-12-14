@@ -8,14 +8,16 @@
 #   ./magnolia-install --run           # execute, interactive at the model step
 #
 # Steps:
-#   1. preflight: OS, git, curl, python3, npm, opencode
+#   1. preflight: OS, git, curl, python3, opencode
 #   2. core:      install.sh (venv, MCP packages, magnolia on PATH)
 #   3. runtime:   pinned OpenCode v2.3.0 in an isolated directory
 #   4. signin:    opencode auth login, only when no provider is known
 #   5. model:     magnolia setup <project> --no-launch (one model question)
-#   6. desktop:   install-magnolia-desktop.sh (builds the plugin)
-#   7. autostart: magnolia-autostart install for the same repo and project
-#   8. launch:    magnolia-desktop --repo-root <repo> --project <name>
+#   6. node:      Node 18+ for the plugin build (system node, else pinned download)
+#   7. desktop app: OpenCode Desktop (Linux AppImage / macOS .app; WSL: check)
+#   8. desktop:   install-magnolia-desktop.sh (builds the plugin)
+#   9. autostart: magnolia-autostart install for the same repo and project
+#  10. launch:    magnolia-desktop --repo-root <repo> --project <name>
 #
 # The model step comes before the boot service: a service started first
 # serves memory-off and blocks the port the first launch needs.
@@ -27,6 +29,8 @@
 #   --run            execute (default: print the plan)
 #   --dry-run        print the plan (default)
 #   --project NAME   first project name (default: my_project)
+#   --no-model       skip the model question (CI / containers)
+#   --no-desktop-app skip installing OpenCode Desktop
 #   --no-desktop     skip the plugin build
 #   --no-autostart   skip the boot service
 #   --yes            accepted for compatibility; only the model is asked
@@ -44,8 +48,11 @@ ISOLATED_OPENCODE="${MAGNOLIA_OPENCODE_V2_BIN:-$HOME/.local/share/magnolia-v2/bi
 PROJECT="my_project"
 DRY_RUN=1
 WITH_DESKTOP=1
+WITH_DESKTOP_APP=1
+WITH_MODEL=1
 WITH_AUTOSTART=1
 DESKTOP_APP_OK=1
+NODE_BIN=""
 
 # Scratch directory for the pinned OpenCode download, and the staged binary
 # beside the installed one; both are removed on any exit.
@@ -73,6 +80,8 @@ while [ "$#" -gt 0 ]; do
         --run) DRY_RUN=0 ;;
         --dry-run) DRY_RUN=1 ;;
         --no-desktop) WITH_DESKTOP=0 ;;
+        --no-desktop-app) WITH_DESKTOP_APP=0 ;;
+        --no-model) WITH_MODEL=0 ;;
         --no-autostart) WITH_AUTOSTART=0 ;;
         --yes|-y) : ;;  # accepted; only the model is asked
         --project)
@@ -116,20 +125,17 @@ preflight() {
         if need "$tool"; then say "  found: $tool"; else say "  MISSING: $tool"; exit 1; fi
     done
     if need npm; then say "  found: npm"; else
-        say "  MISSING: npm — the desktop plugin build needs Node/npm."
-        say "           install Node 18+ first (https://nodejs.org)."
-        WITH_DESKTOP=0
+        say "  npm: not on PATH (step 6 provisions Node 18+ for the plugin build)"
     fi
     if [ "$WITH_DESKTOP" = "1" ]; then
         if command -v opencode-desktop >/dev/null 2>&1; then
             say "  found: opencode-desktop (GUI app)"
+        elif [ "$WITH_DESKTOP_APP" = "1" ]; then
+            say "  opencode-desktop: not found; step 7 installs it (Linux/macOS) or checks Windows (WSL)"
         else
             DESKTOP_APP_OK=0
-            say "  MISSING: opencode-desktop (the GUI app)."
-            say "           Install it for your OS (.deb/.rpm/.AppImage/.dmg):"
+            say "  MISSING: opencode-desktop (the GUI app), and --no-desktop-app was given."
             say "           https://github.com/anomalyco/opencode/releases/tag/v${PINNED_OPENCODE_VERSION}"
-            say "           The plugin is still installed; the last step falls"
-            say "           back to the terminal UI until the app is present."
         fi
     fi
     local found="" source=""
@@ -375,6 +381,10 @@ core() {
 }
 
 model_step() {
+    if [ "$WITH_MODEL" = "0" ]; then
+        say "  model: skipped (--no-model)"
+        return 0
+    fi
     step "5. Model choice"
     say "  One question: the main model. The memory model is derived from it"
     say "  (cheap class reused, else the same provider's cheap model) and"
@@ -384,12 +394,53 @@ model_step() {
     run "$OPENCODE_DIR/softwares/bin/magnolia" setup "$PROJECT" --no-launch --yes
 }
 
-desktop() {
+node_step() {
     if [ "$WITH_DESKTOP" = "0" ]; then
-        say "  desktop: skipped (--no-desktop or npm missing)"
+        say "  node: skipped (--no-desktop)"
         return 0
     fi
-    step "6. Desktop plugin (build + install)"
+    step "6. Node.js (plugin build)"
+    if [ "$DRY_RUN" = "1" ]; then
+        "$OPENCODE_DIR/softwares/bin/magnolia-node" install
+        return 0
+    fi
+    local bin=""
+    if ! bin="$("$OPENCODE_DIR/softwares/bin/magnolia-node" install --run)"; then
+        say "  could not provision Node; the plugin build is skipped."
+        WITH_DESKTOP=0
+        return 0
+    fi
+    NODE_BIN="$bin"
+    case ":$PATH:" in *":$NODE_BIN:"*) ;; *) PATH="$NODE_BIN:$PATH"; export PATH ;; esac
+    say "  node: $(command -v node) ($(node --version 2>/dev/null || echo unknown))"
+}
+
+desktop_app() {
+    if [ "$WITH_DESKTOP_APP" = "0" ]; then
+        say "  desktop app: skipped (--no-desktop-app)"
+        return 0
+    fi
+    step "7. OpenCode Desktop app"
+    if [ "$DRY_RUN" = "1" ]; then
+        "$OPENCODE_DIR/softwares/bin/magnolia-desktop-app" install
+        return 0
+    fi
+    "$OPENCODE_DIR/softwares/bin/magnolia-desktop-app" install --run || true
+    if "$OPENCODE_DIR/softwares/bin/magnolia-desktop-app" check >/dev/null 2>&1; then
+        DESKTOP_APP_OK=1
+        PATH="$HOME/.local/bin:$PATH"; export PATH
+    else
+        DESKTOP_APP_OK=0
+        say "  desktop app not installed; the plugin is still built and the last step falls back to the terminal UI."
+    fi
+}
+
+desktop() {
+    if [ "$WITH_DESKTOP" = "0" ]; then
+        say "  desktop: skipped (--no-desktop)"
+        return 0
+    fi
+    step "8. Desktop plugin (build + install)"
     run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh" \
         --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
@@ -399,13 +450,15 @@ autostart() {
         say "  autostart: skipped (--no-autostart)"
         return 0
     fi
-    step "7. Boot service"
+    step "9. Boot service"
     run "$OPENCODE_DIR/softwares/bin/magnolia-autostart" install \
         --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
 
 launch() {
-    step "8. First project"
+    step "10. First project"
+    # The desktop-app installer writes ~/.local/bin/opencode-desktop.
+    case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac
     local desktop_bin=""
     if [ "$WITH_DESKTOP" = "1" ]; then
         local cand
@@ -453,6 +506,8 @@ core
 runtime
 signin
 model_step
+node_step
+desktop_app
 desktop
 autostart
 
@@ -469,6 +524,11 @@ if [ "$WITH_DESKTOP" = "1" ]; then
     say "  plugin:  built and installed"
 else
     say "  plugin:  skipped"
+fi
+if [ "$WITH_DESKTOP_APP" = "1" ] && [ "$DESKTOP_APP_OK" = "1" ]; then
+    say "  app:     OpenCode Desktop $PINNED_OPENCODE_VERSION"
+elif [ "$WITH_DESKTOP_APP" = "1" ]; then
+    say "  app:     not installed"
 fi
 if [ "$WITH_AUTOSTART" = "1" ]; then
     say "  service: installed"
