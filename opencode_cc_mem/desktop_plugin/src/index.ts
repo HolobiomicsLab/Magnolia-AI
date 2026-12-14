@@ -24,6 +24,7 @@ import {
   type MolViewCommand,
 } from "./mol_view.js";
 import { assertSafeRelPath } from "./artifacts.js";
+import { classifyWorkspace } from "./health.js";
 
 // D1 server plugin anchor: type-only @opencode/plugin import keeps dist/index.js
 // zero-dependency at runtime so local/Windows registration needs no node_modules.
@@ -127,6 +128,35 @@ const plugin: Plugin.Plugin = {
     const repoRoot = resolveRepoRoot(options);
     const pythonBin = resolvePythonBin(options, repoRoot);
     const commandsPath = join(repoRoot, MOL_VIEW_COMMANDS_RELPATH);
+    // In one-server-many-projects mode the tool must bind to the session
+    // project. Single-project servers keep the old behavior.
+    const perProjectMode =
+      options?.perProjectConfig === true ||
+      process.env.MAGNOLIA_PER_PROJECT_CONFIG === "1" ||
+      process.env.OPENCODE_DISABLE_PROJECT_CONFIG === "0";
+
+    // The structure tool is server-wide, but a session belongs to one project.
+    // Confine every path to the session's project. If the session project
+    // cannot be resolved, the tool is off; the 3D viewer itself still works
+    // from the Artifacts panel.
+    const pathProject = (relPath: string): string => {
+      const parts = relPath.split("/");
+      const base = parts[0] === "opencode_cc_mem" ? 2 : 0;
+      return parts[base] === "projects" && parts[base + 1]
+        ? parts[base + 1]
+        : "";
+    };
+
+    const resolveSessionProject = async (sessionID: string): Promise<string> => {
+      if (!sessionID) return "";
+      try {
+        const session = await ctx.session.get({ sessionID });
+        const directory = session?.location?.directory ?? "";
+        return classifyWorkspace(repoRoot, directory).project;
+      } catch {
+        return "";
+      }
+    };
 
     const pushViewCommand = (cmd: MolViewCommand): string => {
       // Validate every command at the boundary: `measure` carries atoms parsed
@@ -219,6 +249,25 @@ const plugin: Plugin.Plugin = {
               const relPath = assertSafeRelPath(
                 typeof args.path === "string" ? args.path : "",
               );
+              if (perProjectMode) {
+                const targetProject = pathProject(relPath);
+                const sessionProject = await resolveSessionProject(context.sessionID);
+                if (!sessionProject) {
+                  return {
+                    content:
+                      "ERROR: structure tool unavailable in multi-project mode; " +
+                      "the session project is unknown. The 3D viewer still works from Artifacts.",
+                  };
+                }
+                if (!targetProject || targetProject !== sessionProject) {
+                  return {
+                    content:
+                      "ERROR: structure tool unavailable in multi-project mode; " +
+                      `'${relPath}' is outside the session project '${sessionProject}'. ` +
+                      "The 3D viewer still works from Artifacts.",
+                  };
+                }
+              }
               const chain =
                 typeof args.chain === "string" ? args.chain.slice(0, 4) : "";
               const resi =
