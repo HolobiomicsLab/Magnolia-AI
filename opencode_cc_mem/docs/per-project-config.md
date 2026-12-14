@@ -110,6 +110,46 @@ daemon.
 5. **`perspicacite`** remains in the server-wide config because it is optional
    and shared. That is intentional.
 
+## Permanent design (agreed 2026-12-14)
+
+One server per tree. One shared `compchem-tools` daemon per tree. The project
+is bound per request, not per process.
+
+1. **Server.** Start without a project pin. `MAGNOLIA_PROJECT_DIR` is not
+   exported to `opencode serve`; it is passed only to the daemon, if one is
+   started.
+2. **Config.** Each project directory's `opencode.json` is authoritative. The
+   server-wide config is a clean skeleton (schema, model from
+   `llm-setup.json`, the desktop plugin, optional `perspicacite`), not a clone
+   of the first project's file.
+3. **Tools.** One HTTP daemon per tree. Each request carries
+   `X-Magnolia-Project-Dir` (remote MCP headers), with `/p/<name>/mcp` as a
+   fallback route. A `contextvars.ContextVar` replaces the four environment
+   reads in `server.py` (80, 268, 704, 808) and `view.py:34`. The background
+   poller sweeps every `projects/*/.magnolia/runs`. Every `project_dir`
+   argument must resolve inside the bound project, or the call fails.
+4. **Memory.** Unchanged: one local MCP per location, pinned by that
+   location's config.
+5. **Permissions.** Drop `~/repos/**` from the template and from every project
+   config; confine each project to its own directory plus read-only shared
+   paths. The daemon's project-dir check is the second layer.
+6. **Health.** Merge the session's config over the serve config; report `na`
+   as not-ok; never fall back to another project.
+7. **Acceptance.** One server, three locations (bots, gui, xiulian): each reads
+   its own goal and writes only its own store, the health badge follows the
+   selected project, a foreign `project_dir` is refused, and `--stop` cannot
+   kill another project's process.
+
+Phases:
+
+| Phase | Content | Status |
+|---|---|---|
+| 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
+| 1 | Shared multi-project tools daemon | next |
+| 2 | The four launcher/plugin bugs from the review | next |
+| 3 | Permission boundary | after 1 |
+| 4 | Three-project smoke test, then consider the default | last |
+
 ## How to try it
 
 ```bash
