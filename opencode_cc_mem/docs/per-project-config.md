@@ -150,6 +150,25 @@ Phases:
 | 3 | Permission boundary | after 1 |
 | 4 | Three-project smoke test, then consider the default | last |
 
+## Interface contract with gui (2026-12-14)
+
+- **Health merge.** Base = the serve skeleton; overlay = the session's
+  `opencode.json`. Merge `mcp.servers` per server name (the session wins).
+  Keep `model`, `logLevel`, `plugins`, `$schema` and `permissions` from the
+  skeleton. No fallback to `MAGNOLIA_PROJECT_DIR` or `projects/front`.
+- **Health route.** `X-Magnolia-Project-Dir` is authoritative for MCP and
+  health. `GET /p/<name>/health` returns 200 only when the project is bound and
+  its `.magnolia` exists; 404 for an unknown project; 400 for a missing or
+  foreign path. A plain `GET /` is liveness only.
+- **Serve config.** `$STATE_DIR/opencode-serve.json`; the skeleton keeps the
+  desktop plugin entry and its `repoRoot`, `pythonBin`, `serveConfigPath` and
+  `wslDistro` options.
+- **Viewer tool.** `magnolia_view_structure` must bind to the session project.
+  If the plugin API does not expose `context.directory`, move the tool behind
+  the daemon header or disable it in per-project mode.
+- **Ownership.** Review bug 3 (health) is gui's; bugs 1, 2 and 4 are launcher
+  work. The two `.opencode/plugins` path bugs are core plugin work.
+
 ## How to try it
 
 ```bash
