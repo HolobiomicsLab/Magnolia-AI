@@ -169,19 +169,15 @@ def dispatch_terminal(
                         "dispatch_terminal: could not read assessment_mode for %s "
                         "(%s); assuming batch", cluster, exc)
                 if mode == "ask":
-                    # Documented policy: ask stops and leaves the run for a
-                    # human. Do not fetch the directory.
-                    project_mgr.update_run(
-                        project_dir, run_id,
-                        {"lifecycle": "completed",
-                         "remote": {"assessment_source": "none",
-                                    "assessment_pending": "human"}},
-                    )
+                    # Documented policy: nothing runs on a site whose rules are
+                    # unclear. Fetching is not running code, and the local
+                    # analyzer never touches the cluster, so the results still
+                    # come home. Leave remote_done False: the fetch and the
+                    # local assessment below do the work.
                     log.warning(
                         "dispatch_terminal: %s is terminal; assessment_mode is ask, "
-                        "so the run is left for a human. Nothing was fetched.",
-                        run_id)
-                    remote_done = True
+                        "so nothing runs on %s. Fetching and assessing locally.",
+                        run_id, cluster)
                 else:
                     try:
                         result = _REMOTE_ASSESS(

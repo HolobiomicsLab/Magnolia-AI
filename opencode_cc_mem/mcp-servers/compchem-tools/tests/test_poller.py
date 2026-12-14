@@ -782,17 +782,18 @@ def test_dispatch_completed_uses_remote_assessment(tmp_path, monkeypatch):
     assert any(u["patch"].get("status") == "pass" for u in mgr.updates)
 
 
-def test_dispatch_completed_ask_leaves_for_human(tmp_path, monkeypatch):
-    """assessment_mode=ask: no fetch, no assess, marked pending for a human."""
+def test_dispatch_completed_ask_fetches_and_assesses_locally(tmp_path, monkeypatch):
+    """assessment_mode=ask: nothing runs on the site; the results still come home."""
     mgr = _RecordingMgr()
     ssh = _StubSshSlurm()
     monkeypatch.setattr(poller, "ssh_slurm", ssh)
     monkeypatch.setattr(poller.remote_assessment, "assessment_mode_for",
                         lambda cluster: "ask")
     monkeypatch.setattr(poller, "_REMOTE_ASSESS",
-                        lambda **kw: pytest.fail("must not assess"))
+                        lambda **kw: pytest.fail("must not run on the site"))
+    assessed = []
     monkeypatch.setattr(poller, "assess_and_record",
-                        lambda **kw: pytest.fail("must not assess locally"))
+                        lambda **kw: assessed.append(kw) or {"overall": "pass"})
     rec = _record_running()
     rec["remote"]["local_run_dir"] = str(tmp_path)
     category = poller.dispatch_terminal(
@@ -800,10 +801,12 @@ def test_dispatch_completed_ask_leaves_for_human(tmp_path, monkeypatch):
               "terminal": True, "lifecycle": "completed"},
         project_dir=str(tmp_path / "proj"), project_mgr=mgr)
     assert category == "success"
-    assert ssh.fetch_calls == []
-    assert any(u["patch"].get("remote", {}).get("assessment_pending") == "human"
+    assert ssh.fetch_calls == ["777"]
+    assert assessed
+    assert any(u["patch"].get("remote", {}).get("assessment_source") == "local"
                for u in mgr.updates)
-    assert any(u["patch"].get("lifecycle") == "completed" for u in mgr.updates)
+    assert not any(u["patch"].get("remote", {}).get("assessment_pending") == "human"
+                   for u in mgr.updates)
 
 
 def test_dispatch_remote_exception_falls_back_to_fetch(tmp_path, monkeypatch):

@@ -86,9 +86,10 @@ fails and names the candidates rather than guessing.
 - **Where code may run.** Read the site's own documentation and quote the rule
   here, with the date and the URL. Set `assessment_mode` to match: `batch` for
   a site that requires a compute node (Azzurra does), `login` only where the
-  docs allow short login-node scripts, `ask` when the rule is unclear. An
-  unset value is treated as `batch`, never as permission to run on the login
-  node.
+  docs allow short login-node scripts, `ask` when the rule is unclear. `ask`
+  runs nothing on the site; the results are still fetched and assessed on the
+  machine that polls the job. An unset value is treated as `batch`, never as
+  permission to run on the login node.
 
 ## Your account, partition and QOS
 

@@ -72,10 +72,13 @@ cleanup_env_tmp() {
 trap cleanup_env_tmp EXIT
 
 usage() {
-  sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'
+  # Print the comment block only: stop at the first line that is not a comment,
+  # so a growing header can never spill shell code into --help.
+  awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$SELF"
 }
 
 [ $# -gt 0 ] || { usage; exit 2; }
+case "$1" in -h|--help) usage; exit 0 ;; esac
 CMD="$1"; shift
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -89,6 +92,12 @@ while [ $# -gt 0 ]; do
     *) die "unknown option: $1" ;;
   esac
 done
+
+# Both values reach ExecStart/plist verbatim; reject what cannot be a path or a
+# project name before it is written into the boot service.
+[ -n "${DATA_REPO:-}" ] || die "--repo-root must not be empty"
+[[ "${PROJECT:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
+  die "--project must match [A-Za-z0-9][A-Za-z0-9._-]* (got '${PROJECT:-}')"
 
 OS="$(uname -s)"
 IS_WSL=0
