@@ -143,6 +143,7 @@ _PROVIDER_ENV: dict[str, tuple[tuple[str, ...], str | None]] = {
     "openrouter": (("OPENROUTER_API_KEY",), "OPENROUTER_BASE_URL"),
     "mistral": (("MISTRAL_API_KEY",), "MISTRAL_BASE_URL"),
     "zai": (("ZHIPU_API_KEY", "ZAI_API_KEY"), "ZAI_BASE_URL"),
+    "opencode-go": (("OPENCODE_GO_API_KEY",), None),
     "opencode": (("OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"), None),
     "google": (("GOOGLE_API_KEY", "GEMINI_API_KEY"), None),
 }
@@ -200,13 +201,20 @@ def memory_provider(model: str | None, explicit: str | None = None) -> str | Non
     """Return the provider compchem_memory.llm would use for ``model``."""
     if explicit:
         key = explicit.strip().lower()
-        key = _OPENCODE_PROVIDER_ALIASES.get(key, key)
+        # A name the memory client accepts is honored as itself; only names it
+        # does not know go through the OpenCode alias map (kimi-for-coding).
+        if key not in _PROVIDER_ENV:
+            key = _OPENCODE_PROVIDER_ALIASES.get(key, key)
         if key in _PROVIDER_ENV:
             return key
     if not model:
         return None
     lowered = model.strip().lower()
-    if lowered.startswith(("opencode-go/", "opencode/")):
+    # The Go plan is its own memory provider (HTTP endpoint, bare model id).
+    # Check it before the CLI namespace: compchem_memory.llm does the same.
+    if lowered.startswith("opencode-go/"):
+        return "opencode-go"
+    if lowered.startswith("opencode/"):
         return "opencode"
     if "/" in lowered:
         return "openrouter"

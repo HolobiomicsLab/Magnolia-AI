@@ -4,6 +4,7 @@ description: "GROMACS MD rules: setup (pdb2gmx, box, solvate, ions), minimizatio
 metadata:
   version: "1.0"
   last_verified: "2026-04-01"
+  status: "provisional"
   tags: "[gromacs, molecular-dynamics, md-simulation]"
 ---
 

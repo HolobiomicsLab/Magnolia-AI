@@ -15,6 +15,7 @@ import yaml
 
 from compchem_memory.tiers.project import ProjectManager
 from compchem_tools.tools import ssh_slurm
+from compchem_tools.analysis import remote as remote_assessment
 
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,9 @@ _SWEEP_LOCK = threading.Lock()
 
 # Reused ProjectManager (same global_base as ssh_slurm._PROJECT_MANAGER).
 _PROJECT_MANAGER = ProjectManager(global_base=Path.home() / ".magnolia")
+
+# Hook so tests (and a future config switch) can stub the remote assessment.
+_REMOTE_ASSESS = remote_assessment.run_remote_assessment
 
 # State categorization (sacct strings; align with ssh_slurm._RUNNING_STATES etc.)
 _SCIENCE_FAILURE_STATES = {
@@ -151,25 +155,94 @@ def dispatch_terminal(
     is_local = remote.get("scheduler") == "local"
 
     if category == "success":
-        if not is_local:
-            ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
-        if is_local:
-            # Set the terminal lifecycle BEFORE assessing: if assess_and_record
-            # raises, the run is still marked completed and _scan_active_runs
-            # will not keep re-picking it up (which would re-assess forever).
-            project_mgr.update_run(
-                project_dir, run_id, {"lifecycle": "completed"})
-        assess_and_record(
-            run_dir=str(local_run_dir),
-            tool=tool,
-            exit_code=_parse_exit_code(check_result.get("exit_code", "0:0")),
-            project_dir=project_dir,
-            project_mgr=project_mgr,
-            run_id=run_id,
-        )
+        exit_code = _parse_exit_code(check_result.get("exit_code", "0:0"))
+        remote_done = False
+        if not is_local and tool:
+            cluster = str(remote.get("cluster") or "")
+            remote_run_dir = str(remote.get("remote_run_dir") or "")
+            if cluster and remote_run_dir:
+                mode = "batch"
+                try:
+                    mode = remote_assessment.assessment_mode_for(cluster)
+                except Exception as exc:
+                    log.warning(
+                        "dispatch_terminal: could not read assessment_mode for %s "
+                        "(%s); assuming batch", cluster, exc)
+                if mode == "ask":
+                    # Documented policy: ask stops and leaves the run for a
+                    # human. Do not fetch the directory.
+                    project_mgr.update_run(
+                        project_dir, run_id,
+                        {"lifecycle": "completed",
+                         "remote": {"assessment_source": "none",
+                                    "assessment_pending": "human"}},
+                    )
+                    log.warning(
+                        "dispatch_terminal: %s is terminal; assessment_mode is ask, "
+                        "so the run is left for a human. Nothing was fetched.",
+                        run_id)
+                    remote_done = True
+                else:
+                    try:
+                        result = _REMOTE_ASSESS(
+                            cluster=cluster,
+                            remote_run_dir=remote_run_dir,
+                            tool=tool,
+                            exit_code=exit_code,
+                        )
+                    except Exception as exc:
+                        result = {"ok": False,
+                                  "message": f"remote assessment raised: {exc}"}
+                    if result.get("ok"):
+                        assessment = result["assessment"]
+                        project_mgr.upsert_run(
+                            project_dir,
+                            run_id=run_id,
+                            tool=tool,
+                            status=assessment.get("overall", "pass"),
+                            metrics=assessment.get("metrics", {}),
+                            quality_flags=assessment.get("quality_flags", []),
+                            exit_code=exit_code,
+                        )
+                        project_mgr.update_run(
+                            project_dir, run_id,
+                            {"lifecycle": "completed",
+                             "remote": {"assessment_source": "remote",
+                                        "assessed_at": datetime.now(timezone.utc).isoformat()}},
+                        )
+                        remote_done = True
+                        run_record["_assessed"] = True
+                    else:
+                        log.warning(
+                            "dispatch_terminal: remote assessment failed for %s (%s); "
+                            "falling back to fetch", run_id, result.get("message"))
+        if not remote_done:
+            if not is_local:
+                ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
+                run_record["_fetched"] = True
+                project_mgr.update_run(
+                    project_dir, run_id,
+                    {"remote": {"assessment_source": "local"}},
+                )
+            if is_local:
+                # Set the terminal lifecycle BEFORE assessing: if assess_and_record
+                # raises, the run is still marked completed and _scan_active_runs
+                # will not keep re-picking it up (which would re-assess forever).
+                project_mgr.update_run(
+                    project_dir, run_id, {"lifecycle": "completed"})
+            assess_and_record(
+                run_dir=str(local_run_dir),
+                tool=tool,
+                exit_code=exit_code,
+                project_dir=project_dir,
+                project_mgr=project_mgr,
+                run_id=run_id,
+            )
+            run_record["_assessed"] = True
     elif category == "science_failure":
         if not is_local:
             ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
+            run_record["_fetched"] = True
         capture_failure(
             project_dir=project_dir, run_id=run_id, tool=tool,
             local_run_dir=local_run_dir,
@@ -274,10 +347,13 @@ def poll_jobs(project_dir: str) -> dict[str, Any]:
                 errors += 1
                 continue
             if category == "success":
-                fetched += 1
-                assessed += 1
+                if rec.get("_fetched"):
+                    fetched += 1
+                if rec.get("_assessed"):
+                    assessed += 1
             elif category == "science_failure":
-                fetched += 1
+                if rec.get("_fetched"):
+                    fetched += 1
                 failures_captured += 1
         return {
             "polled": polled,

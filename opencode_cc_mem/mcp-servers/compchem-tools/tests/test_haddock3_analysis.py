@@ -70,3 +70,30 @@ def test_atom_level_keys_aggregate_to_residue(tmp_path):
     hotspots = result["metrics"]["contacts"]["receptor_hotspots"]
     assert hotspots[0]["residue"] == "A-80-ASP"
     assert hotspots[0]["score"] == 2.45  # 1.45 from residue rows + 1.0 from atom rows
+
+
+def test_analyzer_uses_sorted_last_clustfcc(tmp_path):
+    """Two clustfcc files: the sorted last one is read, not the glob order."""
+    run_dir = tmp_path / "run"
+    for name, text in (("09_clustfcc", "a\n"), ("01_clustfcc", "cluster 1\ncluster 2\n")):
+        path = run_dir / "output" / name
+        path.mkdir(parents=True)
+        (path / "clustfcc.txt").write_text(text)
+
+    result = analyze(run_dir)
+
+    # 09_clustfcc sorts last and holds no "cluster" word.
+    assert result["metrics"]["cluster_count"] == 0
+
+
+def test_analysis_modules_defer_annotations_for_python_39():
+    """The login-node analyzer bundle must import on Python 3.9.
+
+    PEP 604 unions (``int | str``) are evaluated at definition time without
+    ``from __future__ import annotations``, and 3.9 raises TypeError. The
+    modules are shipped over stdin to a cluster whose python3 is 3.9.
+    """
+    source_root = Path(__file__).resolve().parents[1] / "src" / "compchem_tools" / "analysis"
+    for name in ("assessor.py", "haddock3.py"):
+        text = (source_root / name).read_text(encoding="utf-8")
+        assert "from __future__ import annotations" in text, name

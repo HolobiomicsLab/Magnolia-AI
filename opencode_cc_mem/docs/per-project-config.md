@@ -1,0 +1,123 @@
+# One server, many projects
+
+Status: experimental, behind `magnolia-desktop --per-project-config`.
+Branch: `exp/multi-project-config`.
+
+## The problem
+
+Today `magnolia-desktop` starts **one OpenCode server per Magnolia project**.
+The reason is not OpenCode: it is how Magnolia builds the server.
+
+- `magnolia-desktop` exports `MAGNOLIA_PROJECT_DIR=<project>` for the server
+  process. The two Magnolia MCP servers are children of that process, so they
+  inherit the value.
+- It also exports `OPENCODE_DISABLE_PROJECT_CONFIG=1`, which turns off
+  OpenCode's per-directory configuration discovery.
+- The server's own `opencode-serve.json` contains the two Magnolia MCP servers,
+  already pointed at one project.
+
+So every location in that server resolves to the same project. Measured on
+2026-12-11 with the desktop server pinned to `bots`:
+
+```
+bots location -> MAGNOLIA_PROJECT_DIR=.../projects/bots   tools :8278
+gui  location -> MAGNOLIA_PROJECT_DIR=.../projects/bots   tools :8278
+```
+
+Rendering `projects/gui/opencode.json`, evicting the location and reloading
+did not change the answer. The pin wins.
+
+## What OpenCode already supports
+
+OpenCode V2 has projects and locations. The running server exposes:
+
+- `GET /api/project` — list projects;
+- `GET /api/debug/location` — list loaded locations;
+- `POST /api/session/{id}/move` — move a session to another directory;
+- per-directory `opencode.json(c)` discovery, which merges into the server
+  configuration.
+
+The desktop app can add a project directory. The missing piece was Magnolia
+disabling the discovery and pinning the MCP servers itself.
+
+## The experiment
+
+`--per-project-config` does three things:
+
+1. exports `OPENCODE_DISABLE_PROJECT_CONFIG=0`;
+2. removes `compchem-tools` and `compchem-memory` from the server's own
+   `opencode-serve.json` (the plugin and `perspicacite` stay);
+3. keeps `--project` only as the initial location.
+
+Each project directory then supplies its own two MCP servers through the
+`opencode.json` that `magnolia <project>` already renders.
+
+Measured on port 4098 with two locations:
+
+```
+bots -> MAGNOLIA_PROJECT_DIR=.../projects/bots   tools :8278
+gui  -> MAGNOLIA_PROJECT_DIR=.../projects/gui    tools :8249
+```
+
+The project and the memory server follow the location. The tools port is the
+project's own derived port, after the fix described below.
+
+### The tools port used to leak between projects
+
+The first version of this experiment reported `gui -> :8246`. That was wrong.
+`magnolia` rendered the port as `${COMPCHEM_TOOLS_PORT:-<derived>}`, and
+`COMPCHEM_TOOLS_PORT` is an **output** the launcher exports into a session.
+Rendering gui's configuration from a shell that was already running xiulian
+therefore baked xiulian's port (8246) into gui's file. The derived value for
+gui is 8249.
+
+The consequence was not cosmetic: `compchem-tools-daemon.sh` keyed its pidfile
+by port only, so a gui session would have attached to xiulian's daemon and
+written into xiulian's store.
+
+Two fixes are in this branch:
+
+- `magnolia` now always derives the port from the project. An inherited
+  `COMPCHEM_TOOLS_PORT` is ignored. Explicit overrides are `MAGNOLIA_TOOLS_PORT`
+  (any runtime) and `MAGNOLIA_V2_PORT` (v2).
+- the daemon writes a `*.project` sidecar next to its pidfile. If the port is
+  held by a different project, `start` fails with a clear message instead of
+  attaching.
+
+Note that this also makes a *port collision* between two project names
+harmless: the second project refuses to attach rather than silently sharing a
+daemon.
+
+
+## Open issues before this can be the default
+
+1. **Daemon lifecycle.** `compchem-tools` is a remote MCP at a per-project
+   port. With one pinned project the launcher starts that project's daemon.
+   With many locations, something must start the daemon for each project that
+   is opened (a supervisor, or a lazy start from the plugin). Until then a
+   location without a daemon shows a failed MCP.
+2. **Port ownership, not collisions.** `tools_port_for_project` uses
+   `cksum % 90`, so two project names can map to one port. With the sidecar
+   check above the second project now fails loudly instead of sharing a daemon,
+   but it still cannot start. A wider range, or an explicit `MAGNOLIA_TOOLS_PORT`
+   per colliding project, is the remaining choice.
+3. **Plugin project resolution.** The desktop plugin must read the project from
+   the session's location, not from `MAGNOLIA_PROJECT_DIR`. `health.ts` still
+   reads the variable.
+4. **Permissions.** One server means a session in project A can read project
+   B's files. Each project's configuration should confine `external_directory`
+   to itself.
+5. **`perspicacite`** remains in the server-wide config because it is optional
+   and shared. That is intentional.
+
+## How to try it
+
+```bash
+magnolia-desktop --serve --per-project-config --port 4098 \
+  --repo-root <tree> --project <initial> \
+  --plugin-dir <tree>/opencode_cc_mem/desktop_plugin \
+  --python <tree>/.venv/bin/python3
+```
+
+Render each project's configuration first (`magnolia --print-env <project>`
+does it without launching), then add the directory in the desktop app.

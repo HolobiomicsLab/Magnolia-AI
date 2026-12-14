@@ -40,6 +40,7 @@ DB_PATH="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode-v2.db}"
 STATE_DIR="${MAGNOLIA_DESKTOP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/magnolia-desktop}"
 ALLOW_NONMASTER="${MAGNOLIA_ALLOW_NONMASTER:-0}"
 SKIP_DAEMONS="${MAGNOLIA_DESKTOP_SKIP_DAEMONS:-0}"
+PER_PROJECT_CONFIG="${MAGNOLIA_PER_PROJECT_CONFIG:-0}"
 START_AGENTS="${MAGNOLIA_AGENTS:-0}"
 SYNC_WIN_CONFIG=0
 REPLACE_PORT=0
@@ -69,6 +70,9 @@ Options:
   --sync-win-config     On WSL2, merge `magnolia.desktop` (file://wsl.localhost/...) into Windows opencode.json
   --allow-nonmaster     Allow launching from a non-master git branch
   --skip-daemons        Do not start compchem-tools-daemon.sh or magnolia-agents-daemon
+  --per-project-config  Experimental: one server, many projects. Each project
+                        directory's opencode.json supplies its own Magnolia MCP
+                        servers; the server itself pins no project.
   --status              Check serve, compchem-tools, compchem-memory, perspicacite, cluster tunnel, and DB status
   --stop                Stop tracked `opencode serve` on --port and compchem-tools daemon
   --configure-only      Render isolated serve config (and sync Windows config if --sync-win-config) without starting processes
@@ -100,6 +104,7 @@ while [ $# -gt 0 ]; do
     --sync-win-config) SYNC_WIN_CONFIG=1 ;;
     --allow-nonmaster) ALLOW_NONMASTER=1 ;;
     --skip-daemons)   SKIP_DAEMONS=1 ;;
+    --per-project-config) PER_PROJECT_CONFIG=1 ;;
     --status)         ACTION="status" ;;
     --stop)           ACTION="stop" ;;
     --configure-only) ACTION="configure" ;;
@@ -241,6 +246,30 @@ is_opencode_pid() {
   fi
   case "$comm" in
     *opencode*serve*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when the running server works in this project workspace. The serve port
+# is machine-wide, so a server for another project must never be reused.
+# /proc/<pid>/cwd and lsof report the physical path, so compare with pwd -P:
+# a symlinked project store or macOS /var -> /private/var must still match.
+pid_serves_project() {
+  local pid="$1" cwd="" ws_real=""
+  if [ -r "/proc/$pid/cwd" ]; then
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  else
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null \
+      | awk '/^n/{print substr($0,2); exit}' || true)"
+  fi
+  ws_real="$(cd -P "$PROJECT_WORKSPACE" 2>/dev/null && pwd -P)" || return 1
+  [ -n "$cwd" ] && [ "$cwd" = "$ws_real" ]
+}
+
+# True when the pid is one of the listeners printed by port_pids (space list).
+pid_is_listener() {
+  case " $2 " in
+    *" $1 "*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -392,9 +421,17 @@ resolve_mode() {
     echo "serve"
     return
   fi
-  if command -v opencode-desktop >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    echo "desktop"
-    return
+  local os
+  os="$(uname -s)"
+  if command -v opencode-desktop >/dev/null 2>&1; then
+    # macOS has no DISPLAY/WAYLAND_DISPLAY; a graphical session is implied.
+    if [ "$os" = "Darwin" ] || [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      echo "desktop"
+      return
+    fi
+  fi
+  if [ "$os" = "Darwin" ] || [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    warn "opencode-desktop not found; serving headless. Install it from https://github.com/anomalyco/opencode/releases/tag/v2.3.0 to get the GUI."
   fi
   echo "serve"
 }
@@ -425,12 +462,12 @@ ensure_password() {
 
 render_serve_config_json() {
   local serve_cfg_path="$1"
-  "$PYTHON_BIN" - "$serve_cfg_path" "$PROJECT" "$PROJECT_WORKSPACE" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$COMPCHEM_TOOLS_PORT" "${WSL_DISTRO_NAME:-}" <<'PY'
+  "$PYTHON_BIN" - "$serve_cfg_path" "$PROJECT" "$PROJECT_WORKSPACE" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$COMPCHEM_TOOLS_PORT" "${WSL_DISTRO_NAME:-}" "$PER_PROJECT_CONFIG" <<'PY'
 import json
 import pathlib
 import sys
 
-serve_cfg_path, project, project_ws_s, repo_root, plugin_dir_s, python_bin, tools_port, wsl_distro = sys.argv[1:9]
+serve_cfg_path, project, project_ws_s, repo_root, plugin_dir_s, python_bin, tools_port, wsl_distro, per_project = sys.argv[1:10]
 project_ws = pathlib.Path(project_ws_s)
 repo_path = pathlib.Path(repo_root)
 plugin_dir = pathlib.Path(plugin_dir_s)
@@ -514,6 +551,13 @@ if perms:
 
 cfg.pop("plugin", None)
 cfg.pop("instructions", None)
+
+# --per-project-config: the location's own opencode.json supplies the two
+# Magnolia MCP servers, so the server-wide config must not pin one project.
+if per_project == "1":
+    for name in ("compchem-tools", "compchem-memory"):
+        servers.pop(name, None)
+    cfg["mcp"] = {"servers": servers}
 
 # Normalize active project & runtime paths so fallback templates never leak another project.
 if "compchem-tools" in servers and servers["compchem-tools"].get("type") == "remote":
@@ -709,25 +753,53 @@ if [ "$RUN_MODE" = "desktop" ] && ! command -v opencode-desktop >/dev/null 2>&1;
 fi
 
 mkdir -p "$(dirname "$DB_PATH")" "$STATE_DIR"
-ensure_password
-write_serve_config "$SERVE_CFG"
 
-if [ "$SYNC_WIN_CONFIG" = "1" ]; then
-  sync_windows_plugin_config "$SERVE_CFG"
-fi
-
-if [ -n "$(port_pids "$PORT")" ]; then
+REUSE_SERVE=0
+listeners="$(port_pids "$PORT" | tr '\n' ' ')"
+listeners="${listeners% }"
+if [ -n "$listeners" ]; then
   if [ "$REPLACE_PORT" = "1" ]; then
     log "replacing existing listener on :$PORT…"
     kill_tracked_or_opencode_port TERM "$PORT"
     sleep 1
     kill_tracked_or_opencode_port KILL "$PORT"
-    if [ -n "$(port_pids "$PORT")" ]; then
+    listeners="$(port_pids "$PORT" | tr '\n' ' ')"
+    listeners="${listeners% }"
+    if [ -n "$listeners" ]; then
       die "port :$PORT is still held by a non-opencode process"
     fi
   else
-    die "port :$PORT is already in use (pass --replace or run --stop first)"
+    reuse_pid=""
+    [ -f "$STATE_DIR/serve-${PORT}.pid" ] && reuse_pid="$(tr -d '[:space:]' < "$STATE_DIR/serve-${PORT}.pid" 2>/dev/null || true)"
+    case "$reuse_pid" in
+      ""|*[!0-9]*) reuse_pid="" ;;
+    esac
+    if [ "$RUN_MODE" = "desktop" ] && [ -n "$reuse_pid" ] \
+        && kill -0 "$reuse_pid" 2>/dev/null \
+        && is_opencode_pid "$reuse_pid" \
+        && pid_serves_project "$reuse_pid" \
+        && pid_is_listener "$reuse_pid" "$listeners"; then
+      REUSE_SERVE=1
+      log "reusing the Magnolia server already on :$PORT (pid $reuse_pid)"
+    else
+      die "port :$PORT is already in use (pass --replace or run --stop first)"
+    fi
   fi
+fi
+
+if [ "$REUSE_SERVE" != "1" ]; then
+  ensure_password
+  write_serve_config "$SERVE_CFG"
+  if [ "$SYNC_WIN_CONFIG" = "1" ]; then
+    sync_windows_plugin_config "$SERVE_CFG"
+  fi
+else
+  # Never rewrite the shared serve config or password of a live server.
+  # Read the existing password only; do not generate a new one.
+  if [ -z "$PASSWORD" ] && [ -s "$STATE_DIR/opencode-server-password" ]; then
+    PASSWORD="$(head -n 1 "$STATE_DIR/opencode-server-password" | tr -d '\r\n')"
+  fi
+  log "reuse: leaving the existing serve config and password untouched"
 fi
 
 if [ "$SKIP_DAEMONS" != "1" ]; then
@@ -750,14 +822,19 @@ cleanup() {
     sleep 1
     kill -KILL "$SERVE_PID" 2>/dev/null || true
   fi
-  rm -f "$SERVE_PIDFILE"
+  if [ -n "$SERVE_PID" ]; then
+    rm -f "$SERVE_PIDFILE"
+  fi
   exit "$rc"
 }
 trap cleanup INT TERM EXIT
 
 export OPENCODE_CONFIG="$SERVE_CFG"
 export OPENCODE_DB="$DB_PATH"
-export OPENCODE_DISABLE_PROJECT_CONFIG=1
+# With --per-project-config the project comes from each location's
+# opencode.json, so OpenCode must keep its project-config discovery on.
+export OPENCODE_DISABLE_PROJECT_CONFIG="$([ "$PER_PROJECT_CONFIG" = "1" ] && echo 0 || echo 1)"
+export MAGNOLIA_PER_PROJECT_CONFIG="$PER_PROJECT_CONFIG"
 export OPENCODE_DISABLE_AUTOUPDATE=1
 export OPENCODE_SERVER_USERNAME="$USERNAME"
 export OPENCODE_SERVER_PASSWORD="$PASSWORD"
@@ -767,6 +844,12 @@ export MAGNOLIA_PYTHON="$PYTHON_BIN"
 cd "$PROJECT_WORKSPACE"
 if [ "$RUN_MODE" = "desktop" ]; then
   PROBE_HOST="$(probe_host_for_url)"
+  if [ "$REUSE_SERVE" = "1" ]; then
+    log "attaching opencode-desktop to the existing server on http://$PROBE_HOST:$PORT (project: $PROJECT)…"
+    opencode_serve_ready "$PROBE_HOST" "$PORT" "$PASSWORD" || die "existing server failed health check — see $STATE_DIR/opencode-serve.log"
+    opencode-desktop --server "http://$PROBE_HOST:$PORT"
+    exit 0
+  fi
   log "starting opencode serve on http://$HOST:$PORT (project: $PROJECT) and launching opencode-desktop…"
   "$OPENCODE_BIN" serve --hostname "$HOST" --port "$PORT" >"$STATE_DIR/opencode-serve.log" 2>&1 &
   SERVE_PID=$!

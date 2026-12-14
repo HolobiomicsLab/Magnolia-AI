@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Start the Commonpost Thunderbird MCP bridge from WSL.
+#
+# Thunderbird writes connection.json on Windows. WSL mounts that file as mode
+# 777, and the bridge correctly refuses a token that other users can read.
+# This wrapper copies the current file to a private cache directory (0600,
+# parent 0700) and starts the bridge against the copy. It runs at every MCP
+# server start, so a new session gets the current token and port.
+set -euo pipefail
+
+SRC="${COMMONPOST_CONNECTION_SOURCE:-}"
+NODE_BIN="${COMMONPOST_NODE:-node}"
+BRIDGE="${COMMONPOST_BRIDGE:-$HOME/commonpost-mcp/mcp-bridge.cjs}"
+DEST_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/commonpost-mcp"
+DEST="$DEST_DIR/connection.json"
+
+if [ -z "$SRC" ]; then
+    echo "thunderbird-bridge: set COMMONPOST_CONNECTION_SOURCE to Thunderbird's connection.json" >&2
+    exit 1
+fi
+if [ ! -f "$SRC" ]; then
+    echo "thunderbird-bridge: connection file not found: $SRC" >&2
+    echo "thunderbird-bridge: is Thunderbird running with the Commonpost add-on enabled?" >&2
+    exit 1
+fi
+if [ ! -f "$BRIDGE" ]; then
+    echo "thunderbird-bridge: bridge not found: $BRIDGE" >&2
+    exit 1
+fi
+
+mkdir -p "$DEST_DIR"
+chmod 700 "$DEST_DIR"
+install -m 600 "$SRC" "$DEST"
+
+exec env COMMONPOST_MCP_CONNECTION_FILE="$DEST" "$NODE_BIN" "$BRIDGE" "$@"

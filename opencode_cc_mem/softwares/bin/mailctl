@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# mailctl — read-only IMAP mail for Magnolia. Drafts only.
+set -euo pipefail
+
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]}" dir target
+    while [ -L "$src" ]; do
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        target="$(readlink "$src")"
+        case "$target" in
+            /*) src="$target" ;;
+            *)  src="$dir/$target" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+BIN_DIR="$(resolve_self_dir)"
+OPENCODE_DIR="$(cd "$BIN_DIR/../.." && pwd)"
+REPO_ROOT="$(cd "$OPENCODE_DIR/.." && pwd)"
+PY="$REPO_ROOT/.venv/bin/python3"
+[ -x "$PY" ] || PY="$(command -v python3)"
+
+exec env PYTHONPATH="$OPENCODE_DIR${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m mailctl "$@"

@@ -15,7 +15,22 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+# Follow symlinks portably: macOS has no `realpath` before Ventura, and
+# `readlink -f` is GNU-only. `cd -P` is POSIX and every shell has it.
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]}" dir target
+    while [ -L "$src" ]; do
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        target="$(readlink "$src")"
+        case "$target" in
+            /*) src="$target" ;;
+            *)  src="$dir/$target" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
 # softwares/bin/magnolia → opencode_cc_mem/
 OPENCODE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # opencode_cc_mem/ → repo root
@@ -109,6 +124,10 @@ Setup (two-step, run once):
                    rules/memory-setup.md). Choices persist in
                    .magnolia/llm-setup.json and are re-injected into
                    opencode.json on every launch.
+  --no-launch      With setup: stop when setup finishes; do not open the
+                   project. Used by the one-stop installer.
+  --yes            With setup: create a missing project without asking and
+                   write the empty GOAL.md template.
 
 Options:
   --opencode-v2    Launch the opencode v2 binary (pinned at
@@ -122,7 +141,7 @@ Options:
                    it. Config is rendered in v2 shape (mcp.servers,
                    permissions rules; plugins/instructions dropped — v1
                    plugin code does not run under v2 until the dual-shape
-                   port lands, and v2 never loads `instructions`, so
+                   port lands, and v2 never loads \`instructions\`, so
                    boot-context injection waits for the plugin port).
   --print-env      Debug: resolve everything (binary, version, db, project,
                    profile flags), print it, and exit without launching.
@@ -317,6 +336,14 @@ prompt_create_project() {
     echo "Project '$proj' does not exist at $PROJECTS_DIR/$proj/" >&2
     echo >&2
     local answer
+    if [ "$ASSUME_YES" = "1" ]; then
+        # Non-interactive install (--yes): create with the empty goal template.
+        create_project_structure "$proj"
+        write_goal_md "$proj" ""
+        echo "Project '$proj' ready (goal template written)." >&2
+        echo >&2
+        return 0
+    fi
     if ! answer="$(_read_from_tty "Create it? [y/N] ")"; then
         echo >&2
         echo "error: no controlling terminal — cannot prompt to create project." >&2
@@ -483,7 +510,28 @@ if sp.exists():
         setup = json.loads(sp.read_text())
     except (OSError, json.JSONDecodeError):
         setup = {}
-mem_on = bool(setup.get("memory_enabled")) and bool(setup.get("memory_model"))
+
+# Per-project override: projects/<name>/.magnolia/model-overrides.json wins
+# over the tree-wide llm-setup.json. It also carries memory_env for a local
+# OpenAI-compatible model server (Strata, Ollama, vLLM).
+override = {}
+op = (pathlib.Path(os.environ["MAG_ROOT"]) / "opencode_cc_mem" / "projects"
+      / os.environ["MAG_PROJ"] / ".magnolia" / "model-overrides.json")
+if op.exists():
+    try:
+        loaded = json.loads(op.read_text())
+        if isinstance(loaded, dict):
+            override = loaded
+        else:
+            print(f"warning: {op} is not a JSON object; ignored", file=sys.stderr)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"warning: {op} ignored: {exc}", file=sys.stderr)
+
+effective = dict(setup)
+for key in ("main_model", "memory_model", "memory_provider", "memory_enabled"):
+    if key in override:
+        effective[key] = override[key]
+mem_on = bool(effective.get("memory_enabled")) and bool(effective.get("memory_model"))
 cfg = pathlib.Path(os.environ["MAG_TPL"]).read_text()
 cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
           .replace("@@MAGNOLIA_ROOT@@", os.environ["MAG_ROOT"])
@@ -492,15 +540,20 @@ cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
           .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"])
           .replace("@@PROJECT_PIN@@", os.environ["MAG_PIN"]))
 cfg = json.loads(cfg)
-if setup.get("main_model"):
-    cfg["model"] = setup["main_model"]
+if effective.get("main_model"):
+    cfg["model"] = effective["main_model"]
 if mem_on:
     env = cfg["mcp"]["compchem-memory"]["environment"]
-    env["MAGNOLIA_MEMORY_MODEL"] = setup["memory_model"]
-    if setup.get("memory_provider"):
-        env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
-    if (setup.get("memory_provider") == "opencode"
-            or str(setup["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
+    env["MAGNOLIA_MEMORY_MODEL"] = effective["memory_model"]
+    if effective.get("memory_provider"):
+        env["MAGNOLIA_MEMORY_PROVIDER"] = effective["memory_provider"]
+    memory_env = override.get("memory_env")
+    if isinstance(memory_env, dict):
+        for name, value in memory_env.items():
+            if isinstance(name, str) and isinstance(value, str):
+                env[name] = value
+    if (effective.get("memory_provider") == "opencode"
+            or str(effective["memory_model"]).lower().startswith(("opencode-go/", "opencode/"))):
         if os.environ.get("MAG_OC_BIN"):
             env["MAGNOLIA_OPENCODE_BIN"] = os.environ["MAG_OC_BIN"]
 
@@ -512,6 +565,33 @@ for name, server in mcp_skills.items():
         print(f"warning: mcp-skills.json cannot override template MCP server '{name}'", file=sys.stderr)
     else:
         mcp[name] = server
+
+# A project may add its own MCP servers (for example a local Thunderbird
+# bridge). Entries use the template's pre-v2 shape and are translated below
+# with everything else.
+project_mcp = override.get("mcp")
+if isinstance(project_mcp, dict):
+    mcp = cfg.setdefault("mcp", {})
+    for name, server in project_mcp.items():
+        if isinstance(name, str) and isinstance(server, dict):
+            mcp[name] = server
+        else:
+            print(f"warning: ignoring MCP server {name!r} in {op}", file=sys.stderr)
+
+# A project may also add an OpenCode provider (for example a local Strata
+# server) and compaction settings. Only that project gets them.
+project_providers = override.get("providers")
+if isinstance(project_providers, dict):
+    providers = cfg.setdefault("providers", {})
+    for name, provider in project_providers.items():
+        if isinstance(name, str) and isinstance(provider, dict):
+            providers[name] = provider
+        else:
+            print(f"warning: ignoring provider {name!r} in {op}", file=sys.stderr)
+project_compaction = override.get("compaction")
+if isinstance(project_compaction, dict):
+    compaction = cfg.setdefault("compaction", {})
+    compaction.update(project_compaction)
 
 # opencode v2 shape translation (2026-10-06, gate-1 follow-up). Applied ONLY
 # in v2 mode (--opencode-v2): the template stays the single source of truth
@@ -756,27 +836,52 @@ _save_env_key() {
 import os, pathlib
 p = pathlib.Path(os.environ["MAG_ENV_F"])
 k = os.environ["MAG_ENV_K"]
-v = os.environ["MAG_ENV_V"]
+v = os.environ["MAG_ENV_V"].strip()
+if any(c in v for c in ("\n", "\r", "\x00")):
+    raise SystemExit("refusing a key value with a newline")
 lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
 out = [ln for ln in lines if not ln.lstrip().startswith((f"{k}=", f"export {k}="))]
 safe = v.replace("\\", "\\\\").replace('"', '\\"')
 out.append(f'{k}="{safe}"')
-p.write_text("\n".join(out) + "\n", encoding="utf-8")
-os.chmod(p, 0o600)
+data = ("\n".join(out) + "\n").encode("utf-8")
+# Create with 0600 from the first byte; chmod again in case the file existed
+# with looser permissions.
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, data)
+finally:
+    os.close(fd)
 PY
 }
 
-_key_var_for_model() {
-    local m
-    m="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+_key_var_for_choice() {
+    # The API key the memory client would need for (model, explicit provider).
+    # The routing mirrors compchem_memory.llm: opencode-go/opencode never ask
+    # for a vendor key; an unresolved vendor/model goes to OpenRouter.
+    local m p
+    m="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    p="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$p" in
+        opencode|opencode-go) return 0 ;;
+        openrouter) echo "OPENROUTER_API_KEY"; return 0 ;;
+        deepseek) echo "DEEPSEEK_API_KEY"; return 0 ;;
+        anthropic) echo "ANTHROPIC_API_KEY"; return 0 ;;
+        openai) echo "OPENAI_API_KEY"; return 0 ;;
+        kimi) echo "KIMI_API_KEY"; return 0 ;;
+        mistral) echo "MISTRAL_API_KEY"; return 0 ;;
+        zai) echo "ZHIPU_API_KEY"; return 0 ;;
+    esac
     case "$m" in
-        *deepseek*) echo "DEEPSEEK_API_KEY" ;;
+        opencode-go/*|opencode/*) return 0 ;;
+        */*) echo "OPENROUTER_API_KEY" ;;
+        deepseek*) echo "DEEPSEEK_API_KEY" ;;
         *claude*|*anthropic*) echo "ANTHROPIC_API_KEY" ;;
-        *gpt*|*o1*|*o3*|*o4*|*openai*) echo "OPENAI_API_KEY" ;;
-        *kimi*|*moonshot*) echo "KIMI_API_KEY" ;;
+        gpt-*|o1*|o3*|o4*|*openai*) echo "OPENAI_API_KEY" ;;
+        k3|k3-*|kimi*|*moonshot*) echo "KIMI_API_KEY" ;;
         *mistral*) echo "MISTRAL_API_KEY" ;;
         *glm*|*zhipu*) echo "ZHIPU_API_KEY" ;;
-        *) echo "DEEPSEEK_API_KEY" ;;
+        *) return 0 ;;
     esac
 }
 
@@ -1613,6 +1718,38 @@ _browse_opencode_models() {
     done
 }
 
+# One real round-trip to prove the chosen main model works. Prints the real
+# error (token-masked) on failure and returns 1, so setup can offer a retry.
+_verify_main_model() {
+    local m="$1" out="" retry_out="" ok=0
+    echo "  verifying '$m' with one real round-trip (may take ~1 min)…"
+    if out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
+        :
+    fi
+    case "$out" in
+        *MAIN_MODEL_OK*) ok=1 ;;
+        *--standalone*)
+            # OpenCode v1 fallback (no --standalone flag).
+            retry_out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$m" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 || true)"
+            case "$retry_out" in
+                *MAIN_MODEL_OK*) ok=1 ;;
+            esac
+            ;;
+    esac
+    if [ "$ok" -eq 1 ]; then
+        return 0
+    fi
+    echo "  FAILED to verify '$m'." >&2
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" | tail -5 \
+            | sed -E 's/(sk-|key-)[A-Za-z0-9_-]+/<redacted>/g; s/Bearer[[:space:]]+[A-Za-z0-9._-]+/Bearer <redacted>/g' \
+            | sed 's/^/  | /' >&2
+    fi
+    echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
+    echo "         id must be provider/model; check credits/network." >&2
+    return 1
+}
+
 # Interactive two-step setup (step 2 can also be done later via the agent
 # + `magnolia memory set` — see rules/memory-setup.md).
 setup_run() {
@@ -1667,16 +1804,20 @@ except Exception:
     echo "Step 1 — main model (drives the agent you talk to)."
     echo "  Recommended: press Enter to use OpenCode's default (you can switch"
     echo "  anytime inside OpenCode with /models), or pick a specific model below."
-    local cur_main chosen_main ans=""
+    local cur_main chosen_main ans="" attempts=0
     cur_main="$(setup_get main_model)"
     chosen_main="$cur_main"
-    if [ -n "$step1_catalog" ]; then
-        ans="$(_browse_opencode_models "$step1_catalog" 0 "${cur_main:-OpenCode default}" "$unauth_provs" || true)"
-    else
-        echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
-        ans="$(_read_from_tty "  main model: " || true)"
-    fi
-    if [ -n "$ans" ]; then
+    while [ "$attempts" -lt 3 ]; do
+        if [ -n "$step1_catalog" ]; then
+            ans="$(_browse_opencode_models "$step1_catalog" 0 "${cur_main:-OpenCode default}" "$unauth_provs" || true)"
+        else
+            echo "  Enter an OpenCode provider/model id (or press Enter to keep ${cur_main:-OpenCode default})."
+            ans="$(_read_from_tty "  main model: " || true)"
+        fi
+        if [ -z "$ans" ]; then
+            echo "  keeping ${cur_main:-OpenCode default}."
+            break
+        fi
         case "$ans" in
             anthropic/*)
                 if [ "$has_anthropic" -eq 0 ] && [ -t 0 ]; then
@@ -1691,186 +1832,125 @@ except Exception:
                 fi
                 ;;
         esac
-        echo "  verifying '$ans' with one real round-trip (may take ~1 min)…"
-        local verify_ok=0 verify_out=""
-        if verify_out="$(_run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run --standalone -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1)"; then
-            :
-        fi
-        if printf '%s\n' "$verify_out" | grep -q MAIN_MODEL_OK; then
-            verify_ok=1
-        elif printf '%s\n' "$verify_out" | grep -q -- '--standalone'; then
-            # OpenCode v1 fallback (no --standalone flag).
-            if _run_with_timeout 180 "${OPENCODE_BIN:-opencode}" run -m "$ans" 'Reply with exactly: MAIN_MODEL_OK' 2>&1 | grep -q MAIN_MODEL_OK; then
-                verify_ok=1
-            fi
-        fi
-        if [ "$verify_ok" -eq 1 ]; then
+        if _verify_main_model "$ans"; then
             setup_set "main_model=$ans"
             chosen_main="$ans"
             echo "  OK — main model verified."
-        else
-            echo "  FAILED to verify '$ans'." >&2
-            echo "  hints: 'opencode auth login' for your provider (OpenCode vs OpenCode Go are separate);" >&2
-            echo "         id must be provider/model; check credits/network." >&2
+            break
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 3 ] || [ ! -t 0 ]; then
+            echo "  no verified main model; stopping." >&2
             exit 1
         fi
-    else
-        echo "  keeping ${cur_main:-OpenCode default}."
-    fi
+        echo "  Choose another model, or press Ctrl+C to stop." >&2
+        echo
+    done
 
     echo
-    echo "Step 2 — memory model (runs frequently in the background: distillation,"
-    echo "         handover, re-ranking)."
-    echo "  NOTE: Because it runs often in the background, a fast, inexpensive model is"
-    echo "        strongly recommended — e.g. 'opencode-go/deepseek-v4.1-flash' (OpenCode Go"
-    echo "        plan) or 'opencode/deepseek-v4.1-flash-free' — rather than an expensive"
-    echo "        flagship model."
-    echo
-    echo "  How should Magnolia run background memory?"
-    echo "    1) Use your OpenCode login (no separate API key) [recommended]"
-    echo "    2) Use a separate direct API key (fastest: DeepSeek / OpenAI / Anthropic / OpenRouter / Mistral / Kimi / Z.ai)"
-    echo "    3) Skip memory for now"
-    local mode
-    mode="$(_read_from_tty "  choice [1]: " || true)"
-    mode="${mode:-1}"
-
-    local cur_mem cur_prov mem="" mem_prov=""
+    echo "Step 2 — memory model (derived from the main model)."
+    echo "  Background memory (distillation, handover, re-ranking) uses a cheap"
+    echo "  model. The default reuses your main model when it is already a"
+    echo "  flash/mini/haiku class, otherwise it takes the same provider's cheap"
+    echo "  model. You can override it later with 'magnolia memory set <model>'."
+    local mem="" mem_prov="" derived="" cur_mem cur_prov
     cur_mem="$(setup_get memory_model)"
     cur_prov="$(setup_get memory_provider)"
-
-    case "$mode" in
-        1)
+    if [ -z "$ans" ] && [ "$(setup_get memory_enabled)" = "true" ] && [ -n "$cur_mem" ]; then
+        # The main model did not change: keep the memory model but re-verify it
+        # below. setup is often run to repair auth, and one flash probe is cheap.
+        mem="$cur_mem"
+        mem_prov="$cur_prov"
+        echo "  keeping the existing memory model: $mem${mem_prov:+ (provider: $mem_prov)}."
+    elif [ -n "$chosen_main" ]; then
+        derived="$("$PYTHON_CMD" - "$OPENCODE_DIR/scripts" "$chosen_main" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from memory_model_default import derive_memory_choice
+choice = derive_memory_choice(sys.argv[2])
+print(choice.model)
+print(choice.provider)
+PY
+)" || derived=""
+        mem="$(printf '%s\n' "$derived" | sed -n '1p')"
+        mem_prov="$(printf '%s\n' "$derived" | sed -n '2p')"
+    fi
+    if [ -z "$mem" ]; then
+        # No main model recorded: pick the best cheap OpenCode model available.
+        mem_prov="opencode"
+        local pref m
+        if [ "${#oc_models[@]}" -gt 0 ]; then
+            for pref in \
+                "opencode-go/deepseek-v4.1-flash" \
+                "opencode/deepseek-v4.1-flash-free" \
+                "opencode/deepseek-v4.1-flash"; do
+                for m in "${oc_models[@]}"; do
+                    if [ "$m" = "$pref" ]; then mem="$m"; break 2; fi
+                done
+            done
+        fi
+        if [ -z "$mem" ] && [ "${#oc_models[@]}" -gt 0 ]; then
+            for m in "${oc_models[@]}"; do
+                if _looks_cheap_model "$m"; then mem="$m"; break; fi
+            done
+        fi
+        mem="${mem:-opencode-go/deepseek-v4.1-flash}"
+    fi
+    echo "  memory model: $mem${mem_prov:+ (provider: $mem_prov)}"
+    echo "  verifying with one real call…"
+    if probe_memory "$mem" "$mem_prov"; then
+        setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+        echo "  OK — memory verified and enabled."
+    else
+        # If the user signed in to this provider through OpenCode, the CLI can
+        # run the provider's model without a separate API key.
+        local oc_fallback=""
+        if [ "$mem" = "${mem#*/}" ] && [[ "$chosen_main" == */* ]]; then
+            oc_fallback="${chosen_main%%/*}/$mem"
+        fi
+        if [ -n "$oc_fallback" ] && [ "$mem_prov" != "opencode" ] && probe_memory "$oc_fallback" "opencode"; then
+            mem="$oc_fallback"
             mem_prov="opencode"
-            # Pick the best cheap default matching whichever OpenCode provider is authenticated.
-            local def_oc=""
-            if [ -n "$cur_mem" ] && { [ "$cur_prov" = "opencode" ] || [[ "$cur_mem" == opencode-go/* ]] || [[ "$cur_mem" == opencode/* ]]; }; then
-                def_oc="$cur_mem"
-            fi
-            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
-                for pref in \
-                    "opencode-go/deepseek-v4.1-flash" \
-                    "opencode/deepseek-v4.1-flash-free" \
-                    "opencode/deepseek-v4.1-flash"; do
-                    for m in "${oc_models[@]}"; do
-                        if [ "$m" = "$pref" ]; then
-                            def_oc="$m"; break 2
-                        fi
-                    done
-                done
-            fi
-            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
-                for m in "${oc_models[@]}"; do
-                    case "$m" in
-                        opencode-go/*|opencode/*)
-                            if _looks_cheap_model "$m"; then
-                                def_oc="$m"; break
-                            fi
-                            ;;
-                    esac
-                done
-            fi
-            if [ -z "$def_oc" ] && [ "${#oc_models[@]}" -gt 0 ]; then
-                for m in "${oc_models[@]}"; do
-                    if _looks_cheap_model "$m"; then
-                        def_oc="$m"; break
-                    fi
-                done
-            fi
-            def_oc="${def_oc:-${chosen_main:-opencode-go/deepseek-v4.1-flash}}"
-            echo "  Press Enter to use [$def_oc], type 'b' to browse providers/models, or type a provider/model id."
-            ans="$(_read_from_tty "  memory model [$def_oc]: " || true)"
-            case "$ans" in
-                b|B|browse|\?)
-                    if [ "${#oc_models[@]}" -gt 0 ]; then
-                        local browsed=""
-                        browsed="$(_browse_opencode_models "$oc_catalog" 1 "$def_oc" || true)"
-                        mem="${browsed:-$def_oc}"
-                    else
-                        mem="$def_oc"
-                    fi
-                    ;;
-                *)
-                    mem="${ans:-$def_oc}"
-                    ;;
-            esac
-            if ! _looks_cheap_model "$mem"; then
-                echo "  WARNING: '$mem' does not look like a flash/mini/haiku model and may use" >&2
-                echo "           significant quota in background memory calls. Consider a cheaper" >&2
-                echo "           model such as 'opencode-go/deepseek-v4.1-flash'." >&2
-            fi
-            echo "  verifying '$mem' via OpenCode…"
-            if probe_memory "$mem" "opencode"; then
-                setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=true"
-                echo "  OK — memory verified and enabled ($mem via OpenCode)."
-            else
-                setup_set "memory_model=$mem" "memory_provider=opencode" "memory_enabled=false"
-                echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                echo "  Check 'opencode auth login' (OpenCode vs OpenCode Go are separate) or re-run 'magnolia setup'." >&2
-            fi
-            ;;
-        2)
-            echo "  Pick a direct API provider (cheap default model pre-selected):"
-            echo "    1) DeepSeek   — deepseek-flash        (DEEPSEEK_API_KEY)"
-            echo "    2) OpenAI     — gpt-4o-mini           (OPENAI_API_KEY)"
-            echo "    3) Anthropic  — claude-haiku-4-5-20251001 (ANTHROPIC_API_KEY)"
-            echo "    4) OpenRouter — deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY)"
-            echo "    5) Mistral    — mistral-small-latest  (MISTRAL_API_KEY)"
-            echo "    6) Kimi       — k3                    (KIMI_API_KEY)"
-            echo "    7) Z.ai       — glm-5.3-flash         (ZHIPU_API_KEY)"
-            local pchoice def_direct=""
-            pchoice="$(_read_from_tty "  provider [1]: " || true)"
-            case "${pchoice:-1}" in
-                1|deepseek)   mem_prov="deepseek";   def_direct="deepseek-flash" ;;
-                2|openai)     mem_prov="openai";     def_direct="gpt-4o-mini" ;;
-                3|anthropic)  mem_prov="anthropic";  def_direct="claude-haiku-4-5-20251001" ;;
-                4|openrouter) mem_prov="openrouter"; def_direct="deepseek/deepseek-v4.1-flash" ;;
-                5|mistral)    mem_prov="mistral";    def_direct="mistral-small-latest" ;;
-                6|kimi)       mem_prov="kimi";       def_direct="k3" ;;
-                7|zai)        mem_prov="zai";        def_direct="glm-5.3-flash" ;;
-                *)            mem_prov="";           def_direct="${cur_mem:-deepseek-flash}" ;;
-            esac
-            ans="$(_read_from_tty "  memory model [$def_direct]: " || true)"
-            mem="${ans:-$def_direct}"
-            echo "  verifying '$mem' with one real call…"
-            if probe_memory "$mem" "$mem_prov"; then
-                setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
-                echo "  OK — memory verified and enabled."
-            else
-                local key_var key_val=""
-                key_var="$(_key_var_for_model "$mem")"
-                if [ -t 0 ] && [ -z "${!key_var:-}" ]; then
-                    echo "  No $key_var found in your environment." >&2
-                    printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
-                    IFS= read -rs key_val || key_val=""
-                    echo >&2
-                    if [ -n "$key_val" ]; then
-                        _save_env_key "$key_var" "$key_val"
-                        export "$key_var=$key_val"
-                        echo "  re-verifying with saved $key_var…"
-                        if probe_memory "$mem" "$mem_prov"; then
-                            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
-                            echo "  OK — memory verified and enabled."
-                        else
-                            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
-                            echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                        fi
+            setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+            echo "  OK — memory verified and enabled via your OpenCode login."
+        else
+            local key_var key_val=""
+            key_var="$(_key_var_for_choice "$mem" "$mem_prov")"
+            if [ -t 0 ] && [ -n "$key_var" ] && [ -z "${!key_var:-}" ]; then
+                echo "  No $key_var found in your environment." >&2
+                printf '  Paste %s to save in %s (chmod 600), or press Enter to skip: ' "$key_var" "$MAGNOLIA_ENV_FILE" >&2
+                IFS= read -rs key_val || key_val=""
+                echo >&2
+                if [ -n "$key_val" ]; then
+                    _save_env_key "$key_var" "$key_val"
+                    export "$key_var=$key_val"
+                    echo "  re-verifying with saved $key_var…"
+                    if probe_memory "$mem" "$mem_prov"; then
+                        setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
+                        echo "  OK — memory verified and enabled."
                     else
                         setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
-                        echo "  skipped — memory left OFF (main model still works)." >&2
+                        echo "  verification FAILED — memory left OFF (main model still works)." >&2
                     fi
                 else
                     setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
-                    echo "  verification FAILED — memory left OFF (main model still works)." >&2
-                    echo "  Fix the key/model and re-run setup, or ask your agent: \"set up memory\"." >&2
+                    echo "  skipped — memory left OFF (main model still works)." >&2
                 fi
+            else
+                setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=false"
+                echo "  verification FAILED — memory left OFF (main model still works)." >&2
+                echo "  hints: 'opencode auth login' for OpenCode, or a provider API key;" >&2
+                echo "         override with 'magnolia memory set <model> [--provider P]'." >&2
             fi
-            ;;
-        *)
-            echo "  skipping memory setup — memory left OFF (main model still works)."
-            ;;
-    esac
+        fi
+    fi
 
     render_active_project
+    # Render THIS project as well. On a fresh tree .active-project is empty,
+    # so render_active_project returns early and --no-launch would leave no
+    # opencode.json for the first launch.
+    CONFIG="$PROJECT_WORKSPACE/opencode.json"
+    render_config "$PROJECT" >/dev/null
     echo
     if [ "$(setup_get memory_enabled)" = "true" ]; then
         echo "Setup complete: main model + memory model configured."
@@ -1923,10 +2003,14 @@ SETUP=0
 PROFILE=""
 PROJECT=""
 PRINT_ENV=0
+NO_LAUNCH=0
+ASSUME_YES=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --critic) CRITIC=1 ;;
         setup) SETUP=1 ;;
+        --no-launch) NO_LAUNCH=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
         --opencode-v2) export MAGNOLIA_OPENCODE_V2=1 ;;
         --print-env) PRINT_ENV=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -1955,6 +2039,13 @@ if [ -z "$PROJECT" ]; then
     echo "error: no project specified" >&2
     echo >&2
     usage >&2
+    exit 1
+fi
+
+# Same rule as magnolia-desktop: a project is one path component. Without
+# this, a typo like '..' or 'a/b' writes outside opencode_cc_mem/projects/.
+if ! printf '%s' "$PROJECT" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+    echo "error: invalid project name '$PROJECT' (expected [A-Za-z0-9][A-Za-z0-9._-]*)" >&2
     exit 1
 fi
 
@@ -2023,8 +2114,10 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
     elif command -v opencode >/dev/null 2>&1; then
         _path_oc="$(command -v opencode)"
         _path_ver="$("$_path_oc" --version 2>/dev/null | head -1 || true)"
-        case "$_path_ver" in
-            *2.*|2.*) V2_BIN="$_path_oc" ;;
+        # Match the major number only: '*2.*' also matched 1.2.x.
+        _path_major="$(printf '%s' "$_path_ver" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+        case "$_path_major" in
+            2.*) V2_BIN="$_path_oc" ;;
             *)
                 echo "error: MAGNOLIA_OPENCODE_V2=1 requires OpenCode v2, but '$_path_oc' is '${_path_ver:-unknown}'." >&2
                 echo "  install OpenCode v2, set MAGNOLIA_OPENCODE_V2_BIN, or pass MAGNOLIA_OPENCODE_V2=0 for v1." >&2
@@ -2060,23 +2153,31 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
             echo "         Your Magnolia sessions live in $OPENCODE_DB — run: magnolia service restart" >&2
         fi
     fi
-    # Per-project v2 daemon port (base 8201). The old fixed 8012 let every v2
-    # project reuse the first project's daemon env (2026-11-10 cross-project
-    # shell telemetry + session mix). MAGNOLIA_V2_PORT stays an explicit
-    # override; COMPCHEM_TOOLS_PORT from the caller is the lower-level one.
-    if [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
+    # Per-project v2 daemon port (base 8201). COMPCHEM_TOOLS_PORT is an OUTPUT
+    # of this launcher, exported into the session; an inherited value belongs to
+    # whichever project started that shell and must never be reused here
+    # (2026-12-11: rendering gui from a xiulian shell baked xiulian's port into
+    # gui's config). Explicit overrides: MAGNOLIA_TOOLS_PORT (any runtime) or
+    # MAGNOLIA_V2_PORT (v2).
+    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+    elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
         export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
-    elif [ -z "${COMPCHEM_TOOLS_PORT:-}" ]; then
+    else
         export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
     fi
 fi
 # v1: same per-project rule, with the tree-level base (master 8001,
-# non-master 8101). Keeps two projects in one tree from sharing a daemon.
-if [ -z "${COMPCHEM_TOOLS_PORT:-}" ]; then
-    _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
-    _base=8001
-    [ "$_branch" = "master" ] || _base=8101
-    export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+# non-master 8101). An inherited COMPCHEM_TOOLS_PORT is an output, not an input.
+if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
+    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+    else
+        _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
+        _base=8001
+        [ "$_branch" = "master" ] || _base=8101
+        export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+    fi
 fi
 if ! command -v "$OPENCODE_BIN" >/dev/null 2>&1 && [ ! -x "$OPENCODE_BIN" ]; then
     echo "error: opencode binary not found: $OPENCODE_BIN" >&2
@@ -2086,9 +2187,9 @@ fi
 # Two-step interactive setup (step 2 can be deferred to the agent).
 if [ "$SETUP" = "1" ]; then
     setup_run
-    if [ -z "$PROJECT" ]; then
+    if [ "$NO_LAUNCH" = "1" ]; then
         echo
-        echo "Launch a project with: magnolia <project>"
+        echo "Setup-only run: not launching. Start later with: magnolia $PROJECT"
         exit 0
     fi
     echo
