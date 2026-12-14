@@ -389,9 +389,9 @@ model_step() {
     say "  One question: the main model. The memory model is derived from it"
     say "  (cheap class reused, else the same provider's cheap model) and"
     say "  verified with one real call. Override later: magnolia memory set."
-    # The first project is this installer's job (design decision 5), so create
-    # it with the template instead of asking twice. Only the model is asked.
-    run "$OPENCODE_DIR/softwares/bin/magnolia" setup "$PROJECT" --no-launch --yes
+    # The first project is this installer's job (step 10), so create it there
+    # instead of asking twice. Only the model is asked; setup needs no project.
+    run "$OPENCODE_DIR/softwares/bin/magnolia" setup --no-launch --yes
 }
 
 node_step() {
@@ -472,6 +472,13 @@ launch() {
         allow=1
         say "  note: tree is ${branch:-not a git checkout}; launching with --allow-nonmaster."
     fi
+    # Create the first project (and render its config) without asking; setup
+    # no longer needs a project, so this is the step that makes it.
+    if [ "$DRY_RUN" = "1" ]; then
+        say "  [dry-run] $OPENCODE_DIR/softwares/bin/magnolia --yes --print-env $PROJECT >/dev/null   (creates the project)"
+    else
+        "$OPENCODE_DIR/softwares/bin/magnolia" --yes --print-env "$PROJECT" >/dev/null || true
+    fi
     if [ -n "$desktop_bin" ] && [ "$DESKTOP_APP_OK" = "1" ]; then
         if [ -n "$allow" ]; then
             run "$desktop_bin" --allow-nonmaster --repo-root "$REPO_ROOT" --project "$PROJECT"
@@ -485,9 +492,9 @@ launch() {
             say "  magnolia-desktop not found; falling back to the terminal launcher."
         fi
         if [ -n "$allow" ]; then
-            run env MAGNOLIA_ALLOW_NONMASTER=1 "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+            run env MAGNOLIA_ALLOW_NONMASTER=1 "$OPENCODE_DIR/softwares/bin/magnolia" --yes "$PROJECT"
         else
-            run "$OPENCODE_DIR/softwares/bin/magnolia" "$PROJECT"
+            run "$OPENCODE_DIR/softwares/bin/magnolia" --yes "$PROJECT"
         fi
     fi
 }
