@@ -403,11 +403,25 @@ project_step() {
     # setup no longer needs a project, so the first project is created here:
     # scaffold + render its opencode.json. Later steps (desktop configure,
     # autostart, launch) expect the workspace to exist.
+    local branch="" allow=""
+    branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [ "$branch" != "master" ]; then
+        allow=1
+        say "  note: tree is ${branch:-not a git checkout}; creating the project with MAGNOLIA_ALLOW_NONMASTER=1."
+    fi
     if [ "$DRY_RUN" = "1" ]; then
-        say "  [dry-run] $OPENCODE_DIR/softwares/bin/magnolia --yes --print-env $PROJECT >/dev/null"
+        if [ -n "$allow" ]; then
+            say "  [dry-run] env MAGNOLIA_ALLOW_NONMASTER=1 $OPENCODE_DIR/softwares/bin/magnolia --yes --print-env $PROJECT >/dev/null"
+        else
+            say "  [dry-run] $OPENCODE_DIR/softwares/bin/magnolia --yes --print-env $PROJECT >/dev/null"
+        fi
         return 0
     fi
-    run "$OPENCODE_DIR/softwares/bin/magnolia" --yes --print-env "$PROJECT" >/dev/null
+    if [ -n "$allow" ]; then
+        run env MAGNOLIA_ALLOW_NONMASTER=1 "$OPENCODE_DIR/softwares/bin/magnolia" --yes --print-env "$PROJECT" >/dev/null
+    else
+        run "$OPENCODE_DIR/softwares/bin/magnolia" --yes --print-env "$PROJECT" >/dev/null
+    fi
     say "  project ready: $PROJECT"
 }
 
@@ -458,8 +472,15 @@ desktop() {
         return 0
     fi
     step "9. Desktop plugin (build + install)"
+    local branch="" allow_flag=""
+    branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [ "$branch" != "master" ]; then
+        allow_flag="--allow-nonmaster"
+    fi
+    # allow_flag is a single fixed token or empty; word-splitting is intended.
+    # shellcheck disable=SC2086
     run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh" \
-        --repo-root "$REPO_ROOT" --project "$PROJECT"
+        --repo-root "$REPO_ROOT" --project "$PROJECT" $allow_flag
 }
 
 autostart() {
