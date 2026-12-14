@@ -2,26 +2,43 @@
 
 ## Quick start (recommended)
 
-Most users only need four commands:
+Most users need one command and at most two answers:
 
 ```bash
 git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
 cd Magnolia-AI
-./install.sh
-opencode auth login   # note: OpenCode Go (opencode-go/*) and OpenCode (opencode/*) are separate entries
+./opencode_cc_mem/softwares/bin/magnolia-install --run --project onboarding_demo
 ```
 
-Then launch and configure your first project (if you did not link `magnolia` into
-`~/.local/bin`, prefix with `./opencode_cc_mem/softwares/bin/`):
+The installer runs all steps in order:
 
-```bash
-magnolia setup onboarding_demo
-```
+1. preflight: OS, `git`, `curl`, `python3`
+2. core: repo-local `.venv`, both Magnolia packages, `magnolia` on PATH
+3. pinned OpenCode CLI 2.3.0 (download and checksum)
+4. sign-in: runs `opencode auth login` only when OpenCode has no credential or
+   environment key
+5. model choice: pick the main model; the memory model is derived and verified
+6. first project (`onboarding_demo`: `.magnolia/` structure and `GOAL.md`)
+7. Node (system Node 18+, or pinned 20.19.3)
+8. OpenCode Desktop app (Linux AppImage, macOS `.app`; on WSL, prints the Windows link)
+9. Magnolia desktop plugin (build and install)
+10. boot service (`magnolia-autostart`)
+11. first launch (OpenCode Desktop, or the terminal launcher)
 
-In Step 1 you can press Enter to keep OpenCode's default (switchable anytime with
-`/models`) or browse by provider. In Step 2, background memory runs often, so a cheap
-flash model such as `opencode-go/deepseek-v4.1-flash` is recommended (reuses your
-OpenCode login with no separate API key).
+You answer at most two prompts: the sign-in flow (step 4, only when needed) and the
+model menu (step 5). Without `--run` the script prints the plan and changes nothing.
+For containers and CI, `--no-model`, `--no-desktop-app`, `--no-autostart` and
+`--no-launch` skip the steps that need a terminal or a display. `--project` is
+optional (default `my_project`).
+
+If you did not link `magnolia` into `~/.local/bin`, prefix commands with
+`./opencode_cc_mem/softwares/bin/`.
+
+In the model menu you can press Enter to keep OpenCode's default (switchable anytime
+with `/models`) or browse by provider. Background memory runs often, so a cheap flash
+model such as `opencode-go/deepseek-v4.1-flash` is recommended (reuses your OpenCode
+login with no separate API key). Note: OpenCode Go (`opencode-go/*`) and OpenCode
+(`opencode/*`) are separate provider entries in `opencode auth login`.
 
 Run `magnolia doctor onboarding_demo` at any time to check Python packages, OpenCode
 version, memory configuration and the `compchem-tools` daemon.
