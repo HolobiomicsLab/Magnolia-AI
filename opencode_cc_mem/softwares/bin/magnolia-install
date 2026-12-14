@@ -12,12 +12,13 @@
 #   2. core:      install.sh (venv, MCP packages, magnolia on PATH)
 #   3. runtime:   pinned OpenCode v2.3.0 in an isolated directory
 #   4. signin:    opencode auth login, only when no provider is known
-#   5. model:     magnolia setup <project> --no-launch (one model question)
-#   6. node:      Node 18+ for the plugin build (system node, else pinned download)
-#   7. desktop app: OpenCode Desktop (Linux AppImage / macOS .app; WSL: check)
-#   8. desktop:   install-magnolia-desktop.sh (builds the plugin)
-#   9. autostart: magnolia-autostart install for the same repo and project
-#  10. launch:    magnolia-desktop --repo-root <repo> --project <name>
+#   5. model:     magnolia setup --no-launch (one model question, no project)
+#   6. project:   create the first project and render its opencode.json
+#   7. node:      Node 18+ for the plugin build (system node, else pinned download)
+#   8. desktop app: OpenCode Desktop (Linux AppImage / macOS .app; WSL: check)
+#   9. desktop:   install-magnolia-desktop.sh (builds the plugin)
+#  10. autostart: magnolia-autostart install for the same repo and project
+#  11. launch:    magnolia-desktop --repo-root <repo> --project <name>
 #
 # The model step comes before the boot service: a service started first
 # serves memory-off and blocks the port the first launch needs.
@@ -394,12 +395,25 @@ model_step() {
     run "$OPENCODE_DIR/softwares/bin/magnolia" setup --no-launch --yes
 }
 
+project_step() {
+    step "6. First project"
+    # setup no longer needs a project, so the first project is created here:
+    # scaffold + render its opencode.json. Later steps (desktop configure,
+    # autostart, launch) expect the workspace to exist.
+    if [ "$DRY_RUN" = "1" ]; then
+        say "  [dry-run] $OPENCODE_DIR/softwares/bin/magnolia --yes --print-env $PROJECT >/dev/null"
+        return 0
+    fi
+    run "$OPENCODE_DIR/softwares/bin/magnolia" --yes --print-env "$PROJECT" >/dev/null
+    say "  project ready: $PROJECT"
+}
+
 node_step() {
     if [ "$WITH_DESKTOP" = "0" ]; then
         say "  node: skipped (--no-desktop)"
         return 0
     fi
-    step "6. Node.js (plugin build)"
+    step "7. Node.js (plugin build)"
     if [ "$DRY_RUN" = "1" ]; then
         "$OPENCODE_DIR/softwares/bin/magnolia-node" install
         return 0
@@ -420,7 +434,7 @@ desktop_app() {
         say "  desktop app: skipped (--no-desktop-app)"
         return 0
     fi
-    step "7. OpenCode Desktop app"
+    step "8. OpenCode Desktop app"
     if [ "$DRY_RUN" = "1" ]; then
         "$OPENCODE_DIR/softwares/bin/magnolia-desktop-app" install
         return 0
@@ -440,7 +454,7 @@ desktop() {
         say "  desktop: skipped (--no-desktop)"
         return 0
     fi
-    step "8. Desktop plugin (build + install)"
+    step "9. Desktop plugin (build + install)"
     run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh" \
         --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
@@ -450,13 +464,13 @@ autostart() {
         say "  autostart: skipped (--no-autostart)"
         return 0
     fi
-    step "9. Boot service"
+    step "10. Boot service"
     run "$OPENCODE_DIR/softwares/bin/magnolia-autostart" install \
         --repo-root "$REPO_ROOT" --project "$PROJECT"
 }
 
 launch() {
-    step "10. First project"
+    step "11. First launch"
     # The desktop-app installer writes ~/.local/bin/opencode-desktop.
     case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac
     local desktop_bin=""
@@ -472,13 +486,7 @@ launch() {
         allow=1
         say "  note: tree is ${branch:-not a git checkout}; launching with --allow-nonmaster."
     fi
-    # Create the first project (and render its config) without asking; setup
-    # no longer needs a project, so this is the step that makes it.
-    if [ "$DRY_RUN" = "1" ]; then
-        say "  [dry-run] $OPENCODE_DIR/softwares/bin/magnolia --yes --print-env $PROJECT >/dev/null   (creates the project)"
-    else
-        "$OPENCODE_DIR/softwares/bin/magnolia" --yes --print-env "$PROJECT" >/dev/null || true
-    fi
+    # The project was created at step 6 (project_step).
     if [ -n "$desktop_bin" ] && [ "$DESKTOP_APP_OK" = "1" ]; then
         if [ -n "$allow" ]; then
             run "$desktop_bin" --allow-nonmaster --repo-root "$REPO_ROOT" --project "$PROJECT"
@@ -513,6 +521,7 @@ core
 runtime
 signin
 model_step
+project_step
 node_step
 desktop_app
 desktop
