@@ -230,8 +230,8 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
       await new Promise((r) => splitHealthServer.close(r));
     }
 
-    // 3) Untrusted opencode.json outside projects/ (even pointing at okPort) is ignored;
-    //    probeHealth falls back directly to codeRoot/opencode.json without touching it.
+    // 3) An untrusted opencode.json outside projects/ is ignored. With no trusted
+    //    config, the probe reports na, not a fallback to another project.
     const xdgState = join(scratch, "xdg-state");
     const badCfgDir = join(scratch, "untrusted");
     mkdirSync(badCfgDir, { recursive: true });
@@ -257,10 +257,10 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
     const raw3 = JSON.parse(run3.stdout.trim().split(/\r?\n/).pop());
     const parsed3 = parseHealthProbeStdout(run3.stdout, repo, badCfgDir);
     assert.equal(parsed3.workspaceMode, "outside");
-    assert.equal(parsed3.tools.state, "down");
-    assert.equal(raw3.configPath, join(codeRoot, "opencode.json"));
+    assert.equal(parsed3.tools.state, "na");
+    assert.equal(raw3.configPath, "");
 
-    // 4) Explicit serveConfigPath overrides stale session_dir/opencode.json under projects/.
+    // 4) The session project's opencode.json wins over the serve skeleton.
     writeFileSync(
       join(frontDir, "opencode.json"),
       JSON.stringify({
@@ -282,11 +282,11 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
     assert.equal(runOverride.exitCode, 0, runOverride.stderr);
     const rawOverride = JSON.parse(runOverride.stdout.trim().split(/\r?\n/).pop());
     const parsedOverride = parseHealthProbeStdout(runOverride.stdout, repo, frontDir);
-    assert.equal(parsedOverride.tools.state, "up");
-    assert.equal(rawOverride.configPath, serveCfg);
+    assert.equal(parsedOverride.tools.state, "down");
+    assert.equal(rawOverride.configPath, join(frontDir, "opencode.json"));
 
-    // 5) Git worktree collapsed session_dir: canonical repo root resolves to Front Desk when
-    //    serveConfigPath targets projects/front, while memory still uses MAGNOLIA_PROJECT_DIR.
+    // 5) A canonical repo-root session is outside any Magnolia project; the old
+    //    MAGNOLIA_PROJECT_DIR fallback is gone, so the workspace and memory are not guessed.
     const canonicalRepo = join(scratch, "canonical_repo");
     const wtRoot = join(scratch, "wt_front");
     const wtCodeRoot = join(wtRoot, "opencode_cc_mem");
@@ -326,9 +326,9 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
     const runCollapsed = await runCommandSpec(specCollapsed);
     assert.equal(runCollapsed.exitCode, 0, runCollapsed.stderr);
     const parsedCollapsed = parseHealthProbeStdout(runCollapsed.stdout, wtRoot, canonicalRepo);
-    assert.equal(parsedCollapsed.workspaceMode, "front");
-    assert.equal(parsedCollapsed.workspaceLabel, "Front Desk");
-    assert.equal(parsedCollapsed.memory.state, "up");
+    assert.equal(parsedCollapsed.workspaceMode, "outside");
+    assert.equal(parsedCollapsed.workspaceLabel, "Dev Mode");
+    assert.equal(parsedCollapsed.memory.state, "na");
 
     // 6) Different worktree NOT in canonical repo roots of wtRoot stays outside (Dev Mode).
     const otherWt = join(scratch, "other_worktree");
