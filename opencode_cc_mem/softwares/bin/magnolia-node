@@ -19,12 +19,31 @@ NODE_VERSION="20.19.3"
 NODE_ROOT="${MAGNOLIA_NODE_DIR:-$HOME/.local/share/magnolia-v2/node}"
 ACTION="check"
 DRY_RUN=1
+TMP_DIR=""
 
 log() { printf '[magnolia-node] %s\n' "$*" >&2; }
 die() { printf '[magnolia-node] ERROR: %s\n' "$*" >&2; exit 1; }
 
+# A RETURN trap does not fire on exit or signals; an EXIT trap always runs.
+cleanup() { [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"; return 0; }
+trap cleanup EXIT
+
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  # Print the comment header only (stop at the first non-comment line).
+  awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+validate_root() {
+  local var="$1" value="$2" trimmed
+  case "$value" in
+    /*) ;;
+    *) die "$var must be an absolute path (got: '$value')" ;;
+  esac
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    die "$var must not contain control characters"
+  fi
+  trimmed="$(printf '%s' "$value" | sed 's:/*$::')"
+  [ -n "$trimmed" ] || die "$var must not be the filesystem root"
 }
 
 while [ $# -gt 0 ]; do
@@ -39,6 +58,11 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+validate_root "MAGNOLIA_NODE_DIR" "$NODE_ROOT"
+if [[ ! "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  die "--version must be X.Y.Z (got: '$NODE_VERSION')"
+fi
 
 node_major() {
   local v
@@ -56,11 +80,6 @@ system_ok() {
   dirname "$(command -v node)"
 }
 
-is_wsl() {
-  [ -n "${WSL_DISTRO_NAME:-}" ] && return 0
-  [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v cmd.exe >/dev/null 2>&1
-}
-
 node_platform() {
   local os arch
   os="$(uname -s)"; arch="$(uname -m)"
@@ -74,7 +93,7 @@ node_platform() {
 }
 
 provision() {
-  local platform tarball dir url sum_url tmp sums expected actual
+  local platform tarball dir url sum_url sums expected actual
   platform="$(node_platform)" || die "no Node build for $(uname -s)/$(uname -m)"
   tarball="node-v${NODE_VERSION}-${platform}.tar.gz"
   url="https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"
@@ -83,11 +102,11 @@ provision() {
     log "[dry-run] download $tarball from nodejs.org, verify SHASUMS256.txt, extract under $NODE_ROOT"
     return 0
   fi
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-node.XXXXXX")"
-  trap 'rm -rf "$tmp"' RETURN
+  command -v tar >/dev/null 2>&1 || die "tar is missing"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-node.XXXXXX")"
   log "downloading $tarball ($url)"
   curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
-    -o "$tmp/$tarball" "$url" || die "download failed: $url"
+    -o "$TMP_DIR/$tarball" "$url" || die "download failed: $url"
   sums="$(curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 "$sum_url" 2>/dev/null)" || sums=""
   expected="$(printf '%s\n' "$sums" | awk -v a="$tarball" '{
       n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); sub(/\r$/,"",n)
@@ -96,17 +115,23 @@ provision() {
   case "$expected" in ""|*[!0-9a-f]*) expected="" ;; esac
   [ "${#expected}" -eq 64 ] || die "cannot read a valid SHA256 for $tarball from $sum_url"
   if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$tmp/$tarball" | awk '{print $1}')"
+    actual="$(sha256sum "$TMP_DIR/$tarball" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$TMP_DIR/$tarball" | awk '{print $1}')"
   else
-    actual="$(shasum -a 256 "$tmp/$tarball" | awk '{print $1}')"
+    die "no sha256sum or shasum; cannot verify download"
   fi
   actual="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
   [ "$actual" = "$expected" ] || die "checksum mismatch for $tarball"
   log "checksum OK"
-  mkdir -p "$NODE_ROOT"
-  tar -xzf "$tmp/$tarball" -C "$NODE_ROOT" || die "tar extraction failed"
+  # Extract inside the temp dir first; a partial extract never leaves a
+  # broken directory under NODE_ROOT.
+  tar -xzf "$TMP_DIR/$tarball" -C "$TMP_DIR" || die "tar extraction failed"
   dir="$NODE_ROOT/node-v${NODE_VERSION}-${platform}"
-  [ -x "$dir/bin/node" ] || die "extracted Node has no bin/node"
+  [ -x "$TMP_DIR/node-v${NODE_VERSION}-${platform}/bin/node" ] || die "extracted Node has no bin/node"
+  mkdir -p "$NODE_ROOT"
+  rm -rf "$dir"
+  mv "$TMP_DIR/node-v${NODE_VERSION}-${platform}" "$dir" || die "could not install Node at $dir"
   ln -sfn "$dir" "$NODE_ROOT/current"
   log "installed Node $( "$dir/bin/node" --version ) at $dir"
 }
@@ -114,7 +139,7 @@ provision() {
 case "$ACTION" in
   check)
     if bin="$(system_ok)"; then printf '%s\n' "$bin"; exit 0; fi
-    if [ -x "$NODE_ROOT/current/bin/node" ]; then printf '%s\n' "$NODE_ROOT/current/bin"; exit 0; fi
+    if [ -x "$NODE_ROOT/current/bin/node" ] && [ -x "$NODE_ROOT/current/bin/npm" ]; then printf '%s\n' "$NODE_ROOT/current/bin"; exit 0; fi
     exit 1
     ;;
   install)

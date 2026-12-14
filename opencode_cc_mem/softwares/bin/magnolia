@@ -500,7 +500,7 @@ render_config() {
     fi
     MAG_TPL="$TEMPLATE" MAG_CFG="$CONFIG" MAG_PROJ="$project" \
     MAG_ROOT="$REPO_ROOT" MAG_PY="$PYTHON_CMD" MAG_SETUP="$LLM_SETUP" \
-    MAG_PORT="${COMPCHEM_TOOLS_PORT:-$project_port}" \
+    MAG_PORT="${MAGNOLIA_TOOLS_PORT:-${MAGNOLIA_V2_PORT:-$project_port}}" \
     MAG_PIN="$([ "$project" = "${MAGNOLIA_FRONT_PROJECT:-front}" ] && echo 1 || echo 0)" \
     MAG_OC_BIN="${OPENCODE_BIN:-}" \
     "$PYTHON_CMD" - 3<<< "$mcp_skills" <<'PY'
@@ -688,10 +688,11 @@ render_active_project() {
     [ -s "$ACTIVE_PROJECT_FILE" ] || return 0
     local active
     active="$(cat "$ACTIVE_PROJECT_FILE")"
-    if [ -d "$PROJECTS_DIR/$active" ]; then
-        CONFIG="$PROJECTS_DIR/$active/opencode.json"
-        export MAGNOLIA_PROJECT_WORKSPACE=1
-    fi
+    # The active project may have been deleted; never render a missing one
+    # (with no project argument CONFIG is empty and Python would crash).
+    [ -d "$PROJECTS_DIR/$active" ] || return 0
+    CONFIG="$PROJECTS_DIR/$active/opencode.json"
+    export MAGNOLIA_PROJECT_WORKSPACE=1
     render_config "$active" >/dev/null
 }
 
@@ -2171,24 +2172,30 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
     # (2026-12-11: rendering gui from a xiulian shell baked xiulian's port into
     # gui's config). Explicit overrides: MAGNOLIA_TOOLS_PORT (any runtime) or
     # MAGNOLIA_V2_PORT (v2).
-    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
-        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
-    elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
-        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
-    else
-        export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
+    # No project (setup-only run): the port is meaningless. Never hash the empty
+    # string, which would export a stray port and leak into render_config.
+    if [ -n "$PROJECT" ]; then
+        if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+            export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+        elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
+            export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
+        else
+            export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
+        fi
     fi
 fi
 # v1: same per-project rule, with the tree-level base (master 8001,
 # non-master 8101). An inherited COMPCHEM_TOOLS_PORT is an output, not an input.
 if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
-    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
-        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
-    else
-        _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
-        _base=8001
-        [ "$_branch" = "master" ] || _base=8101
-        export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+    if [ -n "$PROJECT" ]; then
+        if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+            export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+        else
+            _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
+            _base=8001
+            [ "$_branch" = "master" ] || _base=8101
+            export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+        fi
     fi
 fi
 if ! command -v "$OPENCODE_BIN" >/dev/null 2>&1 && [ ! -x "$OPENCODE_BIN" ]; then

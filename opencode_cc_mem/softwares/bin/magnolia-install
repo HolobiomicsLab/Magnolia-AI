@@ -129,13 +129,13 @@ preflight() {
         if need "$tool"; then say "  found: $tool"; else say "  MISSING: $tool"; exit 1; fi
     done
     if need npm; then say "  found: npm"; else
-        say "  npm: not on PATH (step 6 provisions Node 18+ for the plugin build)"
+        say "  npm: not on PATH (step 7 provisions Node 18+ for the plugin build)"
     fi
     if [ "$WITH_DESKTOP" = "1" ]; then
         if command -v opencode-desktop >/dev/null 2>&1; then
             say "  found: opencode-desktop (GUI app)"
         elif [ "$WITH_DESKTOP_APP" = "1" ]; then
-            say "  opencode-desktop: not found; step 7 installs it (Linux/macOS) or checks Windows (WSL)"
+            say "  opencode-desktop: not found; step 8 installs it (Linux/macOS) or checks Windows (WSL)"
         else
             DESKTOP_APP_OK=0
             say "  MISSING: opencode-desktop (the GUI app), and --no-desktop-app was given."
@@ -393,7 +393,7 @@ model_step() {
     say "  One question: the main model. The memory model is derived from it"
     say "  (cheap class reused, else the same provider's cheap model) and"
     say "  verified with one real call. Override later: magnolia memory set."
-    # The first project is this installer's job (step 10), so create it there
+    # The first project is this installer's job (step 6), so create it there
     # instead of asking twice. Only the model is asked; setup needs no project.
     run "$OPENCODE_DIR/softwares/bin/magnolia" setup --no-launch --yes
 }
@@ -472,15 +472,13 @@ desktop() {
         return 0
     fi
     step "9. Desktop plugin (build + install)"
-    local branch="" allow_flag=""
+    local branch="" args=()
     branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    args=(--repo-root "$REPO_ROOT" --project "$PROJECT")
     if [ "$branch" != "master" ]; then
-        allow_flag="--allow-nonmaster"
+        args+=(--allow-nonmaster)
     fi
-    # allow_flag is a single fixed token or empty; word-splitting is intended.
-    # shellcheck disable=SC2086
-    run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh" \
-        --repo-root "$REPO_ROOT" --project "$PROJECT" $allow_flag
+    run bash "$OPENCODE_DIR/desktop_plugin/scripts/install-magnolia-desktop.sh" "${args[@]}"
 }
 
 autostart() {
@@ -559,7 +557,11 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 say
-say "Install complete: main model configured."
+if [ "$WITH_MODEL" = "1" ]; then
+    say "Install complete: main model configured."
+else
+    say "Install complete."
+fi
 if [ "$WITH_DESKTOP" = "1" ]; then
     say "  plugin:  built and installed"
 else

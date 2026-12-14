@@ -27,12 +27,31 @@ WRAPPER="$BIN_DIR/opencode-desktop"
 ASSET=""
 ACTION="check"
 DRY_RUN=1
+TMP_DIR=""
 
 log() { printf '[magnolia-desktop-app] %s\n' "$*"; }
 die() { printf '[magnolia-desktop-app] ERROR: %s\n' "$*" >&2; exit 1; }
 
+# A RETURN trap does not fire on exit or signals; an EXIT trap always runs.
+cleanup() { [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"; return 0; }
+trap cleanup EXIT
+
 usage() {
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  # Print the comment header only (stop at the first non-comment line).
+  awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+validate_root() {
+  local var="$1" value="$2" trimmed
+  case "$value" in
+    /*) ;;
+    *) die "$var must be an absolute path (got: '$value')" ;;
+  esac
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    die "$var must not contain control characters"
+  fi
+  trimmed="$(printf '%s' "$value" | sed 's:/*$::')"
+  [ -n "$trimmed" ] || die "$var must not be the filesystem root"
 }
 
 while [ $# -gt 0 ]; do
@@ -49,12 +68,25 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+validate_root "MAGNOLIA_DESKTOP_APP_DIR" "$APP_ROOT"
+if [[ ! "$PINNED_OPENCODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  die "--version must be X.Y.Z (got: '$PINNED_OPENCODE_VERSION')"
+fi
+if [ -n "$ASSET" ]; then
+  if [[ ! "$ASSET" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "$ASSET" == *..* ]]; then
+    die "--asset must be a plain file name (got: '$ASSET')"
+  fi
+fi
+
 is_wsl() {
   # /proc/version alone is not enough: a Docker container on WSL2 sees the
-  # host kernel ("microsoft") but has no Windows side. Require WSL_DISTRO_NAME
-  # or a usable cmd.exe.
-  [ -n "${WSL_DISTRO_NAME:-}" ] && return 0
-  [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v cmd.exe >/dev/null 2>&1
+  # host kernel ("microsoft") but has no Windows side. A real WSL kernel
+  # exposes WSL_DISTRO_NAME/WSL_INTEROP or a WSLInterop binfmt entry; do not
+  # require cmd.exe on PATH (systemd user services and appendWindowsPath=false
+  # leave it out). The Windows-only functions guard cmd.exe themselves.
+  [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ] \
+    || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] \
+    || [ -e /proc/sys/fs/binfmt_misc/WSLInterop-late ]
 }
 
 pick_asset() {
@@ -68,12 +100,6 @@ pick_asset() {
     Darwin/x86_64)             ASSET="opencode-desktop-mac-x64.app.tar.gz" ;;
     *) return 1 ;;
   esac
-}
-
-have_app() {
-  command -v opencode-desktop >/dev/null 2>&1 && return 0
-  [ -x "$WRAPPER" ] && return 0
-  return 1
 }
 
 windows_app() {
@@ -103,8 +129,10 @@ check() {
   fi
   local os arch
   os="$(uname -s)"; arch="$(uname -m)"
-  if [ "$os" = Darwin ] && [ -d "$HOME/Applications/OpenCode Desktop.app" ]; then
-    log "OpenCode Desktop app: $HOME/Applications/OpenCode Desktop.app"
+  if [ "$os" = Darwin ] && [ -x "$WRAPPER" ]; then
+    # magnolia-desktop runs the wrapper; the bundle name may differ between
+    # releases, so the wrapper is the contract.
+    log "OpenCode Desktop app: $WRAPPER"
     return 0
   fi
   if [ -x "$APP_ROOT/app/AppRun" ] && [ -x "$WRAPPER" ]; then
@@ -148,56 +176,67 @@ download_and_verify() {
 }
 
 write_wrapper() {
-  local target="$1"
+  local target="$1" escaped
   mkdir -p "$BIN_DIR"
-  cat > "$WRAPPER" <<EOF
-#!/bin/sh
-exec "$target" "\$@"
-EOF
+  # Single-quote shell escaping: the target path is data, never shell code.
+  escaped="${target//\'/\'\\\'\'}"
+  printf "#!/bin/sh\nexec '%s' \"\$@\"\n" "$escaped" > "$WRAPPER"
   chmod 0755 "$WRAPPER"
   log "wrapper: $WRAPPER -> $target"
 }
 
 install_linux() {
-  local tmp url sum_url
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-desktop-app.XXXXXX")"
-  trap 'rm -rf "$tmp"' RETURN
+  local url sum_url
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-desktop-app.XXXXXX")"
   url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/${ASSET}"
   sum_url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/SHA256SUMS"
   log "downloading $ASSET ($url)"
-  download_and_verify "$url" "$tmp/$ASSET" "$ASSET" "$sum_url" || return 1
-  chmod +x "$tmp/$ASSET"
-  ( cd "$tmp" && "./$ASSET" --appimage-extract >/dev/null 2>&1 ) || {
+  download_and_verify "$url" "$TMP_DIR/$ASSET" "$ASSET" "$sum_url" || return 1
+  chmod +x "$TMP_DIR/$ASSET"
+  ( cd "$TMP_DIR" && "./$ASSET" --appimage-extract >/dev/null 2>&1 ) || {
     log "AppImage extraction failed"
     return 1
   }
-  [ -x "$tmp/squashfs-root/AppRun" ] || { log "extracted AppImage has no AppRun"; return 1; }
+  [ -x "$TMP_DIR/squashfs-root/AppRun" ] || { log "extracted AppImage has no AppRun"; return 1; }
   mkdir -p "$APP_ROOT"
+  # Move into a sibling first (works across filesystems); replace the old app
+  # only after the new tree is fully in place.
+  rm -rf "$APP_ROOT/app.new"
+  mv "$TMP_DIR/squashfs-root" "$APP_ROOT/app.new" || { log "could not move the app into $APP_ROOT"; return 1; }
   rm -rf "$APP_ROOT/app"
-  mv "$tmp/squashfs-root" "$APP_ROOT/app"
+  mv "$APP_ROOT/app.new" "$APP_ROOT/app" || { log "could not activate $APP_ROOT/app"; return 1; }
   write_wrapper "$APP_ROOT/app/AppRun"
   log "installed OpenCode Desktop $PINNED_OPENCODE_VERSION at $APP_ROOT/app"
 }
 
 install_macos() {
-  local tmp url sum_url app bin
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-desktop-app.XXXXXX")"
-  trap 'rm -rf "$tmp"' RETURN
+  local url sum_url app dest exe bin
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-desktop-app.XXXXXX")"
   url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/${ASSET}"
   sum_url="https://github.com/anomalyco/opencode/releases/download/v${PINNED_OPENCODE_VERSION}/SHA256SUMS"
   log "downloading $ASSET ($url)"
-  download_and_verify "$url" "$tmp/$ASSET" "$ASSET" "$sum_url" || return 1
-  tar -xzf "$tmp/$ASSET" -C "$tmp" || { log "tar extraction failed"; return 1; }
-  app="$(find "$tmp" -maxdepth 2 -name '*.app' -type d | head -1)"
+  download_and_verify "$url" "$TMP_DIR/$ASSET" "$ASSET" "$sum_url" || return 1
+  command -v tar >/dev/null 2>&1 || { log "tar is missing"; return 1; }
+  tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR" || { log "tar extraction failed"; return 1; }
+  # Read all lines: an early-exit filter (head) can SIGPIPE find under pipefail.
+  app="$(find "$TMP_DIR" -maxdepth 2 -name '*.app' -type d 2>/dev/null | awk 'NR==1{print}')"
   [ -n "$app" ] || { log "no .app bundle inside $ASSET"; return 1; }
+  dest="$HOME/Applications/$(basename "$app")"
   mkdir -p "$HOME/Applications"
-  rm -rf "$HOME/Applications/$(basename "$app")"
-  mv "$app" "$HOME/Applications/$(basename "$app")"
-  xattr -dr com.apple.quarantine "$HOME/Applications/$(basename "$app")" 2>/dev/null || true
-  bin="$(find "$HOME/Applications/$(basename "$app")/Contents/MacOS" -maxdepth 1 -type f -perm -u+x | head -1)"
+  rm -rf "$dest"
+  mv "$app" "$dest" || { log "could not move the app into $HOME/Applications"; return 1; }
+  xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+  # The launcher is the bundle's declared CFBundleExecutable; fall back to
+  # the first executable file in Contents/MacOS when plutil is unavailable.
+  exe="$(plutil -extract CFBundleExecutable raw "$dest/Contents/Info.plist" 2>/dev/null || true)"
+  if [ -n "$exe" ] && [ -x "$dest/Contents/MacOS/$exe" ]; then
+    bin="$dest/Contents/MacOS/$exe"
+  else
+    bin="$(find "$dest/Contents/MacOS" -maxdepth 1 -type f -perm -u+x 2>/dev/null | awk 'NR==1{print}')"
+  fi
   [ -n "$bin" ] || { log "no executable in the .app bundle"; return 1; }
   write_wrapper "$bin"
-  log "installed OpenCode Desktop $PINNED_OPENCODE_VERSION at $HOME/Applications/$(basename "$app")"
+  log "installed OpenCode Desktop $PINNED_OPENCODE_VERSION at $dest"
 }
 
 case "$ACTION" in
