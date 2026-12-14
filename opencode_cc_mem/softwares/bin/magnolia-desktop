@@ -420,7 +420,9 @@ resolve_mode() {
     echo "$MODE"
     return
   fi
-  if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+  # Require a real WSL signal: a Docker container on WSL2 also sees the host
+  # kernel ("microsoft") in /proc/version but has no Windows side.
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || { [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v cmd.exe >/dev/null 2>&1; }; then
     echo "serve"
     return
   fi

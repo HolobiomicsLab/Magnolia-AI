@@ -101,7 +101,7 @@ done
 
 OS="$(uname -s)"
 IS_WSL=0
-if [ "$OS" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null; then
+if [ "$OS" = "Linux" ] && { [ -n "${WSL_DISTRO_NAME:-}" ] || { [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v cmd.exe >/dev/null 2>&1; }; }; then
   IS_WSL=1
 fi
 

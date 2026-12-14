@@ -50,7 +50,11 @@ while [ $# -gt 0 ]; do
 done
 
 is_wsl() {
-  [ "$(uname -s)" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null
+  # /proc/version alone is not enough: a Docker container on WSL2 sees the
+  # host kernel ("microsoft") but has no Windows side. Require WSL_DISTRO_NAME
+  # or a usable cmd.exe.
+  [ -n "${WSL_DISTRO_NAME:-}" ] && return 0
+  [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v cmd.exe >/dev/null 2>&1
 }
 
 pick_asset() {
