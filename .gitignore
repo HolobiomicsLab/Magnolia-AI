@@ -35,6 +35,8 @@ opencode_cc_mem/softwares/bin/*
 !opencode_cc_mem/softwares/bin/magnolia-change-executors
 !opencode_cc_mem/softwares/bin/magnolia-autostart
 !opencode_cc_mem/softwares/bin/magnolia-install
+!opencode_cc_mem/softwares/bin/magnolia-desktop-app
+!opencode_cc_mem/softwares/bin/magnolia-node
 !opencode_cc_mem/softwares/bin/mailctl
 !opencode_cc_mem/softwares/bin/thunderbird-bridge
 !opencode_cc_mem/softwares/bin/tests/

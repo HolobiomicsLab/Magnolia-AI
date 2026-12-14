@@ -157,7 +157,8 @@ And the launchers:
 
 | Command | Function |
 |---|---|
-| `magnolia setup <project>` | Configure and verify the main and memory models |
+| `magnolia-install [--run] [--project NAME]` | One-stop install: core, OpenCode CLI, sign-in, models, first project, Node, Desktop app, plugin, boot service |
+| `magnolia setup [<project>]` | Configure and verify the main and memory models (the project is optional) |
 | `magnolia <project>` | Start a session; also starts the tools daemon |
 | `magnolia --critic <project>` | The same, with the flag-only claim critic enabled |
 | `magnolia memory set <model> [--provider P]` / `magnolia memory status` | Manage the memory model |

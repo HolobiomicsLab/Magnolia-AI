@@ -122,6 +122,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# The desktop-app installer writes ~/.local/bin/opencode-desktop.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac
+
 if [ -z "$PROJECT" ] || [ "$PROJECT" = "." ] || [ "$PROJECT" = ".." ] || ! [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   die "invalid project name '$PROJECT' (expected [A-Za-z0-9][A-Za-z0-9._-]*)"
 fi
@@ -417,7 +420,13 @@ resolve_mode() {
     echo "$MODE"
     return
   fi
-  if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+  # Require a real WSL signal: a Docker container on WSL2 also sees the host
+  # kernel ("microsoft") in /proc/version but has no Windows side. Do not
+  # require cmd.exe on PATH (systemd user services and appendWindowsPath=false
+  # leave it out).
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ] \
+    || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] \
+    || [ -e /proc/sys/fs/binfmt_misc/WSLInterop-late ]; then
     echo "serve"
     return
   fi

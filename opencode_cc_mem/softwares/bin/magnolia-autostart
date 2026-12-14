@@ -101,7 +101,11 @@ done
 
 OS="$(uname -s)"
 IS_WSL=0
-if [ "$OS" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null; then
+# Real WSL signal only: a Docker container on WSL2 sees the host kernel in
+# /proc/version but has no Windows side. Do not require cmd.exe on PATH.
+if [ "$OS" = "Linux" ] && { [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ] \
+  || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] \
+  || [ -e /proc/sys/fs/binfmt_misc/WSLInterop-late ]; }; then
   IS_WSL=1
 fi
 

@@ -286,22 +286,31 @@ documented in [`docs/memory.md`](docs/memory.md).
 
 ## Installation
 
-Requires **Python 3.11+**, **Git**, **curl** and **[OpenCode](https://opencode.ai/docs/#install)**
-(`npm install -g opencode-ai`). Linux is the reference environment; macOS is supported
-via automatic Python fallbacks in the launcher and tools daemon. Scientific software
-(HADDOCK3, GROMACS, ORCA, gnina, etc.) is installed separately.
+Requires **Python 3.11+**, **Git** and **curl**. Linux (including WSL) and macOS are
+supported. Scientific software (HADDOCK3, GROMACS, ORCA, gnina, etc.) is installed
+separately.
 
 ```bash
 git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
 cd Magnolia-AI
-./install.sh
+./opencode_cc_mem/softwares/bin/magnolia-install --run --project my_project
 ```
 
-`./install.sh` checks your prerequisites, creates a repo-local `.venv`, installs both
-Magnolia packages (`compchem-tools` and `compchem-memory`), verifies imports, and offers
-to link `magnolia` into `~/.local/bin` so you can launch it from anywhere. For manual
-installation steps, pinned OpenCode archives or non-OpenCode clients, see the
-**[onboarding guide](docs/getting-started.md)**.
+The one-stop installer runs all steps in order: preflight; core (`.venv`, both
+Magnolia packages, `magnolia` on PATH); pinned OpenCode CLI 2.3.0; sign-in; model
+choice; first project; Node; OpenCode Desktop app; Magnolia desktop plugin; boot
+service; first launch. You answer at most two prompts: the sign-in flow (only when
+OpenCode has no credential or environment key) and the model menu. `--project` is
+optional (default `my_project`). Without `--run` the script prints the plan and
+changes nothing. `--no-model`, `--no-desktop-app`, `--no-desktop`, `--no-autostart`
+and `--no-launch` skip optional steps for containers and CI. On WSL, step 8 prints
+the Windows OpenCode Desktop download link; install that app on the Windows side.
+
+`./install.sh` is the core step alone: it checks your prerequisites, creates a
+repo-local `.venv`, installs `compchem-tools` and `compchem-memory`, verifies imports,
+and offers to link `magnolia` into `~/.local/bin`. Use it for a core-only install or
+a manual setup. For manual installation steps, pinned OpenCode archives or
+non-OpenCode clients, see the **[onboarding guide](docs/getting-started.md)**.
 
 ---
 
@@ -311,15 +320,21 @@ Always start sessions through `magnolia` rather than running `opencode` directly
 `magnolia` renders the per-project configuration, writes the active-project markers used
 by plugins, and starts the per-project `compchem-tools` MCP daemon automatically.
 
+The one-stop installer already signed you in, configured the models and created the
+project. On later sessions, reopen the project directly:
+
+```bash
+magnolia my_project
+```
+
+If you installed with `./install.sh` alone, do the first two steps once by hand:
+
 ```bash
 # 1. Sign in to your AI provider once
 opencode auth login
 
 # 2. Configure your models and open your first project
 magnolia setup my_project
-
-# 3. On later sessions, reopen the project directly
-magnolia my_project
 ```
 
 *(If you did not link `magnolia` into `~/.local/bin`, run `./opencode_cc_mem/softwares/bin/magnolia`.)*

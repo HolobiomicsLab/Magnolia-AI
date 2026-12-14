@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Ensure a Node.js (>= 18) with npm is available for the Magnolia plugin build.
+#
+# If the system already has node >= 18 and npm, use it. Otherwise download a
+# pinned Node into ~/.local/share/magnolia-v2/node and print the bin directory
+# that callers should prepend to PATH.
+#
+# Usage:
+#   magnolia-node check            # print the bin dir, fail if none
+#   magnolia-node install          # print the plan (dry run)
+#   magnolia-node install --run    # download and extract if needed
+# Options:
+#   --version X.Y.Z   Node version to provision (default: 20.19.3)
+#   -h, --help
+
+set -euo pipefail
+
+NODE_VERSION="20.19.3"
+NODE_ROOT="${MAGNOLIA_NODE_DIR:-$HOME/.local/share/magnolia-v2/node}"
+ACTION="check"
+DRY_RUN=1
+TMP_DIR=""
+
+log() { printf '[magnolia-node] %s\n' "$*" >&2; }
+die() { printf '[magnolia-node] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# A RETURN trap does not fire on exit or signals; an EXIT trap always runs.
+cleanup() { [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"; return 0; }
+trap cleanup EXIT
+
+usage() {
+  # Print the comment header only (stop at the first non-comment line).
+  awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+validate_root() {
+  local var="$1" value="$2" trimmed
+  case "$value" in
+    /*) ;;
+    *) die "$var must be an absolute path (got: '$value')" ;;
+  esac
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    die "$var must not contain control characters"
+  fi
+  trimmed="$(printf '%s' "$value" | sed 's:/*$::')"
+  [ -n "$trimmed" ] || die "$var must not be the filesystem root"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    check)   ACTION="check" ;;
+    install) ACTION="install" ;;
+    --run)   DRY_RUN=0 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --version) shift; [ $# -gt 0 ] || die "--version needs a value"; NODE_VERSION="$1" ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+validate_root "MAGNOLIA_NODE_DIR" "$NODE_ROOT"
+if [[ ! "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  die "--version must be X.Y.Z (got: '$NODE_VERSION')"
+fi
+
+node_major() {
+  local v
+  v="$("$1" --version 2>/dev/null | head -1 | sed 's/^v//')" || return 1
+  printf '%s\n' "${v%%.*}"
+}
+
+system_ok() {
+  command -v node >/dev/null 2>&1 || return 1
+  command -v npm >/dev/null 2>&1 || return 1
+  local major
+  major="$(node_major "$(command -v node)" || echo 0)"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -ge 18 ] || return 1
+  dirname "$(command -v node)"
+}
+
+node_platform() {
+  local os arch
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "$os/$arch" in
+    Linux/x86_64)              echo "linux-x64" ;;
+    Linux/aarch64|Linux/arm64) echo "linux-arm64" ;;
+    Darwin/x86_64)             echo "darwin-x64" ;;
+    Darwin/arm64)              echo "darwin-arm64" ;;
+    *) return 1 ;;
+  esac
+}
+
+provision() {
+  local platform tarball dir url sum_url sums expected actual
+  platform="$(node_platform)" || die "no Node build for $(uname -s)/$(uname -m)"
+  tarball="node-v${NODE_VERSION}-${platform}.tar.gz"
+  url="https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"
+  sum_url="https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[dry-run] download $tarball from nodejs.org, verify SHASUMS256.txt, extract under $NODE_ROOT"
+    return 0
+  fi
+  command -v tar >/dev/null 2>&1 || die "tar is missing"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-node.XXXXXX")"
+  log "downloading $tarball ($url)"
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
+    -o "$TMP_DIR/$tarball" "$url" || die "download failed: $url"
+  sums="$(curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 "$sum_url" 2>/dev/null)" || sums=""
+  expected="$(printf '%s\n' "$sums" | awk -v a="$tarball" '{
+      n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); sub(/\r$/,"",n)
+      if (n == a) { print tolower($1); exit }
+    }')"
+  case "$expected" in ""|*[!0-9a-f]*) expected="" ;; esac
+  [ "${#expected}" -eq 64 ] || die "cannot read a valid SHA256 for $tarball from $sum_url"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$TMP_DIR/$tarball" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$TMP_DIR/$tarball" | awk '{print $1}')"
+  else
+    die "no sha256sum or shasum; cannot verify download"
+  fi
+  actual="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
+  [ "$actual" = "$expected" ] || die "checksum mismatch for $tarball"
+  log "checksum OK"
+  # Extract inside the temp dir first; a partial extract never leaves a
+  # broken directory under NODE_ROOT.
+  tar -xzf "$TMP_DIR/$tarball" -C "$TMP_DIR" || die "tar extraction failed"
+  dir="$NODE_ROOT/node-v${NODE_VERSION}-${platform}"
+  [ -x "$TMP_DIR/node-v${NODE_VERSION}-${platform}/bin/node" ] || die "extracted Node has no bin/node"
+  mkdir -p "$NODE_ROOT"
+  rm -rf "$dir"
+  mv "$TMP_DIR/node-v${NODE_VERSION}-${platform}" "$dir" || die "could not install Node at $dir"
+  ln -sfn "$dir" "$NODE_ROOT/current"
+  log "installed Node $( "$dir/bin/node" --version ) at $dir"
+}
+
+case "$ACTION" in
+  check)
+    if bin="$(system_ok)"; then printf '%s\n' "$bin"; exit 0; fi
+    if [ -x "$NODE_ROOT/current/bin/node" ] && [ -x "$NODE_ROOT/current/bin/npm" ]; then printf '%s\n' "$NODE_ROOT/current/bin"; exit 0; fi
+    exit 1
+    ;;
+  install)
+    if bin="$(system_ok)"; then printf '%s\n' "$bin"; exit 0; fi
+    if [ -x "$NODE_ROOT/current/bin/node" ] && [ -x "$NODE_ROOT/current/bin/npm" ]; then
+      printf '%s\n' "$NODE_ROOT/current/bin"; exit 0
+    fi
+    provision
+    if [ "$DRY_RUN" = "1" ]; then printf '%s\n' "$NODE_ROOT/current/bin"; exit 0; fi
+    [ -x "$NODE_ROOT/current/bin/node" ] || die "provisioned node not found"
+    printf '%s\n' "$NODE_ROOT/current/bin"
+    ;;
+esac

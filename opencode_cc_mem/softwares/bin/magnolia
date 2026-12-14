@@ -105,7 +105,8 @@ MAGNOLIA_SUBDIRS=(entries staging runs sessions queue archive backups session-no
 
 usage() {
     cat <<EOF
-Usage: magnolia [--profile NAME] [setup] [--critic] <project>
+Usage: magnolia [--profile NAME] [setup] [--critic] [<project>]
+       magnolia setup [--no-launch]      set the models only; no project needed
        magnolia doctor [project]
        magnolia service [status|restart|start|stop]
        magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]
@@ -123,7 +124,8 @@ Setup (two-step, run once):
                    start opencode and tell the agent "set up memory" (see
                    rules/memory-setup.md). Choices persist in
                    .magnolia/llm-setup.json and are re-injected into
-                   opencode.json on every launch.
+                   opencode.json on every launch. The project argument is
+                   optional: without it, setup writes the model choices only.
   --no-launch      With setup: stop when setup finishes; do not open the
                    project. Used by the one-stop installer.
   --yes            With setup: create a missing project without asking and
@@ -498,7 +500,7 @@ render_config() {
     fi
     MAG_TPL="$TEMPLATE" MAG_CFG="$CONFIG" MAG_PROJ="$project" \
     MAG_ROOT="$REPO_ROOT" MAG_PY="$PYTHON_CMD" MAG_SETUP="$LLM_SETUP" \
-    MAG_PORT="${COMPCHEM_TOOLS_PORT:-$project_port}" \
+    MAG_PORT="${MAGNOLIA_TOOLS_PORT:-${MAGNOLIA_V2_PORT:-$project_port}}" \
     MAG_PIN="$([ "$project" = "${MAGNOLIA_FRONT_PROJECT:-front}" ] && echo 1 || echo 0)" \
     MAG_OC_BIN="${OPENCODE_BIN:-}" \
     "$PYTHON_CMD" - 3<<< "$mcp_skills" <<'PY'
@@ -686,10 +688,11 @@ render_active_project() {
     [ -s "$ACTIVE_PROJECT_FILE" ] || return 0
     local active
     active="$(cat "$ACTIVE_PROJECT_FILE")"
-    if [ -d "$PROJECTS_DIR/$active" ]; then
-        CONFIG="$PROJECTS_DIR/$active/opencode.json"
-        export MAGNOLIA_PROJECT_WORKSPACE=1
-    fi
+    # The active project may have been deleted; never render a missing one
+    # (with no project argument CONFIG is empty and Python would crash).
+    [ -d "$PROJECTS_DIR/$active" ] || return 0
+    CONFIG="$PROJECTS_DIR/$active/opencode.json"
+    export MAGNOLIA_PROJECT_WORKSPACE=1
     render_config "$active" >/dev/null
 }
 
@@ -1948,9 +1951,12 @@ PY
     render_active_project
     # Render THIS project as well. On a fresh tree .active-project is empty,
     # so render_active_project returns early and --no-launch would leave no
-    # opencode.json for the first launch.
-    CONFIG="$PROJECT_WORKSPACE/opencode.json"
-    render_config "$PROJECT" >/dev/null
+    # opencode.json for the first launch. With no project argument (setup
+    # alone) there is nothing to render; the model choice is global.
+    if [ -n "$PROJECT" ]; then
+        CONFIG="$PROJECT_WORKSPACE/opencode.json"
+        render_config "$PROJECT" >/dev/null
+    fi
     echo
     if [ "$(setup_get memory_enabled)" = "true" ]; then
         echo "Setup complete: main model + memory model configured."
@@ -2035,7 +2041,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-if [ -z "$PROJECT" ]; then
+if [ -z "$PROJECT" ] && [ "$SETUP" != "1" ]; then
     echo "error: no project specified" >&2
     echo >&2
     usage >&2
@@ -2044,7 +2050,7 @@ fi
 
 # Same rule as magnolia-desktop: a project is one path component. Without
 # this, a typo like '..' or 'a/b' writes outside opencode_cc_mem/projects/.
-if [[ ! "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+if [ -n "$PROJECT" ] && [[ ! "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     echo "error: invalid project name '$PROJECT' (expected [A-Za-z0-9][A-Za-z0-9._-]*)" >&2
     exit 1
 fi
@@ -2065,7 +2071,7 @@ fi
 # The front session gets a home project without a prompt. It is not a lane:
 # there is no agent.json, so no mailbox lane and no always-on loop starts for it.
 FRONT_PROJECT="${MAGNOLIA_FRONT_PROJECT:-front}"
-if [ "$PROJECT" = "$FRONT_PROJECT" ] && [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
+if [ -n "$PROJECT" ] && [ "$PROJECT" = "$FRONT_PROJECT" ] && [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
     create_project_structure "$PROJECT"
     if [ -f "$OPENCODE_DIR/router_runner/assets/front-GOAL.md" ]; then
         cp "$OPENCODE_DIR/router_runner/assets/front-GOAL.md" "$PROJECTS_DIR/$PROJECT/GOAL.md"
@@ -2075,7 +2081,7 @@ if [ "$PROJECT" = "$FRONT_PROJECT" ] && [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
     echo "note: created the front home project at $PROJECTS_DIR/$PROJECT" >&2
 fi
 
-if [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
+if [ -n "$PROJECT" ] && [ ! -d "$PROJECTS_DIR/$PROJECT" ]; then
     prompt_create_project "$PROJECT"
 fi
 
@@ -2084,9 +2090,16 @@ fi
 # projects inside opencode_cc_mem/ the ancestor .opencode and AGENTS.md are
 # discovered; external stores get explicit compatibility links.
 export MAGNOLIA_PROJECT_WORKSPACE=1
-PROJECT_WORKSPACE="$PROJECTS_DIR/$PROJECT"
-CONFIG="$PROJECT_WORKSPACE/opencode.json"
-ensure_workspace_links "$PROJECT_WORKSPACE" "$OPENCODE_DIR"
+if [ -n "$PROJECT" ]; then
+    PROJECT_WORKSPACE="$PROJECTS_DIR/$PROJECT"
+    CONFIG="$PROJECT_WORKSPACE/opencode.json"
+    ensure_workspace_links "$PROJECT_WORKSPACE" "$OPENCODE_DIR"
+else
+    # `magnolia setup` with no project: the model choice is global, no
+    # workspace or config is rendered.
+    PROJECT_WORKSPACE=""
+    CONFIG=""
+fi
 
 if [ ! -f "$TEMPLATE" ]; then
     echo "error: template missing at $TEMPLATE" >&2
@@ -2159,24 +2172,30 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
     # (2026-12-11: rendering gui from a xiulian shell baked xiulian's port into
     # gui's config). Explicit overrides: MAGNOLIA_TOOLS_PORT (any runtime) or
     # MAGNOLIA_V2_PORT (v2).
-    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
-        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
-    elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
-        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
-    else
-        export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
+    # No project (setup-only run): the port is meaningless. Never hash the empty
+    # string, which would export a stray port and leak into render_config.
+    if [ -n "$PROJECT" ]; then
+        if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+            export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+        elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
+            export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
+        else
+            export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
+        fi
     fi
 fi
 # v1: same per-project rule, with the tree-level base (master 8001,
 # non-master 8101). An inherited COMPCHEM_TOOLS_PORT is an output, not an input.
 if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
-    if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
-        export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
-    else
-        _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
-        _base=8001
-        [ "$_branch" = "master" ] || _base=8101
-        export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+    if [ -n "$PROJECT" ]; then
+        if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+            export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+        else
+            _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
+            _base=8001
+            [ "$_branch" = "master" ] || _base=8101
+            export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+        fi
     fi
 fi
 if ! command -v "$OPENCODE_BIN" >/dev/null 2>&1 && [ ! -x "$OPENCODE_BIN" ]; then
@@ -2187,9 +2206,13 @@ fi
 # Two-step interactive setup (step 2 can be deferred to the agent).
 if [ "$SETUP" = "1" ]; then
     setup_run
-    if [ "$NO_LAUNCH" = "1" ]; then
+    if [ "$NO_LAUNCH" = "1" ] || [ -z "$PROJECT" ]; then
         echo
-        echo "Setup-only run: not launching. Start later with: magnolia $PROJECT"
+        if [ -n "$PROJECT" ]; then
+            echo "Setup-only run: not launching. Start later with: magnolia $PROJECT"
+        else
+            echo "Setup-only run: not launching. Start a project later with: magnolia <project>"
+        fi
         exit 0
     fi
     echo

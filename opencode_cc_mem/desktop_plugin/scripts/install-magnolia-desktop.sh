@@ -88,7 +88,13 @@ warn() { printf '\033[33m[magnolia-install]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31m[magnolia-install] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 is_wsl() {
-  [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null
+  # Real WSL signal only: a Docker container on WSL2 sees the host kernel
+  # ("microsoft") in /proc/version but has no Windows side. Do not require
+  # cmd.exe on PATH (systemd user services and appendWindowsPath=false leave
+  # it out); the Windows-only branches guard cmd.exe themselves.
+  [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ] \
+    || [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] \
+    || [ -e /proc/sys/fs/binfmt_misc/WSLInterop-late ]
 }
 
 while [ $# -gt 0 ]; do
