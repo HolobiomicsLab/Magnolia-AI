@@ -1,9 +1,10 @@
 ---
 name: mail
 description: Search, read, triage and draft replies in the user's Thunderbird accounts with the Thunderbird MCP tools. Draft only; never send, delete, forward, move or archive. Use when the user asks to check, handle, triage, summarize or reply to mail.
-version: 2.0
-last_verified: 2026-12-10
-tags: [mail, thunderbird, mcp, draft, privacy]
+metadata:
+  version: "2.0"
+  last_verified: "2026-12-10"
+  tags: "[mail, thunderbird, mcp, draft, privacy]"
 ---
 
 # Mail handling
