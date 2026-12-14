@@ -169,6 +169,30 @@ Phases:
 - **Ownership.** Review bug 3 (health) is gui's; bugs 1, 2 and 4 are launcher
   work. The two `.opencode/plugins` path bugs are core plugin work.
 
+## Tools contract with bots (2026-12-14)
+
+Every client — the desktop server, a headless `--standalone run`, a CLI —
+reaches `compchem-tools` the same way:
+
+- one daemon per tree, one port (e.g. 8201);
+- URL `http://127.0.0.1:<port>/mcp`;
+- header `X-Magnolia-Project-Dir: <absolute canonical project directory>`;
+- fallback route `/p/<name>/mcp` for clients without header support;
+- health `GET /p/<name>/health`, 200 only when the project is bound and its
+  `.magnolia` exists;
+- the daemon canonicalises the path, requires it under
+  `<tree>/opencode_cc_mem/projects/`, and confines every `project_dir`
+  argument to the bound project.
+
+The memory MCP is unchanged: local, one per location, pinned by that
+location's `opencode.json`.
+
+The read-only policy (`MAGNOLIA_MEMORY_READONLY=1`) is **per run, not per
+project**. It stays in the parent environment of a `--standalone` run. It must
+not go into the location config, or interactive sessions in the same project
+would also lose the write tools. If a lane ever runs on the shared server, use
+a per-run `OPENCODE_CONFIG` overlay for the environment value.
+
 ## How to try it
 
 ```bash
