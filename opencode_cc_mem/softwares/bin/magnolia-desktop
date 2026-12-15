@@ -350,7 +350,7 @@ stop_stack() {
   if [ "$SKIP_DAEMONS" = "1" ]; then
     log "stopping Magnolia Desktop serve on :$PORT (daemons skipped)…"
   else
-    log "stopping Magnolia Desktop serve on :$PORT and tools daemon on :$COMPCHEM_TOOLS_PORT…"
+    log "stopping Magnolia Desktop serve on :$PORT and tools daemon on :${COMPCHEM_TOOLS_PORT}…"
   fi
   kill_tracked_or_opencode_port TERM "$PORT"
   local waited=0
@@ -866,7 +866,7 @@ listeners="$(port_pids "$PORT" | tr '\n' ' ')"
 listeners="${listeners% }"
 if [ -n "$listeners" ]; then
   if [ "$REPLACE_PORT" = "1" ]; then
-    log "replacing existing listener on :$PORT…"
+    log "replacing existing listener on :${PORT}…"
     kill_tracked_or_opencode_port TERM "$PORT"
     sleep 1
     kill_tracked_or_opencode_port KILL "$PORT"

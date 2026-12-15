@@ -221,7 +221,7 @@ runtime() {
     fi
 
     RUNTIME_TMP="$(mktemp -d "${TMPDIR:-/tmp}/magnolia-opencode.XXXXXX")"
-    say "  downloading $OPENCODE_ASSET…"
+    say "  downloading ${OPENCODE_ASSET}…"
     if ! curl -fL --retry 3 --connect-timeout 20 \
             -o "$RUNTIME_TMP/$OPENCODE_ASSET" \
             "$OPENCODE_RELEASE/$OPENCODE_ASSET"; then
