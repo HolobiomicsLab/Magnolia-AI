@@ -159,7 +159,7 @@ finish() {
 one_stop=opencode_cc_mem/softwares/bin/magnolia-install
 pinned_opencode="$HOME/.local/share/magnolia-v2/bin/opencode"
 
-informational_plan_changes_nothing() {
+plan_changes_nothing() {
     succeeded && grep -qF 'Dry run complete. Nothing changed.' "$step_log" &&
         [[ ! -e .venv && ! -e $pinned_opencode && ! -e opencode_cc_mem/projects/ci_demo ]] &&
         [[ -z $(git status --porcelain) ]]
@@ -178,8 +178,7 @@ informational_plugin_built() {
 if [[ $mode == one-stop ]]; then
     # The flags the README gives for containers and CI: no model question, no GUI, no service.
     container_flags=(--project ci_demo --no-model --no-desktop-app --no-desktop --no-autostart --no-launch)
-    run_step 'Print the one-stop plan (informational)' informational_plan_changes_nothing \
-        "$one_stop" --project ci_demo
+    run_step 'Print the one-stop plan' plan_changes_nothing "$one_stop" --project ci_demo
     run_step 'One-stop install' one_stop_complete "$one_stop" --run "${container_flags[@]}"
     run_step 'Find linked launcher in a new login shell' succeeded bash -lc "$find_launcher"
     run_step 'Doctor after the one-stop install' doctor_after_opencode bash -lc 'magnolia doctor ci_demo'
