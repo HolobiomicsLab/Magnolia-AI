@@ -5,6 +5,10 @@ Keep Unreleased empty until there is a user-facing change to add as a bullet.
 
 ## Unreleased
 
+### Added
+
+- `magnolia --version` prints the Magnolia version, read from the `VERSION` file at the repository root.
+
 ## 2.2.0 - 2026-12-16
 
 First numbered release since the tag `magnolia-v2.1.0-collegium` (13 November 2026).

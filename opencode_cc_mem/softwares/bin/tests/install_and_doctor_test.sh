@@ -409,10 +409,38 @@ EOF
     rm -rf "$root" "$fake_home" "$stub_dir"
 }
 
+test_version_reads_the_root_file() {
+    local want out rc scratch
+    want="magnolia $(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+    out="$("$LAUNCHER" --version 2>&1)"
+    rc=$?
+    assert_eq "$rc" "0" "magnolia_version_exit_0"
+    assert_eq "$out" "$want" "magnolia_version_prints_the_root_file"
+
+    # As installed: a symlink in another directory still finds the repository.
+    scratch="$(mktemp -d)"
+    ln -s "$LAUNCHER" "$scratch/magnolia"
+    out="$("$scratch/magnolia" --version 2>&1)"
+    assert_eq "$out" "$want" "magnolia_version_through_a_symlink"
+
+    # A tree without the VERSION file says so and fails: no second copy to fall back on.
+    mkdir -p "$scratch/tree/opencode_cc_mem/softwares/bin"
+    cp "$LAUNCHER" "$scratch/tree/opencode_cc_mem/softwares/bin/magnolia"
+    out="$(HOME="$scratch" "$scratch/tree/opencode_cc_mem/softwares/bin/magnolia" --version 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "VERSION"; then
+        pass "magnolia_version_fails_without_the_file"
+    else
+        fail "magnolia_version_fails_without_the_file" "rc=$rc out=$out"
+    fi
+    rm -rf "$scratch"
+}
+
 if [ $# -gt 0 ]; then
     "$1"
 else
     test_syntax_and_executable
+    test_version_reads_the_root_file
     test_install_sh_end_to_end_offline
     test_install_sh_rejects_old_python
     test_doctor_healthy_and_env_file
