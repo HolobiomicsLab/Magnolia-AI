@@ -1020,6 +1020,11 @@ class _ProjectBinding:
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
+        # Mcp-Session-Id -> bound project. The streamable HTTP session manager
+        # runs one long-lived task per session, started at initialize; that
+        # task snapshots the ContextVar once. Later requests carrying the same
+        # session id reuse the task, so a session must stay on its project.
+        self._session_projects: dict[str, Path | None] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -1027,6 +1032,11 @@ class _ProjectBinding:
             return
         path = scope.get("path", "")
         method = scope.get("method", "GET")
+        session_values = [
+            value.decode("latin-1") for name, value in scope.get("headers", [])
+            if name.lower() == b"mcp-session-id"
+        ]
+        incoming_sid = session_values[0] if session_values else None
         header_values = [
             value for name, value in scope.get("headers", [])
             if name.lower() == project_context.PROJECT_HEADER_BYTES
@@ -1057,49 +1067,67 @@ class _ProjectBinding:
             response = JSONResponse({"error": str(exc)}, status_code=exc.status_code)
             await response(scope, receive, send)
             return
+        if (incoming_sid is not None
+                and incoming_sid in self._session_projects
+                and self._session_projects[incoming_sid] != binding):
+            response = JSONResponse(
+                {"error": "Mcp-Session-Id is bound to another project"},
+                status_code=403,
+            )
+            await response(scope, receive, send)
+            return
         if mcp_route:
             scope = dict(scope)
             scope["path"] = "/mcp"
             scope["raw_path"] = b"/mcp"
+        response_status: int | None = None
+        response_sid: str | None = None
+
+        async def send_wrapper(message) -> None:
+            nonlocal response_status, response_sid
+            if message["type"] == "http.response.start":
+                response_status = message.get("status")
+                for key, value in message.get("headers", []):
+                    if key.lower() == b"mcp-session-id":
+                        response_sid = value.decode("latin-1")
+            await send(message)
+
         token = project_context.bind(binding)
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_wrapper)
         finally:
             project_context.reset(token)
+        # Record only the id a fresh session receives at initialize; later
+        # responses also echo mcp-session-id and must not re-add a session
+        # that DELETE just removed (or a request that finished late).
+        if (incoming_sid is None and response_sid is not None
+                and response_status is not None and 200 <= response_status < 300):
+            self._session_projects[response_sid] = binding
+        if method == "DELETE" and incoming_sid is not None:
+            self._session_projects.pop(incoming_sid, None)
+        elif incoming_sid is not None and response_status == 404:
+            self._session_projects.pop(incoming_sid, None)
 
     async def _health(
         self, scope: Scope, receive: Receive, send: Send,
         name: str | None, raw_header: str | None,
     ) -> None:
         try:
-            if name is not None:
-                path = project_context.find_project(name)
-                project_name = name
-                if raw_header is not None:
-                    header_path = project_context.resolve_project_path(raw_header)
-                    if header_path != path:
-                        raise project_context.ProjectBindingError(
-                            "X-Magnolia-Project-Dir and the /p/<name> route name different projects",
-                            status_code=400,
-                        )
-            elif raw_header is not None:
-                path = project_context.resolve_project_path(raw_header)
-                project_name = path.name
-            else:
-                env_raw = os.environ.get("MAGNOLIA_PROJECT_DIR", "")
-                if project_context.shared_mode() or not env_raw:
-                    raise project_context.ProjectBindingError(
-                        "missing X-Magnolia-Project-Dir header", status_code=400
-                    )
-                path = Path(env_raw).resolve()
-                project_name = path.name
+            path = project_context.resolve_request_binding(raw_header, name)
         except project_context.ProjectBindingError as exc:
             response = JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status_code)
             await response(scope, receive, send)
             return
+        if path is None:
+            response = JSONResponse(
+                {"ok": False, "error": "no project is bound to this request"},
+                status_code=400,
+            )
+            await response(scope, receive, send)
+            return
         exists = (path / ".magnolia").is_dir()
         response = JSONResponse(
-            {"ok": exists, "project": project_name, "project_dir": str(path)},
+            {"ok": exists, "project": path.name, "project_dir": str(path)},
             status_code=200 if exists else 404,
         )
         await response(scope, receive, send)

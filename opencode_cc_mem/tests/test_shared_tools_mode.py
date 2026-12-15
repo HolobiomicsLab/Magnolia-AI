@@ -57,6 +57,31 @@ def test_agents_daemon_shared_port_and_config_header(tmp_path, monkeypatch):
     }
 
 
+def test_agents_daemon_runner_pins_daemon_port_in_env(tmp_path, monkeypatch):
+    mod = _load_agents()
+    root = tmp_path / "tree"
+    root.mkdir()
+    monkeypatch.setenv("MAGNOLIA_OPENCODE_V2", "1")
+    monkeypatch.setenv("MAGNOLIA_TOOLS_SHARED", "1")
+    monkeypatch.setenv("COMPCHEM_TOOLS_PORT", "9999")
+    seen: dict[str, str] = {}
+
+    def fake_once(model, project_dir, env, timeout_s, extra_args, run_log, **kwargs):
+        return {"session_id": "ses_1", "final_text": "FINAL ANSWER: ok",
+                "all_text": "FINAL ANSWER: ok", "n_tools": 1, "rc": 0,
+                "stderr_tail": ""}
+
+    def fake_ensure(root_arg, env):
+        seen.update(env)
+
+    monkeypatch.setattr(mod, "_run_once", fake_once)
+    monkeypatch.setattr(mod, "_ensure_tools_daemon", fake_ensure)
+    out = mod.default_runner("literature", "/tmp/x", str(root), "PROMPT", 60)
+    assert out == "FINAL ANSWER: ok"
+    assert seen["COMPCHEM_TOOLS_PORT"] == "8201"
+    assert seen["MAGNOLIA_OPENCODE_V2"] == "1"
+
+
 def test_shared_daemon_health_routes_and_owner_guard(tmp_path):
     tree = tmp_path / "tree"
     bin_dir = tree / "opencode_cc_mem" / "softwares" / "bin"

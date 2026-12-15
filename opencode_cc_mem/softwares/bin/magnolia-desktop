@@ -578,9 +578,21 @@ if "compchem-tools" in servers and servers["compchem-tools"].get("type") == "rem
     servers["compchem-tools"]["url"] = f"http://127.0.0.1:{tools_port}/mcp"
     if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
         # Shared daemon: name this project in the request header.
-        servers["compchem-tools"]["headers"] = {
-            "X-Magnolia-Project-Dir": os.path.realpath(str(project_ws))
-        }
+        hdrs = servers["compchem-tools"].get("headers")
+        hdrs = dict(hdrs) if isinstance(hdrs, dict) else {}
+        hdrs["X-Magnolia-Project-Dir"] = os.path.realpath(str(project_ws))
+        servers["compchem-tools"]["headers"] = hdrs
+    else:
+        # Legacy daemon: strip a header left by an earlier shared-mode render
+        # of this project's opencode.json (the file is loaded above).
+        hdrs = servers["compchem-tools"].get("headers")
+        if isinstance(hdrs, dict):
+            hdrs = {k: v for k, v in hdrs.items()
+                    if str(k).lower() != "x-magnolia-project-dir"}
+            if hdrs:
+                servers["compchem-tools"]["headers"] = hdrs
+            else:
+                servers["compchem-tools"].pop("headers", None)
 
 if "compchem-memory" in servers:
     mem = servers["compchem-memory"]

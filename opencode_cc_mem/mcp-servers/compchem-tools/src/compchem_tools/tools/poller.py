@@ -502,11 +502,21 @@ def _poll_all_projects() -> None:
     from compchem_tools import project_context
     root = project_context.projects_root()
     try:
-        entries = sorted(p for p in root.iterdir() if p.is_dir())
+        entries = sorted(
+            p for p in root.iterdir()
+            if p.is_dir() and project_context.PROJECT_NAME_RE.fullmatch(p.name)
+        )
     except OSError:
         entries = []
+    seen: set[Path] = set()
     for entry in entries:
-        _poll_tick(str(entry.resolve()))
+        resolved = entry.resolve()
+        if resolved in seen:
+            continue
+        if not (resolved / ".magnolia" / "runs").is_dir():
+            continue
+        seen.add(resolved)
+        _poll_tick(str(resolved))
 
 
 def _poll_tick(project_dir: str | None) -> None:

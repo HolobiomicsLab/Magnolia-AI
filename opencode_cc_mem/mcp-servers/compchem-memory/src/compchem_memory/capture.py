@@ -54,21 +54,26 @@ def set_active_project_resolver(resolver) -> None:
 
 
 def _resolve_project_dir(project_dir: str | None) -> str:
-    """Resolve the project dir the same way the tools do: explicit kwarg, else
-    the request-bound project (shared daemon), else the server's pinned
+    """Resolve the project dir the same way the tools do: the request-bound
+    project (shared daemon), else the explicit kwarg, else the server's pinned
     MAGNOLIA_PROJECT_DIR, else cwd.
+
+    The bound project comes FIRST: the decorator runs before the tool's own
+    project_dir confinement, so an unvalidated foreign kwarg must never open,
+    log into, or drain notices from another project's store. A bound request
+    logs to its own project; the tool then refuses the foreign argument.
 
     History: the decorator used the raw kwarg with a "." fallback, so tools
     called without project_dir (the normal case from opencode) logged their
     session events to a stray store at the server's cwd (repo root) and drained
     .distill-notices from that wrong store — notices pushed to the real project
     store were never delivered (1003 piled up undrained over 7 weeks)."""
-    if project_dir is not None and str(project_dir).strip() != "":
-        return resolve_project_dir(project_dir, os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
     if _ACTIVE_PROJECT_RESOLVER is not None:
         active = _ACTIVE_PROJECT_RESOLVER()
         if active:
             return str(Path(active).resolve())
+    if project_dir is not None and str(project_dir).strip() != "":
+        return resolve_project_dir(project_dir, os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
     return resolve_project_dir(None, os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
 
 

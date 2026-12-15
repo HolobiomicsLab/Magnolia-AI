@@ -539,9 +539,10 @@ def _render_project_config(root: str, agent: str) -> None:
             servers = mcp
         ct = servers.get("compchem-tools") if isinstance(servers, dict) else None
         if isinstance(ct, dict):
-            ct["headers"] = {
-                "X-Magnolia-Project-Dir": os.path.realpath(str(project_dir))
-            }
+            hdrs = ct.get("headers")
+            hdrs = dict(hdrs) if isinstance(hdrs, dict) else {}
+            hdrs["X-Magnolia-Project-Dir"] = os.path.realpath(str(project_dir))
+            ct["headers"] = hdrs
     (project_dir / ".magnolia").mkdir(parents=True, exist_ok=True)
     _atomic_write_text(project_dir / ".magnolia" / ".active-project", agent)
     _atomic_write_text(project_dir / "opencode.json",
@@ -652,6 +653,12 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
             "OPENCODE_DB",
             str(Path.home() / ".local/share/opencode/opencode-v2.db"))
     _render_project_config(root, agent)
+    # Start (or reuse) the daemon on the same port the rendered config names,
+    # even when the parent env carries a stale COMPCHEM_TOOLS_PORT or no
+    # MAGNOLIA_OPENCODE_V2 marker.
+    env["COMPCHEM_TOOLS_PORT"] = str(_tools_port(agent, root))
+    if _opencode_bin() != "opencode":
+        env["MAGNOLIA_OPENCODE_V2"] = "1"
     _ensure_tools_daemon(root, env)
     # Legacy letters resume the lane's one session. Always-on letters may name
     # a thread key, which gets an independent session slot in the same file.

@@ -207,8 +207,13 @@ agents daemon. The flag stays off by default until Phase 4.
   `headers: {"X-Magnolia-Project-Dir": <realpath of the project>}`.
 - **Request binding.** The server binds each request from the header, or from
   `/p/<name>/mcp` for clients without header support. A request with neither
-  is 400 in shared mode. An omitted `project_dir` defaults to the bound
-  project; an explicit `project_dir` outside it is refused (403).
+  is 400 in shared mode; a blank or conflicting header is 400. An omitted
+  `project_dir` defaults to the bound project; an explicit `project_dir`
+  outside it is refused (403).
+- **Sessions.** The streamable HTTP session manager keeps one task per
+  `Mcp-Session-Id`, started at initialize. The server records the session's
+  project at initialize and refuses that session id from another project with
+  403; DELETE removes the record.
 - **Capture and shell.** `run_shell` sets `MAGNOLIA_PROJECT_DIR` for
   `magnolia-run`; `@captured` uses the bound project through a resolver hook.
 - **Health.** `GET /p/<name>/health` is 200 only when the project exists and

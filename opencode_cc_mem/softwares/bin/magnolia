@@ -650,11 +650,12 @@ if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
         _servers = _mcp
     _ct = _servers.get("compchem-tools") if isinstance(_servers, dict) else None
     if isinstance(_ct, dict):
-        _ct["headers"] = {
-            "X-Magnolia-Project-Dir": os.path.realpath(
-                str(pathlib.Path(os.environ["MAG_ROOT"]) / "opencode_cc_mem" / "projects" / os.environ["MAG_PROJ"])
-            )
-        }
+        _hdrs = _ct.get("headers")
+        _hdrs = dict(_hdrs) if isinstance(_hdrs, dict) else {}
+        _hdrs["X-Magnolia-Project-Dir"] = os.path.realpath(
+            str(pathlib.Path(os.environ["MAG_ROOT"]) / "opencode_cc_mem" / "projects" / os.environ["MAG_PROJ"])
+        )
+        _ct["headers"] = _hdrs
 
 # Project-root launch: opencode runs with cwd = projects/<name>. In v1 the
 # instructions paths must be absolute (the template's projects/<name> prefix

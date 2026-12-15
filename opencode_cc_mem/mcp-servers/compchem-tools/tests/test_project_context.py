@@ -153,11 +153,63 @@ def test_capture_decorator_uses_the_bound_project(tree):
 
     _, projects = tree
     alpha = _real(projects / "alpha")
+    beta = _real(projects / "beta")
     token = pc.bind(alpha)
     try:
         assert capture._resolve_project_dir(None) == str(alpha)
+        # The bound project wins even for an unvalidated foreign kwarg.
+        assert capture._resolve_project_dir(str(beta)) == str(alpha)
     finally:
         pc.reset(token)
+
+
+def test_captured_tool_with_foreign_project_dir_never_touches_that_store(tree, monkeypatch):
+    from compchem_memory import capture
+    from compchem_tools import server
+
+    _, projects = tree
+    alpha = _real(projects / "alpha")
+    beta = _real(projects / "beta")
+    beta_magnolia = beta / ".magnolia"
+    beta_magnolia.mkdir(exist_ok=True)
+    notices = beta_magnolia / ".distill-notices"
+    notices.write_text("foreign-notice\n", encoding="utf-8")
+    logged_dirs: list[str] = []
+    notice_dirs: list[str] = []
+    monkeypatch.setattr(
+        capture, "get_session_manager",
+        lambda pd, *a, **k: logged_dirs.append(str(Path(pd).resolve())) or None,
+    )
+    monkeypatch.setattr(
+        capture, "_attach_distill_notices",
+        lambda result, pd, tool_name="": notice_dirs.append(str(Path(pd).resolve())) or result,
+    )
+    token = pc.bind(alpha)
+    try:
+        payload = json.loads(server.poll_jobs(project_dir=str(beta)))
+    finally:
+        pc.reset(token)
+    assert "outside the bound project" in payload["error"]
+    assert logged_dirs and all(d == str(alpha) for d in logged_dirs)
+    assert notice_dirs and all(d == str(alpha) for d in notice_dirs)
+    assert notices.read_text(encoding="utf-8") == "foreign-notice\n"
+    assert not (beta_magnolia / "sessions").exists()
+
+
+def test_resolve_project_path_rejects_hidden_entry_name(tree):
+    _root, projects = tree
+    hidden = projects / ".hidden"
+    (hidden / ".magnolia").mkdir(parents=True)
+    with pytest.raises(pc.ProjectBindingError) as exc:
+        pc.resolve_project_path(str(hidden))
+    assert exc.value.status_code == 400
+
+
+def test_resolve_request_binding_rejects_blank_header(tree, monkeypatch):
+    monkeypatch.setenv("MAGNOLIA_TOOLS_SHARED", "1")
+    with pytest.raises(pc.ProjectBindingError) as exc:
+        pc.resolve_request_binding("   ", "alpha")
+    assert exc.value.status_code == 400
 
 
 def test_server_tools_refuse_a_foreign_project_dir(tree):

@@ -115,7 +115,8 @@ def resolve_project_path(raw: str) -> Path:
         entries = []
     for entry in entries:
         try:
-            if entry.is_dir() and entry.resolve() == real:
+            if (entry.is_dir() and PROJECT_NAME_RE.fullmatch(entry.name)
+                    and entry.resolve() == real):
                 return real
         except OSError:
             continue
@@ -131,7 +132,9 @@ def resolve_request_binding(header: str | None, route_name: str | None) -> Path 
     returned. In shared mode a request must name its project.
     """
     header_path = None
-    if header is not None and header.strip():
+    if header is not None:
+        if not header.strip():
+            raise ProjectBindingError("empty X-Magnolia-Project-Dir header", status_code=400)
         header_path = resolve_project_path(header)
     route_path = find_project(route_name) if route_name else None
     if header_path is not None and route_path is not None and header_path != route_path:
@@ -160,6 +163,10 @@ def resolve_request_binding(header: str | None, route_name: str | None) -> Path 
 
 def bind(project: Path | None):
     """Bind ``project`` to the current context; returns the reset token."""
+    # Re-register on every bind: a module reload (tests, or a fresh process
+    # importing this module again) would otherwise leave capture pointing at an
+    # older module instance's ContextVar.
+    _register_capture_resolver()
     return _bound_project.set(project)
 
 

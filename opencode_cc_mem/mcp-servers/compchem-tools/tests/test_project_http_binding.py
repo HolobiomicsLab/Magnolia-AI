@@ -117,3 +117,25 @@ def test_health_routes(tree):
     assert header.status_code == 200
     assert no_header.status_code == 400
     assert conflict.status_code == 400
+
+
+def test_blank_header_is_refused_even_with_route(tree):
+    with TestClient(_make_app()) as client:
+        response = client.post("/p/alpha/mcp", headers={"X-Magnolia-Project-Dir": "  "})
+    assert response.status_code == 400
+
+
+def test_legacy_health_uses_the_pin(tree, monkeypatch):
+    _root, projects = tree
+    monkeypatch.delenv("MAGNOLIA_TOOLS_SHARED", raising=False)
+    alpha = str(projects / "alpha")
+    beta = str(projects / "beta")
+    with TestClient(_make_app()) as client:
+        own = client.get("/p/alpha/health")
+        other = client.get("/p/beta/health")
+        header_ok = client.get("/health", headers={"X-Magnolia-Project-Dir": alpha})
+        header_other = client.get("/health", headers={"X-Magnolia-Project-Dir": beta})
+    assert own.status_code == 200
+    assert other.status_code == 400
+    assert header_ok.status_code == 200
+    assert header_other.status_code == 400
