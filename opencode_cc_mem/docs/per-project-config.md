@@ -147,7 +147,7 @@ Phases:
 | 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
 | 1 | Shared multi-project tools daemon | done 2026-12-15, opt-in via `MAGNOLIA_TOOLS_SHARED=1` |
 | 2 | The four launcher/plugin bugs from the review | done 2026-12-15 |
-| 3 | Permission boundary | after 1 |
+| 3 | Permission boundary | done 2026-12-15 |
 | 4 | Three-project smoke test, then consider the default | last |
 
 ## Interface contract with gui (2026-12-14)
@@ -222,6 +222,34 @@ agents daemon. The flag stays off by default until Phase 4.
 - **Poller.** The background sweep visits every `projects/*/.magnolia/runs`.
 
 Legacy (flag unset) keeps the per-project daemon and per-project ports.
+
+## Permission boundary (Phase 3)
+
+The template and every rendered project config (and the shared serve skeleton)
+carry the same ordered `permissions` rules:
+
+- `external_directory`: deny `*`, then allow the tree's read-only shared paths
+  (`<tree>/opencode_cc_mem/rules/*`, `AGENTS.md`, `.opencode/*`, `docs/*`);
+- `read`: allow those same shared paths;
+- `edit`: deny those same shared paths;
+- `shell`: deny `*` (shell work goes through the `run_shell` MCP tool).
+
+A session can edit its own location and read only the shared paths above.
+Sibling projects under `projects/`, `.magnolia/` and `logs/` stay denied. The
+blanket `~/repos/**` and `~/elise/**` allows are gone. `@@MAGNOLIA_ROOT@@` is
+substituted as the canonical real path in all three renderers.
+
+Per-project renders also add `external_directory` allow for the project's own
+entry path `<tree>/opencode_cc_mem/projects/<name>/*` (the alias path of a
+symlinked data-root store); the shared serve skeleton does not. A project may
+append its own rules in `projects/<name>/.magnolia/model-overrides.json`
+(`permissions` list, valid dict entries only); they come after the template
+rules, so the last matching rule wins. Dev projects use this for edit scope on
+the tree or sibling inboxes.
+
+The shared daemon's bound-project check (`project_dir` must equal the
+request's project) is the second layer for tool calls. Renderers keep the
+template `permissions` array and merge/dedupe any legacy v1 translation.
 
 ## How to try it
 

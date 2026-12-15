@@ -482,11 +482,20 @@ def _render_project_config(root: str, agent: str) -> None:
             setup = json.loads(setup_path.read_text())
         except Exception:
             setup = {}
+    override = {}
+    ov_path = project_dir / ".magnolia" / "model-overrides.json"
+    if ov_path.is_file():
+        try:
+            loaded = json.loads(ov_path.read_text())
+            if isinstance(loaded, dict):
+                override = loaded
+        except Exception:
+            override = {}
     mem_on = bool(setup.get("memory_enabled")) and bool(setup.get("memory_model"))
     text = (
         template_path.read_text()
         .replace("@@PROJECT@@", agent)
-        .replace("@@MAGNOLIA_ROOT@@", root)
+        .replace("@@MAGNOLIA_ROOT@@", os.path.realpath(root))
         .replace("@@PYTHON@@", str(Path(root) / ".venv" / "bin" / "python3"))
         .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
         .replace("@@COMPCHEM_TOOLS_PORT@@", str(_tools_port(agent, root)))
@@ -513,14 +522,31 @@ def _render_project_config(root: str, agent: str) -> None:
         cfg["mcp"] = {"servers": servers}
         cfg.pop("plugin", None)
         cfg.pop("instructions", None)
-        perms = []
+        perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
         ext = (cfg.pop("permission", {}) or {}).get("external_directory", {})
         for pattern, verdict in ext.items():
             if verdict == "allow":
-                perms.append({"action": "edit", "resource": pattern, "effect": "allow"})
+                rule = {"action": "edit", "resource": pattern, "effect": "allow"}
+                if rule not in perms:
+                    perms.append(rule)
         tools = cfg.pop("tools", {}) or {}
         if tools.get("bash") is False:
-            perms.append({"action": "shell", "resource": "*", "effect": "deny"})
+            rule = {"action": "shell", "resource": "*", "effect": "deny"}
+            if rule not in perms:
+                perms.append(rule)
+        own_entry_rule = {
+            "action": "external_directory",
+            "resource": f"{os.path.realpath(root)}/opencode_cc_mem/projects/{agent}/*",
+            "effect": "allow",
+        }
+        if own_entry_rule not in perms:
+            perms.append(own_entry_rule)
+        ov_perms = override.get("permissions") if isinstance(override, dict) else None
+        if isinstance(ov_perms, list):
+            for item in ov_perms:
+                if (isinstance(item, dict)
+                        and all(isinstance(item.get(k), str) for k in ("action", "resource", "effect"))):
+                    perms.append(item)
         if perms:
             cfg["permissions"] = perms
     else:

@@ -48,13 +48,32 @@ def test_agents_daemon_shared_port_and_config_header(tmp_path, monkeypatch):
     (project / ".magnolia").mkdir(parents=True)
     shutil.copy(ROOT / "opencode.json.template",
                 root / "opencode_cc_mem" / "opencode.json.template")
-    mod._render_project_config(str(root), "gui")
+    link = tmp_path / "tree-link"
+    link.symlink_to(root)
+    real = str(root.resolve())
+    override_rule = {"action": "edit", "resource": f"{real}/opencode_cc_mem/rules/magnolia.md",
+                     "effect": "allow"}
+    (project / ".magnolia" / "model-overrides.json").write_text(json.dumps({
+        "permissions": [override_rule, "bad-entry"]
+    }), encoding="utf-8")
+    mod._render_project_config(str(link), "gui")
     cfg = json.loads((project / "opencode.json").read_text(encoding="utf-8"))
     ct = cfg["mcp"]["servers"]["compchem-tools"]
     assert ct["url"] == "http://127.0.0.1:8201/mcp"
     assert ct["headers"] == {
         "X-Magnolia-Project-Dir": os.path.realpath(str(project)),
     }
+    perms = cfg["permissions"]
+    assert perms[-1] == override_rule
+    assert all(isinstance(p, dict) for p in perms)
+    assert {"action": "external_directory", "resource": "*", "effect": "deny"} in perms
+    assert {"action": "edit",
+            "resource": f"{real}/opencode_cc_mem/rules/*", "effect": "deny"} in perms
+    assert {"action": "external_directory",
+            "resource": f"{real}/opencode_cc_mem/projects/gui/*", "effect": "allow"} in perms
+    assert {"action": "shell", "resource": "*", "effect": "deny"} in perms
+    assert "~/repos" not in json.dumps(perms)
+    assert str(link) not in json.dumps(perms)
 
 
 def test_agents_daemon_runner_pins_daemon_port_in_env(tmp_path, monkeypatch):

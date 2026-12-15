@@ -539,9 +539,10 @@ for key in ("main_model", "memory_model", "memory_provider", "memory_enabled"):
     if key in override:
         effective[key] = override[key]
 mem_on = bool(effective.get("memory_enabled")) and bool(effective.get("memory_model"))
+mag_root_real = os.path.realpath(os.environ["MAG_ROOT"])
 cfg = pathlib.Path(os.environ["MAG_TPL"]).read_text()
 cfg = (cfg.replace("@@PROJECT@@", os.environ["MAG_PROJ"])
-          .replace("@@MAGNOLIA_ROOT@@", os.environ["MAG_ROOT"])
+          .replace("@@MAGNOLIA_ROOT@@", mag_root_real)
           .replace("@@PYTHON@@", os.environ["MAG_PY"])
           .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
           .replace("@@COMPCHEM_TOOLS_PORT@@", os.environ["MAG_PORT"])
@@ -630,16 +631,48 @@ if os.environ.get("MAGNOLIA_OPENCODE_V2") == "1":
         cfg["mcp"] = {"servers": {n: _v2_server(s) for n, s in mcp.items()}}
     cfg.pop("plugin", None)
     cfg.pop("instructions", None)
-    perms = []
+    # Template permissions (v2 ordered rules) are kept; legacy v1
+    # permission/tools entries are translated and merged without duplicates.
+    perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
     ext = (cfg.pop("permission", {}) or {}).get("external_directory", {})
     for pattern, verdict in ext.items():
         if verdict == "allow":
-            perms.append({"action": "edit", "resource": pattern, "effect": "allow"})
+            rule = {"action": "edit", "resource": pattern, "effect": "allow"}
+            if rule not in perms:
+                perms.append(rule)
     tools = cfg.pop("tools", {}) or {}
     if tools.get("bash") is False:
-        perms.append({"action": "shell", "resource": "*", "effect": "deny"})
+        rule = {"action": "shell", "resource": "*", "effect": "deny"}
+        if rule not in perms:
+            perms.append(rule)
+    # Own project entry path: when the project store is a symlink to a data
+    # root, the location is the canonical data path, so the entry path under
+    # projects/<name> is an external alias of the same project. Allow it here
+    # (per project) only; the shared serve skeleton does not get this rule.
+    own_entry_rule = {
+        "action": "external_directory",
+        "resource": f"{mag_root_real}/opencode_cc_mem/projects/{os.environ['MAG_PROJ']}/*",
+        "effect": "allow",
+    }
+    if own_entry_rule not in perms:
+        perms.append(own_entry_rule)
     if perms:
         cfg["permissions"] = perms
+
+# Per-project permission overrides from projects/<name>/.magnolia/model-overrides.json.
+# Appended after the template rules (last matching rule wins), so a dev project
+# can widen its own scope without loosening the default for other projects.
+_override_perms = override.get("permissions") if isinstance(override, dict) else None
+if isinstance(_override_perms, list):
+    _perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
+    for _item in _override_perms:
+        if (isinstance(_item, dict)
+                and all(isinstance(_item.get(_k), str) for _k in ("action", "resource", "effect"))):
+            _perms.append(_item)
+        else:
+            print(f"warning: ignoring invalid permissions entry in {op}: {_item!r}", file=sys.stderr)
+    if _perms:
+        cfg["permissions"] = _perms
 
 # Shared multi-project daemon: each project's config names its own project;
 # the daemon binds the request from the X-Magnolia-Project-Dir header.
