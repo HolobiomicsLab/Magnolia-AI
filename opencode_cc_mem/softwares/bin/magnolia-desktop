@@ -281,6 +281,45 @@ pid_is_listener() {
   esac
 }
 
+# Mode and tree of a live serve process. The marker written at start is
+# authoritative when its pid matches; otherwise read the process environment
+# (servers started before the marker existed). Prints "<mode><TAB><repo>",
+# mode = per-project | pinned | unknown.
+serve_meta_of_pid() {
+  local pid="$1" mode="" repo="" marker="$STATE_DIR/serve-${PORT}.mode" mpid="" env_dump=""
+  if [ -r "$marker" ]; then
+    mpid="$(sed -n 's/^pid=//p' "$marker" 2>/dev/null | head -1 || true)"
+    if [ "$mpid" = "$pid" ]; then
+      mode="$(sed -n 's/^mode=//p' "$marker" 2>/dev/null | head -1 || true)"
+      repo="$(sed -n 's/^repo=//p' "$marker" 2>/dev/null | head -1 || true)"
+    fi
+  fi
+  if [ -z "$mode" ]; then
+    if [ -r "/proc/$pid/environ" ]; then
+      env_dump="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null || true)"
+    else
+      env_dump="$(ps eww -p "$pid" 2>/dev/null || true)"
+    fi
+    case "$env_dump" in
+      *MAGNOLIA_PER_PROJECT_CONFIG=1*) mode="per-project" ;;
+      *MAGNOLIA_PER_PROJECT_CONFIG=0*) mode="pinned" ;;
+      *) mode="unknown" ;;
+    esac
+    repo="$(printf '%s\n' "$env_dump" | grep -o 'MAGNOLIA_REPO_ROOT=[^ ]*' | head -1 | cut -d= -f2- || true)"
+  fi
+  printf '%s\t%s\n' "${mode:-unknown}" "${repo:-}"
+}
+
+write_serve_mode_marker() {
+  local pid="$1" repo_real
+  repo_real="$(cd -P "$REPO_ROOT" 2>/dev/null && pwd -P)"
+  if [ "$PER_PROJECT_CONFIG" = "1" ]; then
+    printf 'mode=per-project\npid=%s\nrepo=%s\nproject=%s\n' "$pid" "$repo_real" "$PROJECT" > "$STATE_DIR/serve-${PORT}.mode"
+  else
+    printf 'mode=pinned\npid=%s\nrepo=%s\nproject=%s\n' "$pid" "$repo_real" "$PROJECT" > "$STATE_DIR/serve-${PORT}.mode"
+  fi
+}
+
 kill_tracked_or_opencode_port() {
   local sig="$1" port="$2"
   local pidfile="$STATE_DIR/serve-${port}.pid" pid=""
@@ -317,7 +356,7 @@ stop_stack() {
   if [ "$SKIP_DAEMONS" != "1" ] && [ -f "$TOOLS_DAEMON" ]; then
     bash "$TOOLS_DAEMON" stop >/dev/null 2>&1 || true
   fi
-  rm -f "$STATE_DIR/serve-${PORT}.pid"
+  rm -f "$STATE_DIR/serve-${PORT}.pid" "$STATE_DIR/serve-${PORT}.mode"
 }
 
 http_probe() {
@@ -494,36 +533,6 @@ def load_json_dict(path):
             return data
     return None
 
-cfg = load_json_dict(project_ws / "opencode.json")
-if cfg is None:
-    tpl_path = repo_path / "opencode_cc_mem" / "opencode.json.template"
-    if tpl_path.is_file():
-        setup = load_json_dict(repo_path / "opencode_cc_mem" / ".magnolia" / "llm-setup.json") or {}
-        mem_on = bool(setup.get("memory_enabled")) and bool(setup.get("memory_model"))
-        def _jstr(val):
-            return json.dumps(str(val))[1:-1]
-        raw = (
-            tpl_path.read_text(encoding="utf-8")
-            .replace("@@PROJECT@@", _jstr(project))
-            .replace("@@MAGNOLIA_ROOT@@", _jstr(repo_root))
-            .replace("@@PYTHON@@", _jstr(python_bin))
-            .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
-            .replace("@@COMPCHEM_TOOLS_PORT@@", _jstr(tools_port))
-        )
-        cfg = json.loads(raw)
-        if setup.get("main_model"):
-            cfg["model"] = setup["main_model"]
-        if mem_on:
-            env = cfg.get("mcp", {}).get("compchem-memory", {}).get("environment", {})
-            env["MAGNOLIA_MEMORY_MODEL"] = setup["memory_model"]
-            if setup.get("memory_provider"):
-                env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
-    else:
-        cfg = load_json_dict(repo_path / "opencode_cc_mem" / "opencode.json") or {}
-
-cfg["$schema"] = "https://opencode.ai/config.json"
-
-# Translate legacy v1 mcp/permission/tools into OpenCode v2 shapes.
 def _v2_server(entry):
     s = dict(entry)
     if "enabled" in s and "disabled" not in s:
@@ -535,43 +544,92 @@ def _v2_server(entry):
         s["timeout"] = {"startup": t, "catalog": t, "execution": t}
     return s
 
-raw_mcp = cfg.get("mcp")
-if isinstance(raw_mcp, dict):
-    if isinstance(raw_mcp.get("servers"), dict):
-        servers = {k: _v2_server(v) for k, v in raw_mcp["servers"].items() if isinstance(v, dict)}
-    else:
-        servers = {k: _v2_server(v) for k, v in raw_mcp.items() if isinstance(v, dict)}
+
+setup = load_json_dict(repo_path / "opencode_cc_mem" / ".magnolia" / "llm-setup.json") or {}
+
+
+def _template_cfg():
+    tpl_path = repo_path / "opencode_cc_mem" / "opencode.json.template"
+    if not tpl_path.is_file():
+        return {}
+    mem_on = bool(setup.get("memory_enabled")) and bool(setup.get("memory_model"))
+
+    def _jstr(val):
+        return json.dumps(str(val))[1:-1]
+
+    raw = (
+        tpl_path.read_text(encoding="utf-8")
+        .replace("@@PROJECT@@", _jstr(project))
+        .replace("@@MAGNOLIA_ROOT@@", _jstr(repo_root))
+        .replace("@@PYTHON@@", _jstr(python_bin))
+        .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
+        .replace("@@COMPCHEM_TOOLS_PORT@@", _jstr(tools_port))
+    )
+    tcfg = json.loads(raw)
+    if setup.get("main_model"):
+        tcfg["model"] = setup["main_model"]
+    if mem_on:
+        env = tcfg.get("mcp", {}).get("compchem-memory", {}).get("environment", {})
+        env["MAGNOLIA_MEMORY_MODEL"] = setup["memory_model"]
+        if setup.get("memory_provider"):
+            env["MAGNOLIA_MEMORY_PROVIDER"] = setup["memory_provider"]
+    return tcfg
+
+
+if per_project == "1":
+    # Clean server-wide skeleton. Never clone a project's opencode.json into
+    # the shared server: project MCP servers, permissions and overrides come
+    # from each location's own opencode.json. Only the desktop plugin (added
+    # below) and the optional perspicacite server belong to the server config.
+    cfg = {"$schema": "https://opencode.ai/config.json", "logLevel": "INFO"}
+    if setup.get("main_model"):
+        cfg["model"] = setup["main_model"]
+    servers = {}
+    raw_tpl_mcp = _template_cfg().get("mcp", {})
+    if isinstance(raw_tpl_mcp, dict):
+        tpl_servers = raw_tpl_mcp.get("servers") if isinstance(raw_tpl_mcp.get("servers"), dict) else raw_tpl_mcp
+        persp = tpl_servers.get("perspicacite") if isinstance(tpl_servers, dict) else None
+        if isinstance(persp, dict):
+            persp = _v2_server(persp)
+            if not persp.get("disabled", False):
+                servers["perspicacite"] = persp
     cfg["mcp"] = {"servers": servers}
 else:
-    servers = {}
+    cfg = load_json_dict(project_ws / "opencode.json")
+    if cfg is None:
+        cfg = _template_cfg() or load_json_dict(repo_path / "opencode_cc_mem" / "opencode.json") or {}
+    cfg["$schema"] = "https://opencode.ai/config.json"
+    # Translate legacy v1 mcp/permission/tools into OpenCode v2 shapes.
+    raw_mcp = cfg.get("mcp")
+    if isinstance(raw_mcp, dict):
+        if isinstance(raw_mcp.get("servers"), dict):
+            servers = {k: _v2_server(v) for k, v in raw_mcp["servers"].items() if isinstance(v, dict)}
+        else:
+            servers = {k: _v2_server(v) for k, v in raw_mcp.items() if isinstance(v, dict)}
+        cfg["mcp"] = {"servers": servers}
+    else:
+        servers = {}
 
-perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
-legacy_perm = cfg.pop("permission", None)
-if isinstance(legacy_perm, dict):
-    ext = legacy_perm.get("external_directory")
-    if isinstance(ext, dict):
-        for pattern, verdict in ext.items():
-            if verdict == "allow":
-                rule = {"action": "edit", "resource": pattern, "effect": "allow"}
-                if rule not in perms:
-                    perms.append(rule)
-legacy_tools = cfg.pop("tools", None)
-if isinstance(legacy_tools, dict) and legacy_tools.get("bash") is False:
-    rule = {"action": "shell", "resource": "*", "effect": "deny"}
-    if rule not in perms:
-        perms.append(rule)
-if perms:
-    cfg["permissions"] = perms
+    perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
+    legacy_perm = cfg.pop("permission", None)
+    if isinstance(legacy_perm, dict):
+        ext = legacy_perm.get("external_directory")
+        if isinstance(ext, dict):
+            for pattern, verdict in ext.items():
+                if verdict == "allow":
+                    rule = {"action": "edit", "resource": pattern, "effect": "allow"}
+                    if rule not in perms:
+                        perms.append(rule)
+    legacy_tools = cfg.pop("tools", None)
+    if isinstance(legacy_tools, dict) and legacy_tools.get("bash") is False:
+        rule = {"action": "shell", "resource": "*", "effect": "deny"}
+        if rule not in perms:
+            perms.append(rule)
+    if perms:
+        cfg["permissions"] = perms
 
 cfg.pop("plugin", None)
 cfg.pop("instructions", None)
-
-# --per-project-config: the location's own opencode.json supplies the two
-# Magnolia MCP servers, so the server-wide config must not pin one project.
-if per_project == "1":
-    for name in ("compchem-tools", "compchem-memory"):
-        servers.pop(name, None)
-    cfg["mcp"] = {"servers": servers}
 
 # Normalize active project & runtime paths so fallback templates never leak another project.
 if "compchem-tools" in servers and servers["compchem-tools"].get("type") == "remote":
@@ -805,13 +863,41 @@ if [ -n "$listeners" ]; then
     case "$reuse_pid" in
       ""|*[!0-9]*) reuse_pid="" ;;
     esac
+    live_meta=""
+    live_mode=""
+    live_repo=""
+    if [ -n "$reuse_pid" ]; then
+      live_meta="$(serve_meta_of_pid "$reuse_pid")"
+      live_mode="${live_meta%%$'\t'*}"
+      live_repo="${live_meta#*$'\t'}"
+    fi
+    repo_real="$(cd -P "$REPO_ROOT" 2>/dev/null && pwd -P)"
+    reuse_ok=0
     if [ "$RUN_MODE" = "desktop" ] && [ -n "$reuse_pid" ] \
         && kill -0 "$reuse_pid" 2>/dev/null \
         && is_opencode_pid "$reuse_pid" \
-        && pid_serves_project "$reuse_pid" \
         && pid_is_listener "$reuse_pid" "$listeners"; then
+      if [ "$PER_PROJECT_CONFIG" = "1" ]; then
+        # One per-project server serves every project of the same tree.
+        if [ "$live_mode" = "per-project" ] && [ -n "$live_repo" ] && [ "$live_repo" = "$repo_real" ]; then
+          reuse_ok=1
+        fi
+      else
+        if [ "$live_mode" != "per-project" ] && pid_serves_project "$reuse_pid"; then
+          reuse_ok=1
+        fi
+      fi
+    fi
+    if [ "$reuse_ok" = "1" ]; then
       REUSE_SERVE=1
       log "reusing the Magnolia server already on :$PORT (pid $reuse_pid)"
+    elif [ "$PER_PROJECT_CONFIG" = "1" ] && [ "$live_mode" = "pinned" ]; then
+      die "port :$PORT is held by a pinned (single-project) server; restart it with --per-project-config or pass --replace/--stop"
+    elif [ "$PER_PROJECT_CONFIG" != "1" ] && [ "$live_mode" = "per-project" ]; then
+      die "port :$PORT is held by a per-project server; add --per-project-config or pass --replace/--stop"
+    elif [ "$PER_PROJECT_CONFIG" = "1" ] && [ "$live_mode" = "per-project" ] \
+        && [ -n "$live_repo" ] && [ "$live_repo" != "$repo_real" ]; then
+      die "port :$PORT is held by a per-project server for another tree ($live_repo); pass --replace/--stop"
     else
       die "port :$PORT is already in use (pass --replace or run --stop first)"
     fi
@@ -835,7 +921,10 @@ fi
 
 if [ "$SKIP_DAEMONS" != "1" ]; then
   if [ -f "$TOOLS_DAEMON" ]; then
-    bash "$TOOLS_DAEMON" start >&2 || warn "compchem-tools daemon failed to start"
+    # Only the daemon gets the project pin and tools port; in per-project mode
+    # they are unset before `opencode serve` starts.
+    env MAGNOLIA_PROJECT_DIR="$PROJECT_WORKSPACE" COMPCHEM_TOOLS_PORT="$COMPCHEM_TOOLS_PORT" \
+      bash "$TOOLS_DAEMON" start >&2 || warn "compchem-tools daemon failed to start"
   fi
   if [ "$START_AGENTS" = "1" ] && [ -f "$AGENTS_DAEMON" ]; then
     nohup "$PYTHON_BIN" "$AGENTS_DAEMON" --root "$REPO_ROOT" >/dev/null 2>&1 &
@@ -854,12 +943,19 @@ cleanup() {
     kill -KILL "$SERVE_PID" 2>/dev/null || true
   fi
   if [ -n "$SERVE_PID" ]; then
-    rm -f "$SERVE_PIDFILE"
+    rm -f "$SERVE_PIDFILE" "$STATE_DIR/serve-${PORT}.mode"
   fi
   exit "$rc"
 }
 trap cleanup INT TERM EXIT
 
+# With --per-project-config the project comes from each location's
+# opencode.json. The server process must not inherit a single project pin or
+# tools port (a location without a rendered opencode.json, or a plugin that
+# falls back to MAGNOLIA_PROJECT_DIR, would leak into the initial project).
+if [ "$PER_PROJECT_CONFIG" = "1" ]; then
+  unset MAGNOLIA_PROJECT_DIR COMPCHEM_TOOLS_PORT
+fi
 export OPENCODE_CONFIG="$SERVE_CFG"
 export OPENCODE_DB="$DB_PATH"
 # With --per-project-config the project comes from each location's
@@ -885,6 +981,7 @@ if [ "$RUN_MODE" = "desktop" ]; then
   "$OPENCODE_BIN" serve --hostname "$HOST" --port "$PORT" >"$STATE_DIR/opencode-serve.log" 2>&1 &
   SERVE_PID=$!
   echo "$SERVE_PID" > "$SERVE_PIDFILE"
+  write_serve_mode_marker "$SERVE_PID"
   for _ in $(seq 1 30); do
     if ! kill -0 "$SERVE_PID" 2>/dev/null; then
       die "opencode serve exited early — see $STATE_DIR/opencode-serve.log"
@@ -904,5 +1001,6 @@ else
   log "serving Magnolia ($PROJECT) at http://$HOST:$PORT (db: $DB_PATH, user: $USERNAME)"
   log "password file: $STATE_DIR/opencode-server-password"
   echo "$$" > "$SERVE_PIDFILE"
+  write_serve_mode_marker "$$"
   exec "$OPENCODE_BIN" serve --hostname "$HOST" --port "$PORT"
 fi
