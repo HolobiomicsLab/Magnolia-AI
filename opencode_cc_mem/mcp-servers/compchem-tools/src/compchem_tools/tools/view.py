@@ -24,12 +24,17 @@ _RES_RE = re.compile(r"^(?:(\w):)?([A-Z]{0,3})(\d+)$", re.IGNORECASE)
 def _project_root() -> Path:
     """The active project's directory.
 
+    A request-bound project (shared daemon) wins. Otherwise
     MAGNOLIA_ROOT / MAGNOLIA_PROJECT_DIR are baked into opencode.json by the
     backend on every project switch, so the MCP server always sees the active
     project. The env has held two shapes across deployments:
     MAGNOLIA_PROJECT_DIR relative to MAGNOLIA_ROOT, or relative to
     opencode_cc_mem (the server's cwd) — accept either, preferring whichever
     dir actually exists."""
+    from compchem_tools import project_context
+    bound = project_context.bound_project()
+    if bound is not None:
+        return bound
     root = os.environ.get("MAGNOLIA_ROOT", "")
     proj = os.environ.get("MAGNOLIA_PROJECT_DIR", "")
     if root and proj:

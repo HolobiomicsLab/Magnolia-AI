@@ -3,6 +3,7 @@
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,12 +77,33 @@ from compchem_tools.tools.workflow import (
 from compchem_tools.tools.shell import run_shell as _run_shell
 from compchem_tools.gates import GATE_REGISTRY
 from compchem_tools.progress import parse_haddock_progress
-
-PROJECT_DIR = os.environ.get("MAGNOLIA_PROJECT_DIR", ".")
+from compchem_tools import project_context
 
 mcp = FastMCP("compchem-tools")
 
 _active_sessions: dict[str, dict[str, Any]] = {}
+
+
+def _confined_project_dir(
+    project_dir: str | None, *, required: bool = False
+) -> tuple[Path | None, str | None]:
+    """Resolve a tool's ``project_dir`` against the request's bound project.
+
+    ``required`` makes an omitted argument fall back to the active project
+    (bound project in shared mode, ``MAGNOLIA_PROJECT_DIR`` in legacy mode).
+    Returns ``(path, None)`` or ``(None, error_message)``.
+    """
+    try:
+        pd = project_context.resolve_project_dir(project_dir)
+        if required and pd is None:
+            pd = project_context.active_project_dir()
+        return pd, None
+    except project_context.ProjectBindingError as exc:
+        return None, str(exc)
+
+
+def _project_dir_error(message: str) -> str:
+    return json.dumps({"success": False, "error": message}, indent=2)
 
 
 # ── v1 Tools (preserved) ────────────────────────────────────────────────────
@@ -265,7 +287,9 @@ def post_run_assess(
     from compchem_memory.capture import get_session_manager
     from compchem_memory.tiers.project import ProjectManager
 
-    pd = Path(project_dir or os.environ.get("MAGNOLIA_PROJECT_DIR", ".")).resolve()
+    pd, pd_error = _confined_project_dir(project_dir, required=True)
+    if pd is None:
+        return _project_dir_error(pd_error or "project_dir could not be resolved")
     proj_m = ProjectManager(Path.home() / ".magnolia")
     assessment = assess_and_record(
         run_dir=run_dir,
@@ -621,9 +645,13 @@ def submit_job(
     surfaced pitfalls (resubmit with any parameter changes you decided on).
     system_tags: short descriptors of the system (e.g. ["peptide","6mer","project_a"])
       used to recall the most similar past run before launch."""
+    pd, pd_error = _confined_project_dir(project_dir)
+    if pd_error is not None:
+        return _project_dir_error(pd_error)
     result = _submit_job(
         command, working_dir, scheduler, job_name, ncores, memory, time_limit, partition,
-        project_dir=project_dir, cluster=cluster, account=account, qos=qos, gres=gres, tool=tool,
+        project_dir=str(pd) if pd is not None else None,
+        cluster=cluster, account=account, qos=qos, gres=gres, tool=tool,
         restart_of=restart_of, remote_precommand=remote_precommand, acknowledge=acknowledge,
         system_tags=system_tags,
     )
@@ -643,7 +671,11 @@ def check_job(
     Returns current status information.
 
     Call this when: monitoring the status of a previously submitted job by its job ID."""
-    result = _check_job(job_id, scheduler, cluster=cluster, project_dir=project_dir)
+    pd, pd_error = _confined_project_dir(project_dir)
+    if pd_error is not None:
+        return _project_dir_error(pd_error)
+    result = _check_job(job_id, scheduler, cluster=cluster,
+                        project_dir=str(pd) if pd is not None else None)
     return json.dumps(result, indent=2)
 
 
@@ -660,7 +692,11 @@ def cancel_job(
     Returns cancellation status.
 
     Call this when: aborting a running job that is no longer needed or has gone wrong."""
-    result = _cancel_job(job_id, scheduler, cluster=cluster, project_dir=project_dir)
+    pd, pd_error = _confined_project_dir(project_dir)
+    if pd_error is not None:
+        return _project_dir_error(pd_error)
+    result = _cancel_job(job_id, scheduler, cluster=cluster,
+                         project_dir=str(pd) if pd is not None else None)
     return json.dumps(result, indent=2)
 
 
@@ -680,13 +716,16 @@ def fetch_job_results(
     `terminal: true`, and you want the output files locally before running
     `post_run_assess`."""
     from compchem_tools.tools import ssh_slurm
-    if project_dir is None:
+    pd, pd_error = _confined_project_dir(project_dir)
+    if pd_error is not None:
+        return _project_dir_error(pd_error)
+    if pd is None:
         return json.dumps(
             {"success": False, "error_kind": "run_record_missing",
              "error": "project_dir is required"},
             indent=2,
         )
-    result = ssh_slurm.fetch(job_id=job_id, project_dir=project_dir)
+    result = ssh_slurm.fetch(job_id=job_id, project_dir=str(pd))
     return json.dumps(result, indent=2)
 
 
@@ -701,8 +740,10 @@ def poll_jobs(project_dir: str | None = None) -> str:
     minutes in the background (default 5). Use this tool to force an
     immediate sweep — e.g. right after submitting a short job."""
     from compchem_tools.tools import poller
-    pd = project_dir or os.environ.get("MAGNOLIA_PROJECT_DIR", ".")
-    summary = poller.poll_jobs(pd)
+    pd, pd_error = _confined_project_dir(project_dir, required=True)
+    if pd is None:
+        return _project_dir_error(pd_error or "project_dir could not be resolved")
+    summary = poller.poll_jobs(str(pd))
     return json.dumps(summary, indent=2)
 
 
@@ -725,7 +766,11 @@ def show_structure(
     pose, a design, or specific residues ("show me the best pose with
     PRO155/LYS135 in ball and stick")."""
     from compchem_tools.tools.view import show_structure as _show_structure
-    result = _show_structure(path, residues=residues, project_dir=project_dir)
+    pd, pd_error = _confined_project_dir(project_dir)
+    if pd_error is not None:
+        return _project_dir_error(pd_error)
+    result = _show_structure(path, residues=residues,
+                             project_dir=str(pd) if pd is not None else None)
     return json.dumps(result, indent=2)
 
 
@@ -799,13 +844,22 @@ def run_shell(
 
     Call this when: you need to invoke any shell command (gnina, gmx, ls, etc.).
     """
-    return _run_shell(cmd, cwd=cwd, project_dir=project_dir, timeout=timeout, background=background)
+    pd, pd_error = _confined_project_dir(project_dir, required=True)
+    if pd is None:
+        return {
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "",
+            "error_kind": "project_dir",
+            "error": pd_error or "project_dir could not be resolved",
+        }
+    return _run_shell(cmd, cwd=cwd, project_dir=str(pd), timeout=timeout, background=background)
 
 
 # Start the async-lifecycle poller timer. Daemon thread; dies cleanly when
 # the MCP subprocess exits. See poller.py for details.
 from compchem_tools.tools import poller as _poller
-_poller.run_poll_timer_background(os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
+_poller.run_poll_timer_background(project_context.poller_project_dir())
 
 
 def _is_client_disconnect(exc: BaseException) -> bool:
@@ -951,12 +1005,142 @@ class _ToolServiceAuth:
         await response(scope, receive, send)
 
 
+_HEALTH_PATH_RE = re.compile(r"^/p/(?P<name>[^/]+)/health$")
+_MCP_ROUTE_RE = re.compile(r"^/p/(?P<name>[^/]+)/mcp/?$")
+
+
+class _ProjectBinding:
+    """Bind each HTTP request to its Magnolia project.
+
+    Rewrites ``/p/<name>/mcp`` to ``/mcp`` and sets the request's bound project
+    from the ``X-Magnolia-Project-Dir`` header or the route name. Serves
+    ``GET /p/<name>/health`` and ``GET /health``. Every other request passes
+    through unchanged.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        # Mcp-Session-Id -> bound project. The streamable HTTP session manager
+        # runs one long-lived task per session, started at initialize; that
+        # task snapshots the ContextVar once. Later requests carrying the same
+        # session id reuse the task, so a session must stay on its project.
+        self._session_projects: dict[str, Path | None] = {}
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        session_values = [
+            value.decode("latin-1") for name, value in scope.get("headers", [])
+            if name.lower() == b"mcp-session-id"
+        ]
+        incoming_sid = session_values[0] if session_values else None
+        header_values = [
+            value for name, value in scope.get("headers", [])
+            if name.lower() == project_context.PROJECT_HEADER_BYTES
+        ]
+        raw_header: str | None = None
+        if header_values:
+            decoded = {value.decode("latin-1") for value in header_values}
+            if len(decoded) > 1:
+                response = JSONResponse(
+                    {"error": "conflicting X-Magnolia-Project-Dir headers"},
+                    status_code=400,
+                )
+                await response(scope, receive, send)
+                return
+            raw_header = header_values[0].decode("latin-1")
+        health = _HEALTH_PATH_RE.match(path)
+        if method == "GET" and health:
+            await self._health(scope, receive, send, health.group("name"), raw_header)
+            return
+        if method == "GET" and path == "/health":
+            await self._health(scope, receive, send, None, raw_header)
+            return
+        mcp_route = _MCP_ROUTE_RE.match(path)
+        route_name = mcp_route.group("name") if mcp_route else None
+        try:
+            binding = project_context.resolve_request_binding(raw_header, route_name)
+        except project_context.ProjectBindingError as exc:
+            response = JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+            await response(scope, receive, send)
+            return
+        if (incoming_sid is not None
+                and incoming_sid in self._session_projects
+                and self._session_projects[incoming_sid] != binding):
+            response = JSONResponse(
+                {"error": "Mcp-Session-Id is bound to another project"},
+                status_code=403,
+            )
+            await response(scope, receive, send)
+            return
+        if mcp_route:
+            scope = dict(scope)
+            scope["path"] = "/mcp"
+            scope["raw_path"] = b"/mcp"
+        response_status: int | None = None
+        response_sid: str | None = None
+
+        async def send_wrapper(message) -> None:
+            nonlocal response_status, response_sid
+            if message["type"] == "http.response.start":
+                response_status = message.get("status")
+                for key, value in message.get("headers", []):
+                    if key.lower() == b"mcp-session-id":
+                        response_sid = value.decode("latin-1")
+            await send(message)
+
+        token = project_context.bind(binding)
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            project_context.reset(token)
+        # Record only the id a fresh session receives at initialize; later
+        # responses also echo mcp-session-id and must not re-add a session
+        # that DELETE just removed (or a request that finished late).
+        if (incoming_sid is None and response_sid is not None
+                and response_status is not None and 200 <= response_status < 300):
+            self._session_projects[response_sid] = binding
+        if method == "DELETE" and incoming_sid is not None:
+            self._session_projects.pop(incoming_sid, None)
+        elif incoming_sid is not None and response_status == 404:
+            self._session_projects.pop(incoming_sid, None)
+
+    async def _health(
+        self, scope: Scope, receive: Receive, send: Send,
+        name: str | None, raw_header: str | None,
+    ) -> None:
+        try:
+            path = project_context.resolve_request_binding(raw_header, name)
+        except project_context.ProjectBindingError as exc:
+            response = JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status_code)
+            await response(scope, receive, send)
+            return
+        if path is None:
+            response = JSONResponse(
+                {"ok": False, "error": "no project is bound to this request"},
+                status_code=400,
+            )
+            await response(scope, receive, send)
+            return
+        exists = (path / ".magnolia").is_dir()
+        response = JSONResponse(
+            {"ok": exists, "project": path.name, "project_dir": str(path)},
+            status_code=200 if exists else 404,
+        )
+        await response(scope, receive, send)
+
+
 def _run_http(host: str, port: int) -> None:
     token_file = os.environ.get("COMPCHEM_TOOLS_AUTH_TOKEN_FILE")
-    if token_file is None:
+    if token_file is None and not project_context.shared_mode():
         mcp.run(transport="streamable-http", host=host, port=port)
         return
-    app = _ToolServiceAuth(mcp.http_app(transport="streamable-http"), Path(token_file))
+    app: ASGIApp = _ProjectBinding(mcp.http_app(transport="streamable-http"))
+    if token_file is not None:
+        app = _ToolServiceAuth(app, Path(token_file))
     uvicorn.run(app, host=host, port=port, lifespan="on", timeout_graceful_shutdown=2)
 
 

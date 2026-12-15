@@ -39,16 +39,42 @@ V2_RESULT_CAP = 64_000
 _session_managers: dict[str, SessionManager] = {}
 
 
+_ACTIVE_PROJECT_RESOLVER = None
+
+
+def set_active_project_resolver(resolver) -> None:
+    """Register a callable returning the request-bound project dir (or None).
+
+    The shared compchem-tools daemon binds one project per HTTP request in a
+    ContextVar; this hook lets the capture decorator see it without importing
+    compchem_tools from compchem_memory.
+    """
+    global _ACTIVE_PROJECT_RESOLVER
+    _ACTIVE_PROJECT_RESOLVER = resolver
+
+
 def _resolve_project_dir(project_dir: str | None) -> str:
-    """Resolve the project dir the same way the tools do: explicit kwarg, else
-    the server's pinned MAGNOLIA_PROJECT_DIR, else cwd.
+    """Resolve the project dir the same way the tools do: the request-bound
+    project (shared daemon), else the explicit kwarg, else the server's pinned
+    MAGNOLIA_PROJECT_DIR, else cwd.
+
+    The bound project comes FIRST: the decorator runs before the tool's own
+    project_dir confinement, so an unvalidated foreign kwarg must never open,
+    log into, or drain notices from another project's store. A bound request
+    logs to its own project; the tool then refuses the foreign argument.
 
     History: the decorator used the raw kwarg with a "." fallback, so tools
     called without project_dir (the normal case from opencode) logged their
     session events to a stray store at the server's cwd (repo root) and drained
     .distill-notices from that wrong store — notices pushed to the real project
     store were never delivered (1003 piled up undrained over 7 weeks)."""
-    return resolve_project_dir(project_dir, os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
+    if _ACTIVE_PROJECT_RESOLVER is not None:
+        active = _ACTIVE_PROJECT_RESOLVER()
+        if active:
+            return str(Path(active).resolve())
+    if project_dir is not None and str(project_dir).strip() != "":
+        return resolve_project_dir(project_dir, os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
+    return resolve_project_dir(None, os.environ.get("MAGNOLIA_PROJECT_DIR", "."))
 
 
 def get_session_manager(project_dir: str, project_id: str | None = None) -> SessionManager:

@@ -110,6 +110,119 @@ daemon.
 5. **`perspicacite`** remains in the server-wide config because it is optional
    and shared. That is intentional.
 
+## Permanent design (agreed 2026-12-14)
+
+One server per tree. One shared `compchem-tools` daemon per tree. The project
+is bound per request, not per process.
+
+1. **Server.** Start without a project pin. `MAGNOLIA_PROJECT_DIR` is not
+   exported to `opencode serve`; it is passed only to the daemon, if one is
+   started.
+2. **Config.** Each project directory's `opencode.json` is authoritative. The
+   server-wide config is a clean skeleton (schema, model from
+   `llm-setup.json`, the desktop plugin, optional `perspicacite`), not a clone
+   of the first project's file.
+3. **Tools.** One HTTP daemon per tree. Each request carries
+   `X-Magnolia-Project-Dir` (remote MCP headers), with `/p/<name>/mcp` as a
+   fallback route. A `contextvars.ContextVar` replaces the four environment
+   reads in `server.py` (80, 268, 704, 808) and `view.py:34`. The background
+   poller sweeps every `projects/*/.magnolia/runs`. Every `project_dir`
+   argument must resolve inside the bound project, or the call fails.
+4. **Memory.** Unchanged: one local MCP per location, pinned by that
+   location's config.
+5. **Permissions.** Drop `~/repos/**` from the template and from every project
+   config; confine each project to its own directory plus read-only shared
+   paths. The daemon's project-dir check is the second layer.
+6. **Health.** Merge the session's config over the serve config; report `na`
+   as not-ok; never fall back to another project.
+7. **Acceptance.** One server, three locations (bots, gui, xiulian): each reads
+   its own goal and writes only its own store, the health badge follows the
+   selected project, a foreign `project_dir` is refused, and `--stop` cannot
+   kill another project's process.
+
+Phases:
+
+| Phase | Content | Status |
+|---|---|---|
+| 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
+| 1 | Shared multi-project tools daemon | done 2026-12-15, opt-in via `MAGNOLIA_TOOLS_SHARED=1` |
+| 2 | The four launcher/plugin bugs from the review | next |
+| 3 | Permission boundary | after 1 |
+| 4 | Three-project smoke test, then consider the default | last |
+
+## Interface contract with gui (2026-12-14)
+
+- **Health merge.** Base = the serve skeleton; overlay = the session's
+  `opencode.json`. Merge `mcp.servers` per server name (the session wins).
+  Keep `model`, `logLevel`, `plugins`, `$schema` and `permissions` from the
+  skeleton. No fallback to `MAGNOLIA_PROJECT_DIR` or `projects/front`.
+- **Health route.** `X-Magnolia-Project-Dir` is authoritative for MCP and
+  health. `GET /p/<name>/health` returns 200 only when the project is bound and
+  its `.magnolia` exists; 404 for an unknown project; 400 for a missing or
+  foreign path. A plain `GET /` is liveness only.
+- **Serve config.** `$STATE_DIR/opencode-serve.json`; the skeleton keeps the
+  desktop plugin entry and its `repoRoot`, `pythonBin`, `serveConfigPath` and
+  `wslDistro` options.
+- **Viewer tool.** `magnolia_view_structure` must bind to the session project.
+  If the plugin API does not expose `context.directory`, move the tool behind
+  the daemon header or disable it in per-project mode.
+- **Ownership.** Review bug 3 (health) is gui's; bugs 1, 2 and 4 are launcher
+  work. The two `.opencode/plugins` path bugs are core plugin work.
+
+## Tools contract with bots (2026-12-14)
+
+Every client — the desktop server, a headless `--standalone run`, a CLI —
+reaches `compchem-tools` the same way:
+
+- one daemon per tree, one port (e.g. 8201);
+- URL `http://127.0.0.1:<port>/mcp`;
+- header `X-Magnolia-Project-Dir: <absolute canonical project directory>`;
+- fallback route `/p/<name>/mcp` for clients without header support;
+- health `GET /p/<name>/health`, 200 only when the project is bound and its
+  `.magnolia` exists;
+- the daemon canonicalises the path, requires it under
+  `<tree>/opencode_cc_mem/projects/`, and confines every `project_dir`
+  argument to the bound project.
+
+The memory MCP is unchanged: local, one per location, pinned by that
+location's `opencode.json`.
+
+The read-only policy (`MAGNOLIA_MEMORY_READONLY=1`) is **per run, not per
+project**. It stays in the parent environment of a `--standalone` run. It must
+not go into the location config, or interactive sessions in the same project
+would also lose the write tools. If a lane ever runs on the shared server, use
+a per-run `OPENCODE_CONFIG` overlay for the environment value.
+
+## Shared mode (Phase 1, opt-in)
+
+Set `MAGNOLIA_TOOLS_SHARED=1` for the launcher, the desktop service and the
+agents daemon. The flag stays off by default until Phase 4.
+
+- **Port and owner.** `compchem-tools-daemon.sh` uses one tree port: v2 8201,
+  v1 master 8001, v1 non-master 8101 (or `COMPCHEM_TOOLS_PORT`). The owner
+  sidecar is `shared:<real tree root>`. A project-pinned daemon and the shared
+  daemon refuse to attach to or stop each other on one port.
+- **Rendered configs.** `magnolia`, `magnolia-desktop` and
+  `magnolia-agents-daemon` write `compchem-tools` with the shared URL and
+  `headers: {"X-Magnolia-Project-Dir": <realpath of the project>}`.
+- **Request binding.** The server binds each request from the header, or from
+  `/p/<name>/mcp` for clients without header support. A request with neither
+  is 400 in shared mode; a blank or conflicting header is 400. An omitted
+  `project_dir` defaults to the bound project; an explicit `project_dir`
+  outside it is refused (403).
+- **Sessions.** The streamable HTTP session manager keeps one task per
+  `Mcp-Session-Id`, started at initialize. The server records the session's
+  project at initialize and refuses that session id from another project with
+  403; DELETE removes the record.
+- **Capture and shell.** `run_shell` sets `MAGNOLIA_PROJECT_DIR` for
+  `magnolia-run`; `@captured` uses the bound project through a resolver hook.
+- **Health.** `GET /p/<name>/health` is 200 only when the project exists and
+  its `.magnolia` exists; unknown project 404; bad or conflicting path 400.
+  `GET /health` checks the header's project.
+- **Poller.** The background sweep visits every `projects/*/.magnolia/runs`.
+
+Legacy (flag unset) keeps the per-project daemon and per-project ports.
+
 ## How to try it
 
 ```bash

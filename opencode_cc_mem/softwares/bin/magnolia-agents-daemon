@@ -455,6 +455,8 @@ def _tools_port(agent: str, root: str) -> int:
     base = 8001 if branch == "master" else 8101
     if _opencode_bin() != "opencode":
         base = 8201
+    if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
+        return base
     out = subprocess.run(
         ["cksum"], input=agent.encode(), stdout=subprocess.PIPE, check=True,
     ).stdout.decode().split()[0]
@@ -530,6 +532,17 @@ def _render_project_config(root: str, agent: str) -> None:
             str(project_dir / ".magnolia" / "boot-context.md"),
             str(project_dir / ".magnolia" / "audit-report.md"),
         ]
+    if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
+        mcp = cfg.get("mcp", {})
+        servers = mcp.get("servers") if isinstance(mcp, dict) else None
+        if not isinstance(servers, dict):
+            servers = mcp
+        ct = servers.get("compchem-tools") if isinstance(servers, dict) else None
+        if isinstance(ct, dict):
+            hdrs = ct.get("headers")
+            hdrs = dict(hdrs) if isinstance(hdrs, dict) else {}
+            hdrs["X-Magnolia-Project-Dir"] = os.path.realpath(str(project_dir))
+            ct["headers"] = hdrs
     (project_dir / ".magnolia").mkdir(parents=True, exist_ok=True)
     _atomic_write_text(project_dir / ".magnolia" / ".active-project", agent)
     _atomic_write_text(project_dir / "opencode.json",
@@ -640,6 +653,12 @@ def default_runner(agent: str, project_dir: str, root: str, prompt: str,
             "OPENCODE_DB",
             str(Path.home() / ".local/share/opencode/opencode-v2.db"))
     _render_project_config(root, agent)
+    # Start (or reuse) the daemon on the same port the rendered config names,
+    # even when the parent env carries a stale COMPCHEM_TOOLS_PORT or no
+    # MAGNOLIA_OPENCODE_V2 marker.
+    env["COMPCHEM_TOOLS_PORT"] = str(_tools_port(agent, root))
+    if _opencode_bin() != "opencode":
+        env["MAGNOLIA_OPENCODE_V2"] = "1"
     _ensure_tools_daemon(root, env)
     # Legacy letters resume the lane's one session. Always-on letters may name
     # a thread key, which gets an independent session slot in the same file.
