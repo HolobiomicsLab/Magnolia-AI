@@ -85,10 +85,15 @@ test("parseHealthProbeStdout validates and normalizes probe JSON", () => {
 test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF block, symlinks, and missing config", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "magnolia-health-test-"));
   const healthyServer = createServer((req, res) => {
-    res.writeHead(req.url === "/api/health" ? 200 : 405, {
+    const headerDir = String(req.headers["x-magnolia-project-dir"] || "");
+    const ok =
+      req.url === "/api/health" ||
+      req.url === "/p/front/health" ||
+      (req.url === "/health" && headerDir.endsWith("/projects/front"));
+    res.writeHead(ok ? 200 : req.url === "/health" ? 400 : 404, {
       "Content-Type": "application/json",
     });
-    res.end(JSON.stringify({ status: "healthy" }));
+    res.end(JSON.stringify({ status: ok ? "healthy" : "error" }));
   });
   const failingServer = createServer((_req, res) => {
     res.writeHead(503, { "Content-Type": "application/json" });
@@ -134,6 +139,7 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
             "compchem-tools": {
               type: "remote",
               url: `http://127.0.0.1:${okPort}/mcp`,
+              headers: { "X-Magnolia-Project-Dir": join(codeRoot, "projects", "front") },
               disabled: false,
             },
             "compchem-memory": {
@@ -176,6 +182,36 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
     assert.match(parsed1.memory.detail, /deepseek-v4-flash/);
     assert.equal(parsed1.perspicacite.state, "up");
     assert.equal(parsed1.cluster.state, "na");
+
+    // 1b) Shared daemon health sends the exact configured header to GET /health;
+    //     a foreign path whose basename matches a valid project (front) is 400 -> down.
+    writeFileSync(
+      join(frontDir, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          servers: {
+            "compchem-tools": {
+              type: "remote",
+              url: `http://127.0.0.1:${okPort}/mcp`,
+              headers: { "X-Magnolia-Project-Dir": "/tmp/other/front" },
+              disabled: false,
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const specShared = buildTargetCommand(
+      { mode: "local", repoRoot: repo, pythonBin: "python3" },
+      ["python3", "-c", HEALTH_BOOTSTRAP_EXPR, HEALTH_PROBE_B64, frontDir, serveCfg],
+      { requirePty: false },
+    );
+    specShared.env = { ...process.env, HPC_TUNNEL_ENV: join(scratch, "no-tunnel.env") };
+    const runShared = await runCommandSpec(specShared);
+    assert.equal(runShared.exitCode, 0, runShared.stderr);
+    const parsedShared = parseHealthProbeStdout(runShared.stdout, repo, frontDir);
+    assert.equal(parsedShared.tools.state, "down");
+    assert.match(parsedShared.tools.detail, /HTTP 400/);
 
     // 2) Without serveConfigPath, symlinked external lane resolves workspaceLabel via
     //    Python realpath match, and non-loopback/file:// SSRF URLs + HTTP 503 are marked down.

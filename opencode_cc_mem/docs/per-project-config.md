@@ -148,7 +148,7 @@ Phases:
 | 1 | Shared multi-project tools daemon | done 2026-12-15, opt-in via `MAGNOLIA_TOOLS_SHARED=1` |
 | 2 | The four launcher/plugin bugs from the review | done 2026-12-15 |
 | 3 | Permission boundary | done 2026-12-15 |
-| 4 | Three-project smoke test, then consider the default | last |
+| 4 | Three-project smoke test, then consider the default | staging smoke passed 2026-12-15; default decision pending |
 
 ## Interface contract with gui (2026-12-14)
 
@@ -250,6 +250,27 @@ the tree or sibling inboxes.
 The shared daemon's bound-project check (`project_dir` must equal the
 request's project) is the second layer for tool calls. Renderers keep the
 template `permissions` array and merge/dedupe any legacy v1 translation.
+
+## Phase 4 smoke (2026-12-15)
+
+Staging tree with three project stores (bots, gui, xiulian), configs rendered
+in shared mode (`X-Magnolia-Project-Dir` headers), one shared daemon on a test
+port:
+
+- Each project's `run_shell` read its own `.magnolia/GOAL.md` through
+  `MAGNOLIA_PROJECT_DIR` and wrote its marker only to its own
+  `.magnolia/sessions/*.jsonl`.
+- `GET /p/<name>/health` returned 200 with its own name for each project;
+  unknown project 404; `GET /health` with the header returned the project's
+  own name.
+- A foreign `project_dir` (gui while bound to bots) was refused.
+- Reusing bots' `Mcp-Session-Id` with gui's header was refused (403).
+- A project-pinned daemon `stop` refused to stop the shared daemon; shared
+  `stop` cleaned pid/sidecar.
+- Live rollout after merge: dev projects xiulian/gui/bots got
+  `model-overrides.json` permissions for the tree/worktrees and inboxes; all
+  10 `exp` project configs were re-rendered; `opencode-serve.json` refreshed
+  with `magnolia-desktop --configure-only --per-project-config`.
 
 ## How to try it
 
