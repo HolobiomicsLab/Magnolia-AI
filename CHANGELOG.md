@@ -5,13 +5,14 @@ Keep Unreleased empty until there is a user-facing change to add as a bullet.
 
 ## Unreleased
 
-## 2.2.0 - 2026-12-10
+## 2.2.0 - 2026-12-16
 
 First numbered release since the tag `magnolia-v2.1.0-collegium` (13 November 2026).
 
 ### Added
 
 - `./install.sh`: one command creates the environment, installs both packages and links `magnolia`. (#36)
+- `magnolia-install`, a one-stop installer: `./opencode_cc_mem/softwares/bin/magnolia-install --run --project my_project` runs the core install, the pinned OpenCode 2.3.0, sign-in, the model choice, the first project, Node, OpenCode Desktop, the desktop plugin, the boot service and the first launch. Without `--run` it prints the plan and changes nothing.
 - `magnolia doctor [project]`: a health check of Python, OpenCode, the memory model and the tools daemon. (#36)
 - `magnolia service status|start|stop|restart` for the OpenCode v2 background service. (#37)
 - Goal mode: `python3 -m router_runner.front goal start|status|approve|reject`. (#38)
