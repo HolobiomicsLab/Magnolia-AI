@@ -32,8 +32,8 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _tree(tmp_path: Path, projects=("gui", "bots")) -> Path:
-    repo = tmp_path / "tree"
+def _tree(tmp_path: Path, projects=("gui", "bots"), name: str = "tree") -> Path:
+    repo = tmp_path / name
     for name in projects:
         (repo / "opencode_cc_mem" / "projects" / name / ".magnolia").mkdir(parents=True)
     plugin = repo / "opencode_cc_mem" / "desktop_plugin"
@@ -293,6 +293,76 @@ def test_per_project_launcher_refuses_pinned_and_other_tree_servers(tmp_path, mo
     finally:
         other_server.terminate()
         other_server.wait(timeout=5)
+
+
+def test_dead_pid_marker_does_not_masquerade_as_live_server(tmp_path, monkeypatch):
+    repo, port, state, bin_dir, fake, args_file = _reuse_setup(tmp_path, monkeypatch)
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    _write_pidfile(state, port, dead.pid)
+    (state / f"serve-{port}.mode").write_text(
+        f"mode=per-project\npid={dead.pid}\nrepo={repo.resolve()}\nproject=gui\n",
+        encoding="utf-8",
+    )
+    script = tmp_path / "other_listener.py"
+    script.write_text(
+        "import http.server, sys\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200); self.end_headers()\n"
+        "    def log_message(self, *a): pass\n"
+        "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
+        encoding="utf-8",
+    )
+    listener = subprocess.Popen([sys.executable, str(script), str(port)])
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.05)
+    try:
+        result = _run_desktop(
+            repo, "--desktop", "--per-project-config", "--port", str(port),
+            env_extra={"OPENCODE_BIN": str(fake), "DESKTOP_ARGS_FILE": str(args_file)},
+            path_prefix=bin_dir,
+        )
+        assert result.returncode != 0
+        assert "already in use" in result.stderr
+        assert "held by a" not in result.stderr
+    finally:
+        listener.terminate()
+        listener.wait(timeout=5)
+
+
+def test_env_fallback_repo_symlink_and_space_path(tmp_path, monkeypatch):
+    for case, (name, make_link) in enumerate((("tree with space", False), ("tree", True))):
+        base = tmp_path / f"case{case}"
+        repo = _tree(base, name=name)
+        _write_setup(repo)
+        env_repo = repo
+        if make_link:
+            link = base / "repo-link"
+            link.symlink_to(repo)
+            env_repo = link
+        port = _free_port()
+        bin_dir = base / "bin"
+        fake = _fake_opencode(bin_dir)
+        args_file = base / "args.txt"
+        _fake_desktop(bin_dir, args_file)
+        server = _start_fake_serve(base, port, "per-project", env_repo)
+        _write_pidfile(repo / "state", port, server.pid)
+        try:
+            result = _run_desktop(
+                repo, "--desktop", "--per-project-config", "--port", str(port),
+                env_extra={"OPENCODE_BIN": str(fake), "DESKTOP_ARGS_FILE": str(args_file)},
+                path_prefix=bin_dir,
+            )
+            assert result.returncode == 0, (name, result.stderr)
+            assert "reusing the Magnolia server" in result.stderr
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
 
 
 def _function(path: Path, name: str) -> str:

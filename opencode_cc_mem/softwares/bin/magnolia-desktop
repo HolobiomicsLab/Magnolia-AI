@@ -297,15 +297,24 @@ serve_meta_of_pid() {
   if [ -z "$mode" ]; then
     if [ -r "/proc/$pid/environ" ]; then
       env_dump="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null || true)"
+      case "$(printf '%s\n' "$env_dump" | sed -n 's/^MAGNOLIA_PER_PROJECT_CONFIG=//p' | head -1)" in
+        1) mode="per-project" ;;
+        0) mode="pinned" ;;
+        *) mode="unknown" ;;
+      esac
+      repo="$(printf '%s\n' "$env_dump" | sed -n 's/^MAGNOLIA_REPO_ROOT=//p' | head -1 || true)"
     else
       env_dump="$(ps eww -p "$pid" 2>/dev/null || true)"
+      case " $env_dump " in
+        *" MAGNOLIA_PER_PROJECT_CONFIG=1 "*) mode="per-project" ;;
+        *" MAGNOLIA_PER_PROJECT_CONFIG=0 "*) mode="pinned" ;;
+        *) mode="unknown" ;;
+      esac
+      repo="$(printf '%s\n' "$env_dump" | grep -o 'MAGNOLIA_REPO_ROOT=[^ ]*' | head -1 | cut -d= -f2- || true)"
     fi
-    case "$env_dump" in
-      *MAGNOLIA_PER_PROJECT_CONFIG=1*) mode="per-project" ;;
-      *MAGNOLIA_PER_PROJECT_CONFIG=0*) mode="pinned" ;;
-      *) mode="unknown" ;;
-    esac
-    repo="$(printf '%s\n' "$env_dump" | grep -o 'MAGNOLIA_REPO_ROOT=[^ ]*' | head -1 | cut -d= -f2- || true)"
+  fi
+  if [ -n "$repo" ]; then
+    repo="$(cd -P "$repo" 2>/dev/null && pwd -P || printf '%s' "$repo")"
   fi
   printf '%s\t%s\n' "${mode:-unknown}" "${repo:-}"
 }
@@ -564,6 +573,8 @@ def _template_cfg():
         .replace("@@PYTHON@@", _jstr(python_bin))
         .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
         .replace("@@COMPCHEM_TOOLS_PORT@@", _jstr(tools_port))
+        .replace("@@PROJECT_PIN@@",
+                 "1" if project == os.environ.get("MAGNOLIA_FRONT_PROJECT", "front") else "0")
     )
     tcfg = json.loads(raw)
     if setup.get("main_model"):
@@ -854,6 +865,7 @@ if [ -n "$listeners" ]; then
     kill_tracked_or_opencode_port KILL "$PORT"
     listeners="$(port_pids "$PORT" | tr '\n' ' ')"
     listeners="${listeners% }"
+    rm -f "$STATE_DIR/serve-${PORT}.mode"
     if [ -n "$listeners" ]; then
       die "port :$PORT is still held by a non-opencode process"
     fi
@@ -863,20 +875,21 @@ if [ -n "$listeners" ]; then
     case "$reuse_pid" in
       ""|*[!0-9]*) reuse_pid="" ;;
     esac
-    live_meta=""
+    live_tracked=0
     live_mode=""
     live_repo=""
-    if [ -n "$reuse_pid" ]; then
+    if [ -n "$reuse_pid" ] \
+        && kill -0 "$reuse_pid" 2>/dev/null \
+        && is_opencode_pid "$reuse_pid" \
+        && pid_is_listener "$reuse_pid" "$listeners"; then
+      live_tracked=1
       live_meta="$(serve_meta_of_pid "$reuse_pid")"
       live_mode="${live_meta%%$'\t'*}"
       live_repo="${live_meta#*$'\t'}"
     fi
     repo_real="$(cd -P "$REPO_ROOT" 2>/dev/null && pwd -P)"
     reuse_ok=0
-    if [ "$RUN_MODE" = "desktop" ] && [ -n "$reuse_pid" ] \
-        && kill -0 "$reuse_pid" 2>/dev/null \
-        && is_opencode_pid "$reuse_pid" \
-        && pid_is_listener "$reuse_pid" "$listeners"; then
+    if [ "$RUN_MODE" = "desktop" ] && [ "$live_tracked" = "1" ]; then
       if [ "$PER_PROJECT_CONFIG" = "1" ]; then
         # One per-project server serves every project of the same tree.
         if [ "$live_mode" = "per-project" ] && [ -n "$live_repo" ] && [ "$live_repo" = "$repo_real" ]; then
@@ -891,11 +904,11 @@ if [ -n "$listeners" ]; then
     if [ "$reuse_ok" = "1" ]; then
       REUSE_SERVE=1
       log "reusing the Magnolia server already on :$PORT (pid $reuse_pid)"
-    elif [ "$PER_PROJECT_CONFIG" = "1" ] && [ "$live_mode" = "pinned" ]; then
+    elif [ "$live_tracked" = "1" ] && [ "$PER_PROJECT_CONFIG" = "1" ] && [ "$live_mode" = "pinned" ]; then
       die "port :$PORT is held by a pinned (single-project) server; restart it with --per-project-config or pass --replace/--stop"
-    elif [ "$PER_PROJECT_CONFIG" != "1" ] && [ "$live_mode" = "per-project" ]; then
+    elif [ "$live_tracked" = "1" ] && [ "$PER_PROJECT_CONFIG" != "1" ] && [ "$live_mode" = "per-project" ]; then
       die "port :$PORT is held by a per-project server; add --per-project-config or pass --replace/--stop"
-    elif [ "$PER_PROJECT_CONFIG" = "1" ] && [ "$live_mode" = "per-project" ] \
+    elif [ "$live_tracked" = "1" ] && [ "$PER_PROJECT_CONFIG" = "1" ] && [ "$live_mode" = "per-project" ] \
         && [ -n "$live_repo" ] && [ "$live_repo" != "$repo_real" ]; then
       die "port :$PORT is held by a per-project server for another tree ($live_repo); pass --replace/--stop"
     else
