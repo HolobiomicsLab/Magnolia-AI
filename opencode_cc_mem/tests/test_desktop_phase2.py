@@ -54,9 +54,9 @@ def _write_setup(repo: Path, main_model: str = "test/model") -> None:
     )
 
 
-def _desktop_cmd(repo: Path, *args: str) -> list[str]:
+def _desktop_cmd(repo: Path, *args: str, repo_arg: Path | None = None) -> list[str]:
     return [
-        str(DESKTOP), "--repo-root", str(repo), "--project", "gui",
+        str(DESKTOP), "--repo-root", str(repo_arg or repo), "--project", "gui",
         "--plugin-dir", str(repo / "opencode_cc_mem" / "desktop_plugin"),
         "--python", sys.executable,
         "--state-dir", str(repo / "state"),
@@ -65,7 +65,8 @@ def _desktop_cmd(repo: Path, *args: str) -> list[str]:
 
 
 def _run_desktop(repo: Path, *args: str, env_extra: dict | None = None,
-                 path_prefix: Path | None = None) -> subprocess.CompletedProcess:
+                 path_prefix: Path | None = None,
+                 repo_arg: Path | None = None) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in _CLEAR_ENV}
     env["MAGNOLIA_ALLOW_NONMASTER"] = "1"
     env["HOME"] = str(repo / "home")
@@ -74,7 +75,8 @@ def _run_desktop(repo: Path, *args: str, env_extra: dict | None = None,
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        _desktop_cmd(repo, *args), capture_output=True, text=True, env=env, timeout=40,
+        _desktop_cmd(repo, *args, repo_arg=repo_arg),
+        capture_output=True, text=True, env=env, timeout=40,
     )
 
 
@@ -109,13 +111,17 @@ def test_per_project_serve_config_is_a_clean_skeleton(tmp_path):
     assert servers["perspicacite"]["type"] == "remote"
     perms = cfg.get("permissions")
     assert isinstance(perms, list)
-    root = str(repo)
+    root = str(repo.resolve())
     assert {"action": "external_directory", "resource": "*", "effect": "deny"} in perms
-    assert {"action": "external_directory",
-            "resource": f"{root}/opencode_cc_mem/*", "effect": "allow"} in perms
-    assert {"action": "edit",
-            "resource": f"{root}/opencode_cc_mem/*", "effect": "deny"} in perms
+    for rel in ("rules/*", "AGENTS.md", ".opencode/*", "docs/*"):
+        resource = f"{root}/opencode_cc_mem/{rel}"
+        assert {"action": "external_directory", "resource": resource, "effect": "allow"} in perms
+        assert {"action": "read", "resource": resource, "effect": "allow"} in perms
+        assert {"action": "edit", "resource": resource, "effect": "deny"} in perms
     assert {"action": "shell", "resource": "*", "effect": "deny"} in perms
+    assert not any(p["resource"] == f"{root}/opencode_cc_mem/*" for p in perms)
+    # The shared skeleton has no per-project own-entry alias allow.
+    assert not any("projects/gui/*" in p["resource"] for p in perms)
     assert "~/repos/**" not in json.dumps(perms)
     assert "@@MAGNOLIA_ROOT@@" not in json.dumps(perms)
     plugins = cfg.get("plugins")
@@ -123,6 +129,18 @@ def test_per_project_serve_config_is_a_clean_skeleton(tmp_path):
     opts = plugins[0]["options"]
     assert opts["repoRoot"] == str(repo)
     assert opts["pythonBin"] == sys.executable
+
+    # A symlinked --repo-root still renders canonical shared-path resources.
+    link = tmp_path / "tree-link"
+    link.symlink_to(repo)
+    symlinked = _run_desktop(
+        repo, "--dry-run", "--serve", "--per-project-config", repo_arg=link,
+    )
+    assert symlinked.returncode == 0, symlinked.stderr
+    sym_perms = _rendered_config(symlinked)["permissions"]
+    assert {"action": "edit",
+            "resource": f"{root}/opencode_cc_mem/rules/*", "effect": "deny"} in sym_perms
+    assert all(str(link) not in json.dumps(p) for p in sym_perms)
 
     legacy = _run_desktop(repo, "--dry-run", "--serve")
     assert legacy.returncode == 0, legacy.stderr

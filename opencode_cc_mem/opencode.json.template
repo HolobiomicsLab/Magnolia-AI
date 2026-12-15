@@ -4,9 +4,18 @@
   "logLevel": "INFO",
   "permissions": [
     { "action": "external_directory", "resource": "*", "effect": "deny" },
-    { "action": "external_directory", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/*", "effect": "allow" },
-    { "action": "read", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/*", "effect": "allow" },
-    { "action": "edit", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/*", "effect": "deny" },
+    { "action": "external_directory", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/rules/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/AGENTS.md", "effect": "allow" },
+    { "action": "external_directory", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/.opencode/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/docs/*", "effect": "allow" },
+    { "action": "read", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/rules/*", "effect": "allow" },
+    { "action": "read", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/AGENTS.md", "effect": "allow" },
+    { "action": "read", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/.opencode/*", "effect": "allow" },
+    { "action": "read", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/docs/*", "effect": "allow" },
+    { "action": "edit", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/rules/*", "effect": "deny" },
+    { "action": "edit", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/AGENTS.md", "effect": "deny" },
+    { "action": "edit", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/.opencode/*", "effect": "deny" },
+    { "action": "edit", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/docs/*", "effect": "deny" },
     { "action": "shell", "resource": "*", "effect": "deny" }
   ],
   "plugin": [

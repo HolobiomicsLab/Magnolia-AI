@@ -228,16 +228,28 @@ Legacy (flag unset) keeps the per-project daemon and per-project ports.
 The template and every rendered project config (and the shared serve skeleton)
 carry the same ordered `permissions` rules:
 
-- `external_directory`: deny `*`, then allow `<tree>/opencode_cc_mem/*`;
-- `read`: allow `<tree>/opencode_cc_mem/*`;
-- `edit`: deny `<tree>/opencode_cc_mem/*` (the shared tree is read-only);
+- `external_directory`: deny `*`, then allow the tree's read-only shared paths
+  (`<tree>/opencode_cc_mem/rules/*`, `AGENTS.md`, `.opencode/*`, `docs/*`);
+- `read`: allow those same shared paths;
+- `edit`: deny those same shared paths;
 - `shell`: deny `*` (shell work goes through the `run_shell` MCP tool).
 
-A session reaches only its own location plus the tree's shared paths
-read-only. The blanket `~/repos/**` and `~/elise/**` allows are gone. The
-shared daemon's bound-project check (`project_dir` must equal the request's
-project) is the second layer for tool calls. Renderers keep the template
-`permissions` array and merge/dedupe any legacy v1 translation.
+A session can edit its own location and read only the shared paths above.
+Sibling projects under `projects/`, `.magnolia/` and `logs/` stay denied. The
+blanket `~/repos/**` and `~/elise/**` allows are gone. `@@MAGNOLIA_ROOT@@` is
+substituted as the canonical real path in all three renderers.
+
+Per-project renders also add `external_directory` allow for the project's own
+entry path `<tree>/opencode_cc_mem/projects/<name>/*` (the alias path of a
+symlinked data-root store); the shared serve skeleton does not. A project may
+append its own rules in `projects/<name>/.magnolia/model-overrides.json`
+(`permissions` list, valid dict entries only); they come after the template
+rules, so the last matching rule wins. Dev projects use this for edit scope on
+the tree or sibling inboxes.
+
+The shared daemon's bound-project check (`project_dir` must equal the
+request's project) is the second layer for tool calls. Renderers keep the
+template `permissions` array and merge/dedupe any legacy v1 translation.
 
 ## How to try it
 

@@ -569,7 +569,7 @@ def _template_cfg():
     raw = (
         tpl_path.read_text(encoding="utf-8")
         .replace("@@PROJECT@@", _jstr(project))
-        .replace("@@MAGNOLIA_ROOT@@", _jstr(repo_root))
+        .replace("@@MAGNOLIA_ROOT@@", _jstr(os.path.realpath(repo_root)))
         .replace("@@PYTHON@@", _jstr(python_bin))
         .replace("@@MEMORY_ENABLED@@", "true" if mem_on else "false")
         .replace("@@COMPCHEM_TOOLS_PORT@@", _jstr(tools_port))
