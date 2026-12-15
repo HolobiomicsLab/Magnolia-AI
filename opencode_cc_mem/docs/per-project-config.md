@@ -147,7 +147,7 @@ Phases:
 | 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
 | 1 | Shared multi-project tools daemon | done 2026-12-15, opt-in via `MAGNOLIA_TOOLS_SHARED=1` |
 | 2 | The four launcher/plugin bugs from the review | done 2026-12-15 |
-| 3 | Permission boundary | after 1 |
+| 3 | Permission boundary | done 2026-12-15 |
 | 4 | Three-project smoke test, then consider the default | last |
 
 ## Interface contract with gui (2026-12-14)
@@ -222,6 +222,22 @@ agents daemon. The flag stays off by default until Phase 4.
 - **Poller.** The background sweep visits every `projects/*/.magnolia/runs`.
 
 Legacy (flag unset) keeps the per-project daemon and per-project ports.
+
+## Permission boundary (Phase 3)
+
+The template and every rendered project config (and the shared serve skeleton)
+carry the same ordered `permissions` rules:
+
+- `external_directory`: deny `*`, then allow `<tree>/opencode_cc_mem/*`;
+- `read`: allow `<tree>/opencode_cc_mem/*`;
+- `edit`: deny `<tree>/opencode_cc_mem/*` (the shared tree is read-only);
+- `shell`: deny `*` (shell work goes through the `run_shell` MCP tool).
+
+A session reaches only its own location plus the tree's shared paths
+read-only. The blanket `~/repos/**` and `~/elise/**` allows are gone. The
+shared daemon's bound-project check (`project_dir` must equal the request's
+project) is the second layer for tool calls. Renderers keep the template
+`permissions` array and merge/dedupe any legacy v1 translation.
 
 ## How to try it
 

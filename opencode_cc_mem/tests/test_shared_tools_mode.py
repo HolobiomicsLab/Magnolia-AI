@@ -55,6 +55,12 @@ def test_agents_daemon_shared_port_and_config_header(tmp_path, monkeypatch):
     assert ct["headers"] == {
         "X-Magnolia-Project-Dir": os.path.realpath(str(project)),
     }
+    perms = cfg["permissions"]
+    assert {"action": "external_directory", "resource": "*", "effect": "deny"} in perms
+    assert {"action": "edit",
+            "resource": f"{root.resolve()}/opencode_cc_mem/*", "effect": "deny"} in perms
+    assert {"action": "shell", "resource": "*", "effect": "deny"} in perms
+    assert "~/repos" not in json.dumps(perms)
 
 
 def test_agents_daemon_runner_pins_daemon_port_in_env(tmp_path, monkeypatch):

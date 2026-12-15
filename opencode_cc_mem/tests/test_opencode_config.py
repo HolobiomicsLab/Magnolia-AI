@@ -33,6 +33,24 @@ def test_mcp_servers_registered():
     assert "compchem-tools" in cfg["mcp"]
 
 
+def test_template_confines_external_paths_to_read_only_shared_tree():
+    cfg = _rendered_template()
+    perms = cfg.get("permissions")
+    assert isinstance(perms, list)
+    assert "permission" not in cfg  # the blanket v1 block is gone
+    blob = json.dumps(perms)
+    assert "~/repos" not in blob and "~/elise" not in blob
+    root = "/tmp/magnolia-root"
+    assert {"action": "external_directory", "resource": "*", "effect": "deny"} in perms
+    assert {"action": "external_directory",
+            "resource": f"{root}/opencode_cc_mem/*", "effect": "allow"} in perms
+    assert {"action": "read",
+            "resource": f"{root}/opencode_cc_mem/*", "effect": "allow"} in perms
+    assert {"action": "edit",
+            "resource": f"{root}/opencode_cc_mem/*", "effect": "deny"} in perms
+    assert {"action": "shell", "resource": "*", "effect": "deny"} in perms
+
+
 def test_instructions_include_boot_context():
     cfg = _rendered_template()
     instructions = cfg.get("instructions", [])

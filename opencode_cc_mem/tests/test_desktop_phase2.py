@@ -107,7 +107,17 @@ def test_per_project_serve_config_is_a_clean_skeleton(tmp_path):
     servers = cfg["mcp"]["servers"]
     assert set(servers) == {"perspicacite"}
     assert servers["perspicacite"]["type"] == "remote"
-    assert "~/repos/**" not in json.dumps(cfg.get("permissions", []))
+    perms = cfg.get("permissions")
+    assert isinstance(perms, list)
+    root = str(repo)
+    assert {"action": "external_directory", "resource": "*", "effect": "deny"} in perms
+    assert {"action": "external_directory",
+            "resource": f"{root}/opencode_cc_mem/*", "effect": "allow"} in perms
+    assert {"action": "edit",
+            "resource": f"{root}/opencode_cc_mem/*", "effect": "deny"} in perms
+    assert {"action": "shell", "resource": "*", "effect": "deny"} in perms
+    assert "~/repos/**" not in json.dumps(perms)
+    assert "@@MAGNOLIA_ROOT@@" not in json.dumps(perms)
     plugins = cfg.get("plugins")
     assert isinstance(plugins, list) and len(plugins) == 1
     opts = plugins[0]["options"]
@@ -195,7 +205,7 @@ def _start_fake_serve(tmp_path: Path, port: int, mode: str, repo: Path,
     script.write_text(_FAKE_SERVE, encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k not in _CLEAR_ENV}
     env["MAGNOLIA_PER_PROJECT_CONFIG"] = "1" if mode == "per-project" else "0"
-    env["MAGNOLIA_REPO_ROOT"] = str(repo.resolve())
+    env["MAGNOLIA_REPO_ROOT"] = str(repo)
     proc = subprocess.Popen(
         [sys.executable, str(script), "serve", "--port", str(port)],
         cwd=str(cwd or repo), env=env,

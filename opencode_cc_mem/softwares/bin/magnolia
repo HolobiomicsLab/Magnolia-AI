@@ -630,14 +630,20 @@ if os.environ.get("MAGNOLIA_OPENCODE_V2") == "1":
         cfg["mcp"] = {"servers": {n: _v2_server(s) for n, s in mcp.items()}}
     cfg.pop("plugin", None)
     cfg.pop("instructions", None)
-    perms = []
+    # Template permissions (v2 ordered rules) are kept; legacy v1
+    # permission/tools entries are translated and merged without duplicates.
+    perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
     ext = (cfg.pop("permission", {}) or {}).get("external_directory", {})
     for pattern, verdict in ext.items():
         if verdict == "allow":
-            perms.append({"action": "edit", "resource": pattern, "effect": "allow"})
+            rule = {"action": "edit", "resource": pattern, "effect": "allow"}
+            if rule not in perms:
+                perms.append(rule)
     tools = cfg.pop("tools", {}) or {}
     if tools.get("bash") is False:
-        perms.append({"action": "shell", "resource": "*", "effect": "deny"})
+        rule = {"action": "shell", "resource": "*", "effect": "deny"}
+        if rule not in perms:
+            perms.append(rule)
     if perms:
         cfg["permissions"] = perms
 

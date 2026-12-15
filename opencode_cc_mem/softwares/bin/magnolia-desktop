@@ -596,7 +596,8 @@ if per_project == "1":
     if setup.get("main_model"):
         cfg["model"] = setup["main_model"]
     servers = {}
-    raw_tpl_mcp = _template_cfg().get("mcp", {})
+    tpl_cfg = _template_cfg()
+    raw_tpl_mcp = tpl_cfg.get("mcp", {})
     if isinstance(raw_tpl_mcp, dict):
         tpl_servers = raw_tpl_mcp.get("servers") if isinstance(raw_tpl_mcp.get("servers"), dict) else raw_tpl_mcp
         persp = tpl_servers.get("perspicacite") if isinstance(tpl_servers, dict) else None
@@ -605,6 +606,12 @@ if per_project == "1":
             if not persp.get("disabled", False):
                 servers["perspicacite"] = persp
     cfg["mcp"] = {"servers": servers}
+    # Shared server baseline permissions (external paths denied except the
+    # tree's read-only shared paths; shell denied). Each project's opencode.json
+    # adds the same boundary on top.
+    tpl_perms = tpl_cfg.get("permissions")
+    if isinstance(tpl_perms, list) and tpl_perms:
+        cfg["permissions"] = tpl_perms
 else:
     cfg = load_json_dict(project_ws / "opencode.json")
     if cfg is None:

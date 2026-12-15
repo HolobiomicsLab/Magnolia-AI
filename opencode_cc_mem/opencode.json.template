@@ -2,12 +2,13 @@
   "$schema": "https://opencode.ai/config.json",
   "tools": { "bash": false },
   "logLevel": "INFO",
-  "permission": {
-    "external_directory": {
-      "~/elise/**": "allow",
-      "~/repos/**": "allow"
-    }
-  },
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "deny" },
+    { "action": "external_directory", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/*", "effect": "allow" },
+    { "action": "read", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/*", "effect": "allow" },
+    { "action": "edit", "resource": "@@MAGNOLIA_ROOT@@/opencode_cc_mem/*", "effect": "deny" },
+    { "action": "shell", "resource": "*", "effect": "deny" }
+  ],
   "plugin": [
     ".opencode/plugins/magnolia-session-capture.ts",
     ".opencode/plugins/magnolia-auto-retrieval.ts",

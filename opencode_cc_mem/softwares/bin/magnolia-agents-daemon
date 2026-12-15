@@ -513,14 +513,18 @@ def _render_project_config(root: str, agent: str) -> None:
         cfg["mcp"] = {"servers": servers}
         cfg.pop("plugin", None)
         cfg.pop("instructions", None)
-        perms = []
+        perms = list(cfg.get("permissions")) if isinstance(cfg.get("permissions"), list) else []
         ext = (cfg.pop("permission", {}) or {}).get("external_directory", {})
         for pattern, verdict in ext.items():
             if verdict == "allow":
-                perms.append({"action": "edit", "resource": pattern, "effect": "allow"})
+                rule = {"action": "edit", "resource": pattern, "effect": "allow"}
+                if rule not in perms:
+                    perms.append(rule)
         tools = cfg.pop("tools", {}) or {}
         if tools.get("bash") is False:
-            perms.append({"action": "shell", "resource": "*", "effect": "deny"})
+            rule = {"action": "shell", "resource": "*", "effect": "deny"}
+            if rule not in perms:
+                perms.append(rule)
         if perms:
             cfg["permissions"] = perms
     else:
