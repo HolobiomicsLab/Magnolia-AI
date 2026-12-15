@@ -55,6 +55,7 @@ function logPath(directory: string): string {
   if (
     process.env.MAGNOLIA_PROJECT_WORKSPACE === "1" ||
     existsSync(join(directory, ".magnolia", "GOAL.md")) ||
+    existsSync(join(directory, "GOAL.md")) ||
     existsSync(join(directory, ".magnolia", "boot-context.md"))
   ) {
     return join(directory, ".magnolia", "auto-retrieval.jsonl")

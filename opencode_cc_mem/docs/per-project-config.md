@@ -146,7 +146,7 @@ Phases:
 |---|---|---|
 | 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
 | 1 | Shared multi-project tools daemon | done 2026-12-15, opt-in via `MAGNOLIA_TOOLS_SHARED=1` |
-| 2 | The four launcher/plugin bugs from the review | next |
+| 2 | The four launcher/plugin bugs from the review | done 2026-12-15 |
 | 3 | Permission boundary | after 1 |
 | 4 | Three-project smoke test, then consider the default | last |
 
