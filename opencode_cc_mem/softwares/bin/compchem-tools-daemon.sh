@@ -38,8 +38,12 @@ elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then
 else
   PY="$(command -v python3 2>/dev/null || echo "$ROOT/.venv/bin/python3")"
 fi
-PROJECT_DIR="${MAGNOLIA_PROJECT_DIR:-projects/communication}"
-PROJECT_NAME="$(basename "$PROJECT_DIR")"
+# Shared mode (MAGNOLIA_TOOLS_SHARED=1): one daemon per tree serves every
+# project; the server binds the project per request (X-Magnolia-Project-Dir
+# header or the /p/<name>/mcp route). One tree port (the base). The owner
+# sidecar names the tree so a project-pinned daemon or another tree refuses
+# to attach to it.
+SHARED="${MAGNOLIA_TOOLS_SHARED:-0}"
 
 # Deterministic per-project port. The daemon bakes MAGNOLIA_PROJECT_DIR into a
 # long-lived supervisor, so two projects must never share a port (2026-10-05
@@ -55,7 +59,15 @@ DAEMON_BRANCH="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 
 BASE_PORT=8001
 [ "$DAEMON_BRANCH" = "master" ] || BASE_PORT=8101
 [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ] && BASE_PORT=8201
-PORT="${COMPCHEM_TOOLS_PORT:-$(project_port "$PROJECT_NAME" "$BASE_PORT")}"
+if [ "$SHARED" = "1" ]; then
+  PROJECT_DIR=""
+  PROJECT_NAME="shared:$(cd "$ROOT" && pwd -P)"
+  PORT="${COMPCHEM_TOOLS_PORT:-$BASE_PORT}"
+else
+  PROJECT_DIR="${MAGNOLIA_PROJECT_DIR:-projects/communication}"
+  PROJECT_NAME="$(basename "$PROJECT_DIR")"
+  PORT="${COMPCHEM_TOOLS_PORT:-$(project_port "$PROJECT_NAME" "$BASE_PORT")}"
+fi
 HOST="127.0.0.1"
 LOG_DIR="$ROOT/opencode_cc_mem/logs"
 OUT_LOG="$LOG_DIR/compchem-tools-http.log"
@@ -160,6 +172,7 @@ start() {
     MAGNOLIA_ROOT="$ROOT" \
     MAGNOLIA_RULES_DIR="rules" \
     MAGNOLIA_PROJECT_DIR="$PROJECT_DIR" \
+    MAGNOLIA_TOOLS_SHARED="$SHARED" \
     COMPCHEM_TOOLS_TRANSPORT="http" \
     COMPCHEM_TOOLS_HOST="$HOST" \
     COMPCHEM_TOOLS_PORT="$PORT" \
@@ -172,6 +185,7 @@ start() {
     MAGNOLIA_ROOT="$ROOT" \
     MAGNOLIA_RULES_DIR="rules" \
     MAGNOLIA_PROJECT_DIR="$PROJECT_DIR" \
+    MAGNOLIA_TOOLS_SHARED="$SHARED" \
     COMPCHEM_TOOLS_TRANSPORT="http" \
     COMPCHEM_TOOLS_HOST="$HOST" \
     COMPCHEM_TOOLS_PORT="$PORT" \

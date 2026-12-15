@@ -494,7 +494,12 @@ render_config() {
     base=8001
     [ "$branch" = "master" ] || base=8101
     [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ] && base=8201
-    project_port="$(tools_port_for_project "${project:-unknown}" "$base")"
+    if [ "${MAGNOLIA_TOOLS_SHARED:-0}" = "1" ]; then
+        # Shared daemon: one tree port for every project.
+        project_port="$base"
+    else
+        project_port="$(tools_port_for_project "${project:-unknown}" "$base")"
+    fi
     if [ "${MAGNOLIA_MCP_SKILLS:-}" = "1" ]; then
         mcp_skills="$(_read_mcp_skills_servers "$PROJECTS_DIR/$project")"
     fi
@@ -635,6 +640,21 @@ if os.environ.get("MAGNOLIA_OPENCODE_V2") == "1":
         perms.append({"action": "shell", "resource": "*", "effect": "deny"})
     if perms:
         cfg["permissions"] = perms
+
+# Shared multi-project daemon: each project's config names its own project;
+# the daemon binds the request from the X-Magnolia-Project-Dir header.
+if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
+    _mcp = cfg.get("mcp", {})
+    _servers = _mcp.get("servers") if isinstance(_mcp, dict) else None
+    if not isinstance(_servers, dict):
+        _servers = _mcp
+    _ct = _servers.get("compchem-tools") if isinstance(_servers, dict) else None
+    if isinstance(_ct, dict):
+        _ct["headers"] = {
+            "X-Magnolia-Project-Dir": os.path.realpath(
+                str(pathlib.Path(os.environ["MAG_ROOT"]) / "opencode_cc_mem" / "projects" / os.environ["MAG_PROJ"])
+            )
+        }
 
 # Project-root launch: opencode runs with cwd = projects/<name>. In v1 the
 # instructions paths must be absolute (the template's projects/<name> prefix
@@ -1421,7 +1441,11 @@ PY
         base=8001
         [ "$branch" = "master" ] || base=8101
         [ "${MAGNOLIA_OPENCODE_V2:-1}" = "1" ] && base=8201
-        port="${COMPCHEM_TOOLS_PORT:-$(tools_port_for_project "$proj" "$base")}"
+        if [ "${MAGNOLIA_TOOLS_SHARED:-0}" = "1" ]; then
+            port="${COMPCHEM_TOOLS_PORT:-$base}"
+        else
+            port="${COMPCHEM_TOOLS_PORT:-$(tools_port_for_project "$proj" "$base")}"
+        fi
         if MAGNOLIA_PROJECT_DIR="$pdir" COMPCHEM_TOOLS_PORT="$port" \
            bash "$SCRIPT_DIR/compchem-tools-daemon.sh" status >/dev/null 2>&1; then
             local code
@@ -2179,6 +2203,8 @@ if [ "${MAGNOLIA_OPENCODE_V2:-}" = "1" ]; then
             export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
         elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
             export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
+        elif [ "${MAGNOLIA_TOOLS_SHARED:-0}" = "1" ]; then
+            export COMPCHEM_TOOLS_PORT="8201"
         else
             export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
         fi
@@ -2194,7 +2220,11 @@ if [ "${MAGNOLIA_OPENCODE_V2:-1}" != "1" ]; then
             _branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)"
             _base=8001
             [ "$_branch" = "master" ] || _base=8101
-            export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+            if [ "${MAGNOLIA_TOOLS_SHARED:-0}" = "1" ]; then
+                export COMPCHEM_TOOLS_PORT="$_base"
+            else
+                export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" "$_base")"
+            fi
         fi
     fi
 fi

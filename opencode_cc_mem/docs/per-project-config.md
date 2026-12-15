@@ -145,7 +145,7 @@ Phases:
 | Phase | Content | Status |
 |---|---|---|
 | 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
-| 1 | Shared multi-project tools daemon | in progress: request binding in the server (2026-12-15) |
+| 1 | Shared multi-project tools daemon | done 2026-12-15, opt-in via `MAGNOLIA_TOOLS_SHARED=1` |
 | 2 | The four launcher/plugin bugs from the review | next |
 | 3 | Permission boundary | after 1 |
 | 4 | Three-project smoke test, then consider the default | last |
@@ -192,6 +192,31 @@ project**. It stays in the parent environment of a `--standalone` run. It must
 not go into the location config, or interactive sessions in the same project
 would also lose the write tools. If a lane ever runs on the shared server, use
 a per-run `OPENCODE_CONFIG` overlay for the environment value.
+
+## Shared mode (Phase 1, opt-in)
+
+Set `MAGNOLIA_TOOLS_SHARED=1` for the launcher, the desktop service and the
+agents daemon. The flag stays off by default until Phase 4.
+
+- **Port and owner.** `compchem-tools-daemon.sh` uses one tree port: v2 8201,
+  v1 master 8001, v1 non-master 8101 (or `COMPCHEM_TOOLS_PORT`). The owner
+  sidecar is `shared:<real tree root>`. A project-pinned daemon and the shared
+  daemon refuse to attach to or stop each other on one port.
+- **Rendered configs.** `magnolia`, `magnolia-desktop` and
+  `magnolia-agents-daemon` write `compchem-tools` with the shared URL and
+  `headers: {"X-Magnolia-Project-Dir": <realpath of the project>}`.
+- **Request binding.** The server binds each request from the header, or from
+  `/p/<name>/mcp` for clients without header support. A request with neither
+  is 400 in shared mode. An omitted `project_dir` defaults to the bound
+  project; an explicit `project_dir` outside it is refused (403).
+- **Capture and shell.** `run_shell` sets `MAGNOLIA_PROJECT_DIR` for
+  `magnolia-run`; `@captured` uses the bound project through a resolver hook.
+- **Health.** `GET /p/<name>/health` is 200 only when the project exists and
+  its `.magnolia` exists; unknown project 404; bad or conflicting path 400.
+  `GET /health` checks the header's project.
+- **Poller.** The background sweep visits every `projects/*/.magnolia/runs`.
+
+Legacy (flag unset) keeps the per-project daemon and per-project ports.
 
 ## How to try it
 

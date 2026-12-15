@@ -455,6 +455,8 @@ def _tools_port(agent: str, root: str) -> int:
     base = 8001 if branch == "master" else 8101
     if _opencode_bin() != "opencode":
         base = 8201
+    if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
+        return base
     out = subprocess.run(
         ["cksum"], input=agent.encode(), stdout=subprocess.PIPE, check=True,
     ).stdout.decode().split()[0]
@@ -530,6 +532,16 @@ def _render_project_config(root: str, agent: str) -> None:
             str(project_dir / ".magnolia" / "boot-context.md"),
             str(project_dir / ".magnolia" / "audit-report.md"),
         ]
+    if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
+        mcp = cfg.get("mcp", {})
+        servers = mcp.get("servers") if isinstance(mcp, dict) else None
+        if not isinstance(servers, dict):
+            servers = mcp
+        ct = servers.get("compchem-tools") if isinstance(servers, dict) else None
+        if isinstance(ct, dict):
+            ct["headers"] = {
+                "X-Magnolia-Project-Dir": os.path.realpath(str(project_dir))
+            }
     (project_dir / ".magnolia").mkdir(parents=True, exist_ok=True)
     _atomic_write_text(project_dir / ".magnolia" / ".active-project", agent)
     _atomic_write_text(project_dir / "opencode.json",

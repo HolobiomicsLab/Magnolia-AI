@@ -174,8 +174,12 @@ tools_port_for_project() {
 }
 
 if [ -z "${COMPCHEM_TOOLS_PORT:-}" ]; then
-  if [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
+  if [ -n "${MAGNOLIA_TOOLS_PORT:-}" ]; then
+    export COMPCHEM_TOOLS_PORT="$MAGNOLIA_TOOLS_PORT"
+  elif [ -n "${MAGNOLIA_V2_PORT:-}" ]; then
     export COMPCHEM_TOOLS_PORT="$MAGNOLIA_V2_PORT"
+  elif [ "${MAGNOLIA_TOOLS_SHARED:-0}" = "1" ]; then
+    export COMPCHEM_TOOLS_PORT="8201"
   else
     export COMPCHEM_TOOLS_PORT="$(tools_port_for_project "$PROJECT" 8201)"
   fi
@@ -473,6 +477,7 @@ render_serve_config_json() {
   local serve_cfg_path="$1"
   "$PYTHON_BIN" - "$serve_cfg_path" "$PROJECT" "$PROJECT_WORKSPACE" "$REPO_ROOT" "$PLUGIN_DIR" "$PYTHON_BIN" "$COMPCHEM_TOOLS_PORT" "${WSL_DISTRO_NAME:-}" "$PER_PROJECT_CONFIG" <<'PY'
 import json
+import os
 import pathlib
 import sys
 
@@ -571,6 +576,11 @@ if per_project == "1":
 # Normalize active project & runtime paths so fallback templates never leak another project.
 if "compchem-tools" in servers and servers["compchem-tools"].get("type") == "remote":
     servers["compchem-tools"]["url"] = f"http://127.0.0.1:{tools_port}/mcp"
+    if os.environ.get("MAGNOLIA_TOOLS_SHARED") == "1":
+        # Shared daemon: name this project in the request header.
+        servers["compchem-tools"]["headers"] = {
+            "X-Magnolia-Project-Dir": os.path.realpath(str(project_ws))
+        }
 
 if "compchem-memory" in servers:
     mem = servers["compchem-memory"]
