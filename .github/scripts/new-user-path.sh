@@ -3,6 +3,13 @@
 # shellcheck disable=SC2329
 set -euo pipefail
 
+# core: install.sh, then OpenCode by hand. one-stop: magnolia-install does both.
+mode=${1:-core}
+case $mode in
+    core|one-stop) ;;
+    *) echo "Usage: $0 [core|one-stop]" >&2; exit 2 ;;
+esac
+
 if (( EUID == 0 )); then
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -20,7 +27,7 @@ if (( EUID == 0 )); then
     # Resolve HOME in the new user's shell.
     # shellcheck disable=SC2016
     exec runuser --login "$ci_user" --command \
-        'exec bash "$HOME/Magnolia-AI/.github/scripts/new-user-path.sh"'
+        'exec bash "$HOME/Magnolia-AI/.github/scripts/new-user-path.sh" '"$mode"
 fi
 
 cd "$HOME/Magnolia-AI"
@@ -53,7 +60,7 @@ run_step() {
         tail -n 18 "$step_log"
     fi
     if ! "$verify"; then
-        if [[ $verify == informational ]]; then
+        if [[ $verify == informational* ]]; then
             result=INFO
         else
             result=FAIL
@@ -133,14 +140,57 @@ doctor_after_opencode() {
         ! grep -qE '\[FAIL\]|Traceback \(most recent call last\):' "$step_log"
 }
 
-run_step 'Install Magnolia' installation_complete ./install.sh --link
 # Resolve the launcher inside the new login shell.
 # shellcheck disable=SC2016
-run_step 'Find linked launcher in a new login shell' succeeded bash -lc '
+find_launcher='
     link="$HOME/.local/bin/magnolia"
     test -L "$link" &&
         test "$(readlink -f "$link")" = "$PWD/opencode_cc_mem/softwares/bin/magnolia" &&
         test "$(command -v magnolia)" = "$link" && command -v magnolia'
+
+finish() {
+    printf '\n%-6s %s\n' Result Step
+    for row in "${results[@]}"; do
+        printf '%-6s %s\n' "${row%%|*}" "${row#*|}"
+    done
+    exit "$failed"
+}
+
+one_stop=opencode_cc_mem/softwares/bin/magnolia-install
+pinned_opencode="$HOME/.local/share/magnolia-v2/bin/opencode"
+
+informational_plan_changes_nothing() {
+    succeeded && grep -qF 'Dry run complete. Nothing changed.' "$step_log" &&
+        [[ ! -e .venv && ! -e $pinned_opencode && ! -e opencode_cc_mem/projects/ci_demo ]] &&
+        [[ -z $(git status --porcelain) ]]
+}
+
+one_stop_complete() {
+    succeeded && grep -qF 'Install complete.' "$step_log" &&
+        [[ $("$pinned_opencode" --version) == *2.3.0* ]] &&
+        [[ -d opencode_cc_mem/projects/ci_demo ]]
+}
+
+informational_plugin_built() {
+    succeeded && grep -qF 'plugin:  built and installed' "$step_log"
+}
+
+if [[ $mode == one-stop ]]; then
+    # The flags the README gives for containers and CI: no model question, no GUI, no service.
+    container_flags=(--project ci_demo --no-model --no-desktop-app --no-desktop --no-autostart --no-launch)
+    run_step 'Print the one-stop plan (informational)' informational_plan_changes_nothing \
+        "$one_stop" --project ci_demo
+    run_step 'One-stop install' one_stop_complete "$one_stop" --run "${container_flags[@]}"
+    run_step 'Find linked launcher in a new login shell' succeeded bash -lc "$find_launcher"
+    run_step 'Doctor after the one-stop install' doctor_after_opencode bash -lc 'magnolia doctor ci_demo'
+    run_step 'Re-run the one-stop install' one_stop_complete "$one_stop" --run "${container_flags[@]}"
+    run_step 'One-stop install with Node and the plugin build (informational)' informational_plugin_built \
+        "$one_stop" --run --project ci_demo --no-model --no-desktop-app --no-autostart --no-launch
+    finish
+fi
+
+run_step 'Install Magnolia' installation_complete ./install.sh --link
+run_step 'Find linked launcher in a new login shell' succeeded bash -lc "$find_launcher"
 run_step 'Check Python dependencies' succeeded .venv/bin/python3 -m pip check
 run_step 'Show memory CLI help' succeeded .venv/bin/magnolia-memory --help
 run_step 'Capture a bash_execution event without a model' succeeded capture_bash_event
@@ -151,9 +201,4 @@ run_step 'Verify and install OpenCode 2.3.0' succeeded install_pinned_opencode
 run_step 'Doctor after OpenCode' doctor_after_opencode bash -lc 'magnolia doctor ci_demo'
 run_step 'Desktop preflight (informational)' informational \
     bash opencode_cc_mem/desktop_plugin/scripts/install-magnolia-desktop.sh --check
-
-printf '\n%-6s %s\n' Result Step
-for row in "${results[@]}"; do
-    printf '%-6s %s\n' "${row%%|*}" "${row#*|}"
-done
-exit "$failed"
+finish

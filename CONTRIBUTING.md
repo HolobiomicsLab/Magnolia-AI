@@ -87,6 +87,7 @@ behaviour regresses.
 
 CI checks installation, the launcher, local capture and doctor before and after OpenCode 2.3.0, without a model login.
 From the repository root, run `docker run --rm -v "$PWD":/src:ro ubuntu:24.04 bash /src/.github/scripts/new-user-path.sh`.
+Add `one-stop` at the end of that command to check the one-stop installer (`magnolia-install`) the same way.
 
 ## Licence
 
