@@ -497,10 +497,29 @@ def _resolve_poll_interval_seconds() -> int:
         return default
 
 
-def _poll_tick(project_dir: str) -> None:
-    """One timer tick. Wraps poll_jobs so a timer firing NEVER raises."""
+def _poll_all_projects() -> None:
+    """Sweep every project store of the tree (shared daemon mode)."""
+    from compchem_tools import project_context
+    root = project_context.projects_root()
     try:
-        poll_jobs(project_dir)
+        entries = sorted(p for p in root.iterdir() if p.is_dir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        _poll_tick(str(entry.resolve()))
+
+
+def _poll_tick(project_dir: str | None) -> None:
+    """One timer tick. Wraps poll_jobs so a timer firing NEVER raises.
+
+    ``project_dir is None`` sweeps every project under the tree's projects
+    directory (shared multi-project daemon).
+    """
+    try:
+        if project_dir is None:
+            _poll_all_projects()
+        else:
+            poll_jobs(project_dir)
     except Exception as e:
         log.warning("_poll_tick error: %s", e)
 
@@ -517,8 +536,11 @@ def _run_poll_timer_background_worker() -> None:
         _poll_tick(PROJECT_DIR_FOR_TIMER)
 
 
-def run_poll_timer_background(project_dir: str) -> None:
-    """Spawn the daemon thread. Called once from server.py at import."""
+def run_poll_timer_background(project_dir: str | None = None) -> None:
+    """Spawn the daemon thread. Called once from server.py at import.
+
+    ``project_dir is None`` selects the shared multi-project sweep.
+    """
     global PROJECT_DIR_FOR_TIMER
     PROJECT_DIR_FOR_TIMER = project_dir
     if os.environ.get("MAGNOLIA_DISABLE_BACKGROUND_POLLER"):

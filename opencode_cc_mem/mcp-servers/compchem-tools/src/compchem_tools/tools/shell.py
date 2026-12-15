@@ -118,6 +118,11 @@ def run_shell(
         }
 
     env = os.environ.copy()
+    # The shared daemon has no process-wide project: pin the child's
+    # magnolia-run to the project of this request so its log entry lands in
+    # the right store.
+    if project_dir:
+        env["MAGNOLIA_PROJECT_DIR"] = str(project_dir)
     argv = [magnolia_run] + ["bash", "-c", cmd]
 
     if background:

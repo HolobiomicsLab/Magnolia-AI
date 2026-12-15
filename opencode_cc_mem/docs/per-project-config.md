@@ -145,7 +145,7 @@ Phases:
 | Phase | Content | Status |
 |---|---|---|
 | 0 | Port derivation, ownership sidecars, start/stop guards | done 2026-12-11 (`a0cb8377`, `8f875e57`) |
-| 1 | Shared multi-project tools daemon | next |
+| 1 | Shared multi-project tools daemon | in progress: request binding in the server (2026-12-15) |
 | 2 | The four launcher/plugin bugs from the review | next |
 | 3 | Permission boundary | after 1 |
 | 4 | Three-project smoke test, then consider the default | last |
