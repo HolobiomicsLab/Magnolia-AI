@@ -1,0 +1,34 @@
+name: Feature request
+description: Propose a new instrument, skill, cluster or domain.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        See the [domain adaptation guide](https://github.com/HolobiomicsLab/Magnolia-AI/blob/master/docs/domain-adaptation.md) and [Where a contribution belongs](https://github.com/HolobiomicsLab/Magnolia-AI/blob/master/CONTRIBUTING.md#where-a-contribution-belongs).
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need to do?
+    validations:
+      required: true
+  - type: textarea
+    id: tool-or-method
+    attributes:
+      label: Which tool or method would you use?
+    validations:
+      required: true
+  - type: textarea
+    id: current-workflow
+    attributes:
+      label: What exists today?
+      description: Describe any existing script, skill, integration or workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: contribution
+    attributes:
+      label: Can you contribute it?
+      description: Say what you could contribute, if anything.
+    validations:
+      required: true

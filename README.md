@@ -12,6 +12,8 @@
   <img alt="Protocol: MCP" src="https://img.shields.io/badge/protocol-MCP-6b4fbb?style=flat-square">
   <img alt="Interface: OpenCode" src="https://img.shields.io/badge/interface-OpenCode-333333?style=flat-square">
   <a href="https://holobiomicslab.cnrs.fr/"><img alt="Holobiomics Lab, CNRS" src="https://img.shields.io/badge/lab-holobiomicslab.cnrs.fr-4caf82?style=flat-square"></a>
+  <a href="https://magnolia.cnrs.fr/"><img alt="Magnolia documentation" src="https://img.shields.io/badge/docs-Magnolia-4c6ef5?style=flat-square"></a>
+  <a href="https://arxiv.org/abs/2610.27230"><img alt="Magnolia preprint on arXiv" src="https://img.shields.io/badge/preprint-arXiv-b31b1b?style=flat-square"></a>
 </p>
 
 </div>

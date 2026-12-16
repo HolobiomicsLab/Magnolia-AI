@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a problem while using Magnolia.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Remove usernames, account names, home and cluster paths, and keys or tokens before posting.
+  - type: textarea
+    id: prompt-or-command
+    attributes:
+      label: What did you ask Magnolia to do?
+      description: Include the prompt or command that started the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: input
+    id: magnolia-version
+    attributes:
+      label: Magnolia commit or release
+      description: Run `git rev-parse HEAD` or give the release version.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+    validations:
+      required: true
+  - type: input
+    id: opencode-version
+    attributes:
+      label: OpenCode version
+      description: Paste the output of `opencode --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Magnolia diagnostics
+      description: Paste the redacted output of `magnolia doctor <project>` or say why it could not run.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: excerpt
+    attributes:
+      label: Relevant excerpt (optional)
+      description: Share a short, redacted excerpt from the session journal or run directory. For tool problems, include the relevant daemon log excerpt.
+      render: text
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction
+      options:
+        - label: I removed usernames, account names, cluster paths and keys from this report.
+          required: true
