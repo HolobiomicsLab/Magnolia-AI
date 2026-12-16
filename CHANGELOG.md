@@ -37,4 +37,5 @@ First numbered release since the tag `magnolia-v2.1.0-collegium` (13 November 20
 
 - A session whose handover failed is reported at the next start, in the boot context and in `memory_get_context`, instead of passing silently.
 - Desktop Artifacts keeps viewer selections when you switch tabs or styles.
+- Desktop health check now accepts WSL paths for projects added with the Windows folder picker.
 - Front-desk skills follow the Agent Skills format. (#39)
