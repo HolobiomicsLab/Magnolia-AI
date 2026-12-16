@@ -1985,7 +1985,7 @@ PY
                 if [ -n "$key_val" ]; then
                     _save_env_key "$key_var" "$key_val"
                     export "$key_var=$key_val"
-                    echo "  re-verifying with saved $key_var…"
+                    echo "  re-verifying with saved ${key_var}…"
                     if probe_memory "$mem" "$mem_prov"; then
                         setup_set "memory_model=$mem" "memory_provider=$mem_prov" "memory_enabled=true"
                         echo "  OK — memory verified and enabled."

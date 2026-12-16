@@ -157,3 +157,32 @@ def test_autostart_rejects_values_that_reach_the_boot_service():
         result = subprocess.run([str(AUTOSTART), *args], capture_output=True, text=True)
         assert result.returncode == 1, args
         assert needle in result.stderr, (args, result.stderr)
+
+
+def _shell_scripts() -> list[Path]:
+    candidates = [ROOT.parent / "install.sh"]
+    candidates += sorted((ROOT / "softwares" / "bin").iterdir())
+    candidates += sorted((ROOT / "desktop_plugin" / "scripts").glob("*.sh"))
+    scripts = []
+    for path in candidates:
+        if path.is_file():
+            first_line = path.read_bytes().split(b"\n", 1)[0]
+            if first_line.startswith(b"#!") and first_line.rstrip().endswith(b"sh"):
+                scripts.append(path)
+    return scripts
+
+
+def test_no_variable_name_runs_into_a_non_ascii_character():
+    """bash 3.2, the system bash of macOS, reads the first byte of a UTF-8
+    character as part of the variable name before it: "$NAME…" is then an
+    unbound variable, and the script stops. Write "${NAME}…"."""
+    scripts = _shell_scripts()
+    assert len(scripts) > 5
+    pattern = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]")
+    found = [
+        f"{path.relative_to(ROOT.parent)}:{number}: {line.strip()}"
+        for path in scripts
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert not found, "\n".join(found)
