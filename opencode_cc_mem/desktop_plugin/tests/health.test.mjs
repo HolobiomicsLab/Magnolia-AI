@@ -183,6 +183,55 @@ test("health probe Python payload handles HTTP 200/503, serveConfigPath, SSRF bl
     assert.equal(parsed1.perspicacite.state, "up");
     assert.equal(parsed1.cluster.state, "na");
 
+    // 1a) A WSL UNC session directory (Desktop on Windows) is normalized to POSIX,
+    //     so the project's opencode.json is found and both MCP entries load. A
+    //     normal POSIX path still works unchanged.
+    writeFileSync(
+      join(frontDir, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          servers: {
+            "compchem-tools": {
+              type: "remote",
+              url: `http://127.0.0.1:${okPort}/mcp`,
+              headers: { "X-Magnolia-Project-Dir": frontDir },
+              disabled: false,
+            },
+            "compchem-memory": {
+              type: "local",
+              command: ["python3", "-m", "compchem_memory.server"],
+              disabled: false,
+              environment: {
+                MAGNOLIA_PROJECT_DIR: frontDir,
+                MAGNOLIA_MEMORY_MODEL: "deepseek-v4-flash",
+              },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const emptyServeCfg = join(scratch, "opencode-serve-empty.json");
+    writeFileSync(emptyServeCfg, JSON.stringify({ mcp: { servers: {} } }), "utf8");
+    for (const sessionDir of [
+      frontDir,
+      `//wsl.localhost/Ubuntu${frontDir}`,
+      `\\\\wsl$\\Ubuntu${frontDir.replace(/\//g, "\\")}`,
+    ]) {
+      const specUnc = buildTargetCommand(
+        { mode: "local", repoRoot: repo, pythonBin: "python3" },
+        ["python3", "-c", HEALTH_BOOTSTRAP_EXPR, HEALTH_PROBE_B64, sessionDir, emptyServeCfg],
+        { requirePty: false },
+      );
+      specUnc.env = { ...process.env, HPC_TUNNEL_ENV: join(scratch, "no-tunnel.env") };
+      const runUnc = await runCommandSpec(specUnc);
+      assert.equal(runUnc.exitCode, 0, runUnc.stderr);
+      const parsedUnc = parseHealthProbeStdout(runUnc.stdout, repo, sessionDir);
+      assert.equal(parsedUnc.workspaceMode, "front", sessionDir);
+      assert.equal(parsedUnc.tools.state, "up", sessionDir);
+      assert.equal(parsedUnc.memory.state, "up", sessionDir);
+    }
+
     // 1b) Shared daemon health sends the exact configured header to GET /health;
     //     a foreign path whose basename matches a valid project (front) is 400 -> down.
     writeFileSync(
