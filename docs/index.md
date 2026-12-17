@@ -29,6 +29,7 @@ For a deeper account of how the system behaves:
    OpenCode hook diagnostics, transcript limits and checks for an alternate client.
 9. **[Domain adaptation](domain-adaptation.md)** — a first domain pilot, protocol template,
    wrapper/assessor changes and evidence needed before routine use.
+10. **[Releasing Magnolia](release.md)** — trial builds, checksums and draft releases.
 
 ## Conventions used throughout
 

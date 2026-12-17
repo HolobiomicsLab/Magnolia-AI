@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check or update Magnolia's release version and metadata."""
+"""Check or update release metadata, or print a version's release notes."""
 
 import argparse
 from datetime import date
@@ -110,6 +110,18 @@ def release_changelog(content: str, version: str, release_date: str) -> str:
     return content[:heading.start()] + replacement + content[heading.end():]
 
 
+def release_notes(content: str, version: str) -> str:
+    """Return one version's changelog section as Markdown."""
+    headings = version_headings(content, version)
+    if len(headings) != 1:
+        raise ValueError(f"{CHANGELOG}: expected one section for {version}, found {len(headings)}")
+    heading = headings[0]
+    remainder = content[heading.end():]
+    next_heading = re.search(r"^##[ \t]+", remainder, re.MULTILINE)
+    body = remainder[:next_heading.start()] if next_heading else remainder
+    return (heading[0] + body).rstrip() + "\n"
+
+
 def replace_file(path: Path, content: str) -> None:
     with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
         draft = Path(temporary.name)
@@ -129,6 +141,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true", help="compare manifests to VERSION")
+    mode.add_argument("--notes", metavar="X.Y.Z", help="print the changelog section for a version")
     mode.add_argument("version", metavar="X.Y.Z", nargs="?", help="prepare a release")
     parser.add_argument("--date", metavar="YYYY-MM-DD", help="release date (default: today)")
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root")
@@ -136,6 +149,11 @@ def main() -> int:
     root = args.root.resolve()
 
     try:
+        if args.notes is not None:
+            if not re.fullmatch(VERSION_NUMBER, args.notes):
+                parser.error("--notes requires an X.Y.Z version")
+            print(release_notes((root / CHANGELOG).read_text(encoding="utf-8"), args.notes), end="")
+            return 0
         if args.check:
             version = (root / "VERSION").read_text(encoding="utf-8").strip()
             if not re.fullmatch(VERSION_NUMBER, version):
