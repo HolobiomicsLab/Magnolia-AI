@@ -112,6 +112,7 @@ Usage: magnolia [--profile NAME] [setup] [--critic] [<project>]
        magnolia service mcp-reconnect <server> --project <dir> [--server-url URL]
        magnolia memory set <model> [--provider P]
        magnolia memory status
+       magnolia --version
 
 Launch opencode for the given Magnolia project. If the project does not
 exist, prompts to scaffold it under $PROJECTS_DIR/.
@@ -2027,6 +2028,20 @@ PY
 
 if [ "$#" -eq 0 ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     usage
+    exit 0
+fi
+
+# The product version has one home: the VERSION file at the repository root.
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+    version=""
+    if [ -r "$REPO_ROOT/VERSION" ]; then
+        IFS= read -r version < "$REPO_ROOT/VERSION" || true
+    fi
+    if [ -z "$version" ]; then
+        echo "error: cannot read the version from $REPO_ROOT/VERSION" >&2
+        exit 1
+    fi
+    echo "magnolia $version"
     exit 0
 fi
 

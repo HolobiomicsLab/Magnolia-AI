@@ -15,6 +15,7 @@ First numbered release since the tag `magnolia-v2.1.0-collegium` (13 November 20
 - `magnolia-install`, a one-stop installer: `./opencode_cc_mem/softwares/bin/magnolia-install --run --project my_project` runs the core install, the pinned OpenCode 2.3.0, sign-in, the model choice, the first project, Node, OpenCode Desktop, the desktop plugin, the boot service and the first launch. Without `--run` it prints the plan and changes nothing.
 - `magnolia doctor [project]`: a health check of Python, OpenCode, the memory model and the tools daemon. (#36)
 - `magnolia service status|start|stop|restart` for the OpenCode v2 background service. (#37)
+- `magnolia --version` prints the Magnolia version, read from the `VERSION` file at the repository root.
 - Goal mode: `python3 -m router_runner.front goal start|status|approve|reject`. (#38)
 - Front inbox: `python3 -m router_runner.front inbox` lists unread replies, pending approvals and blocked work. (#44)
 - Magnolia Desktop, a plugin for OpenCode Desktop, with Watch, Jobs & Rounds, Artifacts (offline 3D structure viewer) and Notebook panels. See `opencode_cc_mem/desktop_plugin/QUICKSTART.md`.
