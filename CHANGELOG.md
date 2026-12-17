@@ -5,7 +5,7 @@ Keep Unreleased empty until there is a user-facing change to add as a bullet.
 
 ## Unreleased
 
-## 2.2.0 - 2026-12-16
+## 2.2.0 - 2026-12-18
 
 First numbered release since the tag `magnolia-v2.1.0-collegium` (13 November 2026).
 
