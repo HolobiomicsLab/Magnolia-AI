@@ -51,24 +51,23 @@
     <h1>Quickstart</h1><p class="lead">Install Magnolia and recover a confirmed note in a new session.</p></header>
     <nav class="toc" aria-label="On this page"><p>On this page</p><ul><li><a href="#requirements">Before you start</a></li><li><a href="#install">Install and open the demo</a></li><li><a href="#capture">Check that a command leaves a trace</a></li><li><a href="#resume">Review a note and retrieve it</a></li></ul></nav>
     <h2 id="requirements">Before you start</h2>
-<p>Use a terminal on Linux, macOS or Windows with WSL2. Linux is the reference environment. You need Git, curl, Bash, Python 3.11 or newer with <code>venv</code>, and an OpenCode CLI. The checked-in guide pins OpenCode 2.3.0 and explains how to verify the archive. For the interactive exercise, set up access to a model for OpenCode and a memory model. No chemistry package or cluster is needed.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#1-prepare-the-machine">Platform prerequisites and OpenCode checksums</a> · <a href="/Magnolia-AI/docs/desktop/">Desktop path and platform notes</a></p>
+<p>Use a terminal on Linux, macOS or Windows with WSL2. Linux is the reference environment. You need Git, curl, Bash and Python 3.11 or newer with <code>venv</code>. The installer downloads the pinned OpenCode CLI 2.3.0 into its own directory and verifies its checksum. For the interactive exercise, have an account with a model provider that OpenCode can sign in to. No chemistry package or cluster is needed.</p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/getting-started.md#1-prepare-the-machine">Platform prerequisites and manual installation</a> · <a href="/Magnolia-AI/docs/desktop/">Desktop path and platform notes</a></p>
 
 <h2 id="install">Install and open the demo</h2>
-<p>Run the installation from a fresh clone. The optional launcher link is placed in <code>~/.local/bin</code>. If you skip it, prefix the <code>magnolia</code> commands below with <code>./opencode_cc_mem/softwares/bin/</code> from the repository root.</p>
+<p>Run the one-stop installer from a fresh clone of release 2.2.0. Without <code>--run</code> it prints the plan and changes nothing.</p>
 <pre tabindex="0"><code>git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
 cd Magnolia-AI
-git checkout --detach 760d61c79569155ff4ae761615c2f10186a70552
+git checkout --detach v2.2.0
 export MAGNOLIA_ALLOW_NONMASTER=1
-./install.sh
-opencode auth login
-magnolia setup onboarding_demo</code></pre>
-<p>Accept the project scaffold. Leave the initial goal blank while you set up the models. The launcher can use OpenCode’s default interactive model. Select and verify a memory model in setup. If its probe fails, you can still converse while the persistence check below remains incomplete.</p>
-<p>Open a second terminal and run <code>magnolia doctor onboarding_demo</code>. Set <code>MAGNOLIA_ALLOW_NONMASTER=1</code> in that terminal too while using the pinned checkout. The diagnostic checks the Python packages, OpenCode, memory configuration and tool daemon. The next steps exercise the tool calls themselves.</p>
+./opencode_cc_mem/softwares/bin/magnolia-install --run --project onboarding_demo</code></pre>
+<p>The installer creates the Python environment and links <code>magnolia</code> into <code>~/.local/bin</code>, installs the pinned OpenCode CLI, creates the project <code>onboarding_demo</code>, sets up Node and the desktop plugin, registers a boot service for the desktop server, then opens the project in OpenCode Desktop, or in the terminal when the desktop app is not available. On WSL it prints the link to the Windows app. You answer at most two prompts: the provider sign-in, only when OpenCode has no credential, and the model menu. Press Enter in the menu to keep OpenCode’s default model. The memory model is derived from your choice and verified with one call. You can change it later with <code>magnolia memory set</code>.</p>
+<p>To leave out optional steps, add <code>--no-desktop-app</code>, <code>--no-desktop</code>, <code>--no-autostart</code> or <code>--no-launch</code>. The release checkout is not on the <code>master</code> branch, which the launcher normally requires. The <code>export</code> line allows it for this terminal. Repeat it in any new terminal before <code>magnolia onboarding_demo</code>. If <code>~/.local/bin</code> is not on your <code>PATH</code>, prefix the <code>magnolia</code> commands below with <code>./opencode_cc_mem/softwares/bin/</code> from the repository root.</p>
+<p>Open a second terminal and run <code>magnolia doctor onboarding_demo</code>. The diagnostic checks the Python packages, OpenCode, memory configuration and tool daemon. The next steps exercise the tool calls themselves.</p>
 
 <h2 id="capture">Check that a command leaves a trace</h2>
 <p>In the Magnolia conversation, ask it to get context for <code>onboarding_demo</code>, run <code>printf 'capture works\n'</code> with the recorded shell tool in that project, and identify the exit status and session file. Check the command and exit status under that project’s <code>.magnolia/sessions/</code>.</p>
-<p>For a check without OpenCode or a model, use the installed CLI after <code>./install.sh</code>. It records the command you just executed into a temporary project directory.</p>
+<p>For a check without OpenCode or a model, run <code>./install.sh</code>, the core step alone, then use the installed CLI. It records the command you just executed into a temporary project directory.</p>
 <pre tabindex="0"><code>demo_dir="$(mktemp -d)"
 printf 'Magnolia capture check\n'
 .venv/bin/magnolia-memory log-bash \
@@ -84,7 +83,7 @@ grep -F '"event_type": "bash_execution"' "$demo_dir"/.magnolia/sessions/*.jsonl<
   <li>Exit normally and reopen with <code>magnolia onboarding_demo</code>. Ask for the output convention and the source entry, without giving the answer in the prompt.</li>
 </ol>
 <p class="note">The exercise succeeds when the new session identifies the entry and its demo scope. If it cannot, check the project path and the memory connection before proceeding to a research dataset.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#6-verify-a-complete-first-session">Upstream verification procedure</a> · <a href="/Magnolia-AI/docs/notebook/">Read more about the notebook</a> · <a href="/Magnolia-AI/docs/troubleshooting/">Troubleshoot setup</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/getting-started.md#6-verify-a-complete-first-session">Upstream verification procedure</a> · <a href="/Magnolia-AI/docs/notebook/">Read more about the notebook</a> · <a href="/Magnolia-AI/docs/troubleshooting/">Troubleshoot setup</a></p>
 
   </article>
 </main>
