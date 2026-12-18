@@ -8,4 +8,4 @@ Include the affected release or commit, the affected component, the potential im
 
 ## Supported versions
 
-The latest release is supported. Until the first release, the head of `master` is supported.
+The latest release is supported.
