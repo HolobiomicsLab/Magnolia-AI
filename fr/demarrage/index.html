@@ -11,10 +11,14 @@
 
   <meta property="og:title" content="Démarrage rapide · Magnolia">
   <meta property="og:description" content="Installer Magnolia puis retrouver une note confirmée d’une session à l’autre.">
-  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/social-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
   <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/showcase.css">
   <script src="/Magnolia-AI/assets/docs.js" defer></script>
 </head>
 <body>
@@ -39,7 +43,7 @@
     <ul class="search-results"></ul>
   </search>
   <details class="guide-menu" open><summary>Sommaire</summary>
-    <nav aria-label="Sommaire"><h2>En français</h2><ul><li><a href="/Magnolia-AI/fr/demarrage/" aria-current="page">Démarrage rapide</a></li></ul><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
+    <nav aria-label="Sommaire"><h2>En français</h2><ul><li><a href="/Magnolia-AI/fr/demarrage/" aria-current="page">Démarrage rapide</a></li></ul><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li><li><a href="/Magnolia-AI/docs/gallery/">Gallery</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
   </details>
 </aside>
   <article class="article">
@@ -47,24 +51,23 @@
     <h1>Démarrage rapide</h1><p class="lead">Installer Magnolia puis retrouver une note confirmée d’une session à l’autre.</p></header>
     <nav class="toc" aria-label="Sur cette page"><p>Sur cette page</p><ul><li><a href="#prerequis">Préparer le poste</a></li><li><a href="#installation">Installer et ouvrir le projet de démonstration</a></li><li><a href="#trace">Retrouver la trace d’une commande</a></li><li><a href="#reprise">Confirmer une note et la retrouver</a></li></ul></nav>
     <h2 id="prerequis">Préparer le poste</h2>
-<p>Ouvrez un terminal sous Linux, macOS ou Windows avec WSL2. Linux est l’environnement de référence. Il vous faut Git, curl, Bash, Python 3.11 ou plus récent avec <code>venv</code>, et le client OpenCode. Le guide de la révision documentée indique comment vérifier l’archive OpenCode 2.3.0. Pour l’exercice interactif, préparez un accès à un modèle de conversation et à un modèle de mémoire. Aucun logiciel de chimie ni accès à un cluster n’est nécessaire.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#1-prepare-the-machine" hreflang="en">Prérequis et sommes de contrôle (EN)</a> · <a href="/Magnolia-AI/docs/desktop/" hreflang="en">Interface graphique et plateformes (EN)</a></p>
+<p>Ouvrez un terminal sous Linux, macOS ou Windows avec WSL2. Linux est l’environnement de référence. Il vous faut Git, curl, Bash et Python 3.11 ou plus récent avec <code>venv</code>. L’installateur télécharge le client OpenCode 2.3.0 dans son propre dossier et vérifie sa somme de contrôle. Pour l’exercice interactif, prévoyez un compte chez un fournisseur de modèles auquel OpenCode peut se connecter. Aucun logiciel de chimie ni accès à un cluster n’est nécessaire.</p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/getting-started.md#1-prepare-the-machine" hreflang="en">Prérequis et installation manuelle (EN)</a> · <a href="/Magnolia-AI/docs/desktop/" hreflang="en">Interface graphique et plateformes (EN)</a></p>
 
 <h2 id="installation">Installer et ouvrir le projet de démonstration</h2>
-<p>Depuis un nouveau clone, lancez les commandes ci-dessous. L’installateur propose de placer un lien vers Magnolia dans <code>~/.local/bin</code>. Si vous passez cette étape, ajoutez le préfixe <code>./opencode_cc_mem/softwares/bin/</code> aux commandes <code>magnolia</code> et exécutez-les depuis le dépôt.</p>
+<p>Depuis un nouveau clone de la version 2.2.0, lancez l’installateur. Sans <code>--run</code>, il affiche le plan et ne modifie rien.</p>
 <pre tabindex="0"><code>git clone https://github.com/HolobiomicsLab/Magnolia-AI.git
 cd Magnolia-AI
-git checkout --detach 760d61c79569155ff4ae761615c2f10186a70552
+git checkout --detach v2.2.0
 export MAGNOLIA_ALLOW_NONMASTER=1
-./install.sh
-opencode auth login
-magnolia setup onboarding_demo</code></pre>
-<p>Acceptez la création du projet et laissez l’objectif initial vide le temps de configurer les modèles. Vous pouvez conserver le modèle de conversation choisi dans OpenCode. Sélectionnez et vérifiez ensuite le modèle de mémoire. Si le test échoue, la conversation reste utilisable et l’exercice de mémoire reste à vérifier.</p>
-<p>Dans un second terminal, exécutez <code>magnolia doctor onboarding_demo</code> pour vérifier les dépendances, OpenCode, la mémoire et le service d’exécution. Définissez aussi <code>MAGNOLIA_ALLOW_NONMASTER=1</code> dans ce terminal pour autoriser cette révision détachée.</p>
+./opencode_cc_mem/softwares/bin/magnolia-install --run --project onboarding_demo</code></pre>
+<p>L’installateur crée l’environnement Python et place un lien vers <code>magnolia</code> dans <code>~/.local/bin</code>, installe le client OpenCode, crée le projet <code>onboarding_demo</code>, prépare Node et l’extension de l’interface graphique, enregistre un service de démarrage pour le serveur de cette interface, puis ouvre le projet dans OpenCode Desktop, ou dans le terminal si l’application n’est pas disponible. Sous WSL, il affiche le lien vers l’application Windows. Il pose au plus deux questions : la connexion au fournisseur, seulement si OpenCode n’a aucun identifiant, et le choix du modèle. Appuyez sur Entrée pour garder le modèle par défaut d’OpenCode. Le modèle de mémoire est déduit de ce choix et vérifié par un appel. Vous pouvez le changer ensuite avec <code>magnolia memory set</code>.</p>
+<p>Pour passer des étapes facultatives, ajoutez <code>--no-desktop-app</code>, <code>--no-desktop</code>, <code>--no-autostart</code> ou <code>--no-launch</code>. La version publiée n’est pas sur la branche <code>master</code>, que le lanceur exige d’ordinaire. La ligne <code>export</code> l’autorise pour ce terminal. Répétez-la dans tout nouveau terminal avant <code>magnolia onboarding_demo</code>. Si <code>~/.local/bin</code> n’est pas dans votre <code>PATH</code>, ajoutez le préfixe <code>./opencode_cc_mem/softwares/bin/</code> aux commandes <code>magnolia</code> et exécutez-les depuis le dépôt.</p>
+<p>Dans un second terminal, exécutez <code>magnolia doctor onboarding_demo</code> pour vérifier les dépendances, OpenCode, la mémoire et le service d’exécution.</p>
 
 <h2 id="trace">Retrouver la trace d’une commande</h2>
 <p>Dans la conversation, demandez à Magnolia de retrouver le contexte de <code>onboarding_demo</code>, d’exécuter <code>printf 'capture works\n'</code> via son outil d’exécution journalisée et de vous indiquer le statut et le fichier de session. Vérifiez la commande et son code de sortie dans <code>.magnolia/sessions/</code>.</p>
-<p>Vous pouvez vérifier le journal sans modèle après l’installation. Le client écrit la commande que vous venez d’exécuter dans un projet temporaire.</p>
+<p>Vous pouvez vérifier le journal sans OpenCode ni modèle. Lancez <code>./install.sh</code>, qui exécute seulement l’étape de base, puis les commandes ci-dessous. Le client écrit la commande que vous venez d’exécuter dans un projet temporaire.</p>
 <pre tabindex="0"><code>demo_dir="$(mktemp -d)"
 printf 'Magnolia capture check\n'
 .venv/bin/magnolia-memory log-bash \
@@ -80,7 +83,7 @@ grep -F '"event_type": "bash_execution"' "$demo_dir"/.magnolia/sessions/*.jsonl<
   <li>Quittez normalement puis rouvrez <code>magnolia onboarding_demo</code>. Demandez à Magnolia de retrouver la convention et sa source, sans lui indiquer la réponse.</li>
 </ol>
 <p class="note">L’exercice réussit quand la nouvelle session retrouve la note et précise qu’elle ne vaut que pour la démonstration.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#6-verify-a-complete-first-session" hreflang="en">Vérification détaillée (EN)</a> · <a href="/Magnolia-AI/docs/notebook/" hreflang="en">Comprendre le carnet (EN)</a> · <a href="/Magnolia-AI/docs/troubleshooting/" hreflang="en">Résoudre un problème (EN)</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/getting-started.md#6-verify-a-complete-first-session" hreflang="en">Vérification détaillée (EN)</a> · <a href="/Magnolia-AI/docs/notebook/" hreflang="en">Comprendre le carnet (EN)</a> · <a href="/Magnolia-AI/docs/troubleshooting/" hreflang="en">Résoudre un problème (EN)</a></p>
 
   </article>
 </main>

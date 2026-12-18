@@ -10,10 +10,14 @@
 
   <meta property="og:title" content="MCP and integrations · Magnolia">
   <meta property="og:description" content="Connect a different client, enable experimental skills and adapt a domain workflow.">
-  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/social-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
   <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/showcase.css">
   <script src="/Magnolia-AI/assets/docs.js" defer></script>
 </head>
 <body>
@@ -38,7 +42,7 @@
     <ul class="search-results"></ul>
   </search>
   <details class="guide-menu" open><summary>All guides</summary>
-    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/" aria-current="page">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
+    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li><li><a href="/Magnolia-AI/docs/gallery/">Gallery</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/" aria-current="page">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
   </details>
 </aside>
   <article class="article">
@@ -53,7 +57,7 @@
   <li>List the tools through the client. Verify one genuine memory call and one execution call in an empty project.</li>
   <li>Record, confirm and retrieve a note through a restart. Add client-side hooks only after that manual workflow is predictable.</li>
 </ol>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/harness-adaptation.md">Transport settings and acceptance checks for another client</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/harness-adaptation.md">Transport settings and acceptance checks for another client</a></p>
 
 <h2 id="skills">Enable experimental MCP skills</h2>
 <p>Magnolia has two distinct skills routes. The separate <code>magnolia-skills</code> server serves local skill files to compatible clients. OpenCode already reads local skill files from disk. Its experimental route consumes skills from another MCP server, such as a configured Collegium instance.</p>
@@ -63,11 +67,11 @@
   <li>Use <code>magnolia doctor PROJECT</code> with the feature enabled to verify the configured server. A project-specific reconnect can refresh a changed skill listing. Schedule any shared-service restart around running work.</li>
 </ul>
 <p>Review the content and origin of skills served over MCP before applying them to research. Check the upstream off procedure at the version you run.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/opencode_cc_mem/mcp-servers/magnolia-skills/README.md">Standalone skills server</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/getting-started.md#9-mcp-skills-opt-in-experimental">OpenCode skills configuration and reconnect</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/opencode_cc_mem/mcp-servers/magnolia-skills/README.md">Standalone skills server</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/getting-started.md#9-mcp-skills-opt-in-experimental">OpenCode skills configuration and reconnect</a></p>
 
 <h2 id="domain">Adapt to a different scientific domain</h2>
 <p>Start with one procedure people already trust. Specify inputs, expected outputs, tests for validity and what belongs in the run record. Use recorded commands while the workflow evolves. When the contract stabilizes, add a typed wrapper and test it against a known case in the new domain.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/docs/domain-adaptation.md">Domain adaptation guide and example skill</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/docs/domain-adaptation.md">Domain adaptation guide and example skill</a></p>
 
   </article>
 </main>

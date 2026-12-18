@@ -10,10 +10,14 @@
 
   <meta property="og:title" content="Magnolia Desktop · Magnolia">
   <meta property="og:description" content="Inspect structures, follow running work and review notes in OpenCode Desktop.">
-  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/magnolia-logo.png">
+  <meta property="og:image" content="https://holobiomicslab.github.io/Magnolia-AI/assets/social-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="/Magnolia-AI/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/Magnolia-AI/assets/ediam.css">
   <link rel="stylesheet" href="/Magnolia-AI/assets/magnolia.css">
+  <link rel="stylesheet" href="/Magnolia-AI/assets/showcase.css">
   <script src="/Magnolia-AI/assets/docs.js" defer></script>
 </head>
 <body>
@@ -38,7 +42,7 @@
     <ul class="search-results"></ul>
   </search>
   <details class="guide-menu" open><summary>All guides</summary>
-    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/" aria-current="page">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
+    <nav aria-label="All guides"><h2>Start here</h2><ul><li><a href="/Magnolia-AI/docs/">Documentation</a></li><li><a href="/Magnolia-AI/docs/quickstart/">Quickstart</a></li><li><a href="/Magnolia-AI/docs/case-studies/">Worked examples</a></li><li><a href="/Magnolia-AI/docs/gallery/">Gallery</a></li></ul><h2>Use Magnolia</h2><ul><li><a href="/Magnolia-AI/docs/notebook/">Notebook and memory</a></li><li><a href="/Magnolia-AI/docs/tools/">Scientific tools</a></li><li><a href="/Magnolia-AI/docs/desktop/" aria-current="page">Magnolia Desktop</a></li><li><a href="/Magnolia-AI/docs/hpc/">Slurm and HPC</a></li></ul><h2>Reference</h2><ul><li><a href="/Magnolia-AI/docs/architecture/">Architecture</a></li><li><a href="/Magnolia-AI/docs/tool-reference/">MCP tool reference</a></li><li><a href="/Magnolia-AI/docs/integrations/">MCP and integrations</a></li><li><a href="/Magnolia-AI/docs/troubleshooting/">Troubleshooting</a></li><li><a href="/Magnolia-AI/docs/project/">Project and citation</a></li></ul></nav>
   </details>
 </aside>
   <article class="article">
@@ -52,7 +56,7 @@
   <li>Run the Desktop installer in <code>opencode_cc_mem/desktop_plugin</code>. On Windows, follow the WSL setup and connect the client to the loopback address shown by the launcher.</li>
   <li>Open a conversation and check the Magnolia controls and health strip. Verify the tool and memory connections before using research data.</li>
 </ol>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/opencode_cc_mem/desktop_plugin/QUICKSTART.md">Desktop installation, launch and health walkthrough</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/opencode_cc_mem/desktop_plugin/README.md">Desktop plugin and topology reference</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/opencode_cc_mem/desktop_plugin/QUICKSTART.md">Desktop installation, launch and health walkthrough</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/opencode_cc_mem/desktop_plugin/README.md">Desktop plugin and topology reference</a></p>
 
 <h2 id="workflow">Use the research panels</h2>
 <ul>
@@ -72,7 +76,7 @@
 <pre tabindex="0"><code>opencode_cc_mem/softwares/bin/magnolia-autostart install --dry-run \
   --repo-root /absolute/path/to/Magnolia-AI --project front</code></pre>
 <p>Review the proposed files and service configuration. The utility has <code>status</code> and <code>uninstall</code> actions. Treat the environment file it creates as private.</p>
-<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/760d61c79569155ff4ae761615c2f10186a70552/opencode_cc_mem/softwares/bin/magnolia-autostart">Autostart flags and platform logic</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/commit/760d61c79569155ff4ae761615c2f10186a70552">Latest documented macOS service fix</a></p>
+<p><a href="https://github.com/HolobiomicsLab/Magnolia-AI/blob/41efbc87b30077a6660a59d4a424a5485ab847ad/opencode_cc_mem/softwares/bin/magnolia-autostart">Autostart flags and platform logic</a> · <a href="https://github.com/HolobiomicsLab/Magnolia-AI/commit/41efbc87b30077a6660a59d4a424a5485ab847ad">Latest documented macOS service fix</a></p>
 
   </article>
 </main>
